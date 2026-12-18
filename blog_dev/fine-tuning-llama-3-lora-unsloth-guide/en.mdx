@@ -1,297 +1,233 @@
 ---
-title: 'Fine-Tuning Llama 3 with LoRA and Unsloth: Developer Guide'
+title: 'Fine-Tuning Llama 3.1 with QLoRA & Unsloth (2026): Response-Only Loss Masking & GGUF Export'
 images: ['/static/images/fine-tuning-llama-3-lora-unsloth-guide.webp']
 date: '2026-07-29'
+lastUpdated: '2026-12-18'
 tags: ["ai", "ai-tools"]
 draft: false
-summary: 'Step-by-step developer guide for fine-tuning Llama 3 with LoRA, QLoRA, and Unsloth: custom Triton GPU kernels, gradient checkpointing, and memory saving.'
+summary: 'Practical Llama 3.1 8B QLoRA fine-tuning with Unsloth and TRL SFTConfig: GQA-aware adapter math, train_on_responses_only loss masking, and valid GGUF export for Ollama.'
 authors: ['default']
 category: Tech
 ---
 
+Before spinning up a GPU to fine-tune Llama 3.1 8B, ask whether you actually need fine-tuning: **if your model needs up-to-date facts, use RAG**; fine-tuning changes *behavior, output format, tone, and structured tool syntax*, not live knowledge.
 
-Customizing open-weight large language models for domain-specific tasks requires efficient fine-tuning techniques that bypass prohibitive hardware costs. Machine learning engineers adapting Meta's Llama 3 family of models often struggle with memory fragmentation and slow step training speeds when using standard PyTorch fine-tuning scripts. If you attempt full parameter fine-tuning on consumer graphics hardware, your training process will crash instantly due to out-of-memory VRAM allocation failures.
-
-This developer guide details the complete fine-tuning pipeline for Meta's Llama 3 models using Low-Rank Adaptation (LoRA), Quantized Low-Rank Adaptation (QLoRA), and Unsloth's optimized Triton kernels. You'll obtain production PyTorch training code, dataset formatting scripts, hyperparameter guidelines, and GGUF quantization procedures for local Ollama serving.
+When you genuinely need domain behavior adaptation on a single 12-24 GB NVIDIA GPU, **QLoRA + Unsloth** cuts VRAM from ~80+ GB (full FP16 fine-tuning with AdamW) down to ~7-10 GB and trains roughly 2x faster via fused Triton kernels. Here is the working 2026 pipeline using modern TRL `SFTConfig`, actual assistant-only loss masking, and valid GGUF export.
 
 <AudioPlayer src="/static/audio/fine-tuning-llama-3-lora-unsloth-guide.mp3" title="Listen to this article" />
 
-## Why Does Parameter Efficient Fine Tuning Reduce Hardware Requirements?
+---
 
-Parameter efficient fine tuning reduces hardware requirements by freezing base model weights and training a small set of low-rank adapter matrices attached to transformer attention layers. During full parameter fine-tuning of an eight-billion parameter model, PyTorch must store thirty-two gigabytes of base model weights, sixty-four gigabytes of gradient states, and ninety-six gigabytes of Adam optimizer states in VRAM. Parameter efficient techniques eliminate optimizer state overhead for base weights, reducing total VRAM consumption by over eighty percent.
+## 1. Why QLoRA Fits an 8B Model on a Consumer GPU
+
+Full fine-tuning of an 8B model in FP16/BF16 stores ~16 GB of weights, ~16 GB of gradients, and ~32-48 GB of AdamW optimizer states before counting activations. **QLoRA** freezes base weights in 4-bit NormalFloat (`nf4`, ~5.5 GB) and trains small low-rank adapter matrices (`A` and `B`) on all linear projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`).
 
 ![QLoRA 4-Bit Quantization](/static/images/fine-tuning-llama-3-lora-unsloth-guide-qlora-architecture.jpg)
 
-To understand this memory reduction, we examine how Low-Rank Adaptation decomposes weight update matrices during backpropagation. Instead of updating a dense weight matrix directly, LoRA factorizes the update matrix into two low-rank matrices whose rank is significantly smaller than the model's hidden dimension. This matrix factorization reduces trainable parameters from eight billion down to less than fifty million parameters.
+One architectural detail people routinely miscalculate on Llama 3 / 3.1 8B: it uses **Grouped Query Attention (GQA)** (32 query heads, 8 KV heads), so `k_proj` and `v_proj` project to `1024` rather than `4096`:
 
 ```python
-# PyTorch script demonstrating LoRA rank matrix parameter counting
-def calculate_lora_trainable_parameters(
-    hidden_dim: int = 4096,
-    num_layers: int = 32,
-    lora_rank: int = 16,
-    target_modules: list[str] = ["q_proj", "k_proj", "v_proj", "o_proj"]
-) -> int:
-    # Each target projection layer gets matrix A (hidden x rank) and B (rank x hidden)
-    params_per_matrix = 2 * hidden_dim * lora_rank
-    matrices_per_layer = len(target_modules)
-    total_lora_params = num_layers * matrices_per_layer * params_per_matrix
-    return total_lora_params
+def estimate_llama3_8b_lora_params(rank: int = 16, num_layers: int = 32) -> int:
+    # Llama 3 / 3.1 8B dimensions: hidden=4096, kv=1024 (GQA 8 heads), mlp=14336
+    projections = [
+        (4096, 4096),   # q_proj
+        (4096, 1024),   # k_proj (GQA)
+        (4096, 1024),   # v_proj (GQA)
+        (4096, 4096),   # o_proj
+        (4096, 14336),  # gate_proj
+        (4096, 14336),  # up_proj
+        (14336, 4096),  # down_proj
+    ]
+    per_layer = sum((in_dim + out_dim) * rank for in_dim, out_dim in projections)
+    return per_layer * num_layers
 
-# Calculate trainable parameters for Llama-3-8B model with rank 16
-trainable_params = calculate_lora_trainable_parameters(lora_rank=16)
-print(f"Total LoRA trainable parameters: {trainable_params:,} ({trainable_params / 8e9 * 100:.2f}% of base model)")
+trainable = estimate_llama3_8b_lora_params(rank=16)
+print(f"Trainable LoRA params (r=16, all linear layers): {trainable:,} (~{trainable / 8.03e9 * 100:.2f}%)")
+# -> 41,943,040 (~0.52% of 8.03B base parameters)
 ```
 
-The Python snippet above shows that configuring a rank of sixteen across all core attention projection layers yields roughly forty-one million trainable parameters. Training less than one percent of total model parameters drastically slashes VRAM demands, enabling fine-tuning on GPUs with sixteen gigabytes of memory.
+## 2. Loading Llama 3.1 8B with Unsloth Triton Kernels
 
-Quantized Low-Rank Adaptation (QLoRA) compresses base model weights further by converting them into a specialized 4-bit NormalFloat data type. QLoRA introduces double quantization and paged optimizers to prevent memory spikes during gradient updates. As a result, software developers can fine-tune an 8B parameter model on a single desktop GPU like an RTX 4080 without sacrificing output accuracy.
-
-Memory allocation stability during training depends heavily on preventing gradient accumulation overflow in VRAM. Standard PyTorch autograd engine builds large dynamic computational graphs that fragment memory unless carefully bounded. Combining QLoRA parameter reduction with gradient checkpointing maintains a stable memory footprint throughout long training epochs.
-
-Evaluating loss convergence curves during early training steps provides immediate feedback on hyperparameter choices. If training loss remains flat or explodes toward infinity, adapter rank or learning rate parameters require instant adjustment. Parameter efficient techniques allow engineers to run quick hyperparameter sweeps within hours rather than waiting days for full training runs.
-
-## How Do Unsloth Custom Triton Kernels Accelerate Model Training?
-
-Unsloth custom Triton kernels accelerate model training by rewriting PyTorch manual backpropagation loops into hand-optimized GPU C++ and OpenAI Triton code. Standard Hugging Face Transformers and PEFT training routines rely on generic PyTorch autograd mechanics that execute hundreds of separate CUDA kernel launches per step. Unsloth fuses attention calculations, RoPE positional embeddings, RMSNorm layer normalization, and cross-entropy loss functions into unified Triton kernels, eliminating kernel overhead.
+Unsloth fuses RoPE, RMSNorm, cross-entropy, and LoRA backprop into Triton kernels and offloads checkpoint activations smartly with `use_gradient_checkpointing="unsloth"`:
 
 ![Unsloth Custom Triton Kernels](/static/images/fine-tuning-llama-3-lora-unsloth-guide-unsloth-kernels.jpg)
 
-Through custom GPU kernel fusion, Unsloth increases training throughput by two to five times while reducing peak VRAM consumption by an additional sixty percent. These speed gains allow machine learning teams to complete instruction tuning runs in thirty minutes on accessible cloud GPU instances.
-
 ```python
-# Unsloth fine-tuning setup script for Llama-3-8B model
 from unsloth import FastLanguageModel
-import torch
 
-def initialize_unsloth_model(model_name: str, max_seq_length: int = 2048):
-    # Load 4-bit quantized base model with custom Triton kernel bindings
-    model, tokenizer = FastLanguageModel.from_pretrained(
-        model_name=model_name,
-        max_seq_length=max_seq_length,
-        dtype=None,  # Auto-detect float16 or bfloat16 based on GPU
-        load_in_4bit=True
-    )
-    
-    # Configure LoRA adapter targets with optimized gradient tracking
-    model = FastLanguageModel.get_peft_model(
-        model,
-        r=16,
-        target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
-        lora_alpha=16,
-        lora_dropout=0,  # Optimized zero dropout for Unsloth speedup
-        bias="none",
-        use_gradient_checkpointing="unsloth"
-    )
-    print("Initialized Unsloth FastLanguageModel successfully.")
-    return model, tokenizer
+MAX_SEQ_LENGTH = 2048
 
-if __name__ == "__main__":
-    m, t = initialize_unsloth_model("unsloth/llama-3-8b-Instruct-bnb-4bit")
+model, tokenizer = FastLanguageModel.from_pretrained(
+    model_name="unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit",
+    max_seq_length=MAX_SEQ_LENGTH,
+    dtype=None,         # Auto-picks BF16 on Ampere/Hopper, FP16 on Turing
+    load_in_4bit=True,
+)
+
+model = FastLanguageModel.get_peft_model(
+    model,
+    r=16,
+    target_modules=[
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+    ],
+    lora_alpha=16,
+    lora_dropout=0,     # 0 enables Unsloth fast patching
+    bias="none",
+    use_gradient_checkpointing="unsloth",
+    random_state=3407,
+)
 ```
 
-The Python code above illustrates how Unsloth replaces standard Hugging Face model loading with high-performance model wrappers. Setting `use_gradient_checkpointing="unsloth"` utilizes offloaded RAM checkpointing, allowing developers to process batch sizes twice as large as standard PyTorch training scripts allow.
+## 3. Dataset Formatting & Actual Response-Only Loss Masking
 
-Manual backward pass implementations inside Unsloth compute gradients for LoRA adapter matrices directly without constructing heavy intermediate autograd graphs. By computing partial derivatives manually inside Triton C++ wrappers, Unsloth skips saving activation tensors that standard PyTorch models hold in VRAM. This low-level optimization prevents out-of-memory errors during long context training sequences.
-
-Bfloat16 precision support in Unsloth preserves numerical stability across deep transformer layers on modern NVIDIA Ampere and Hopper architectures. Compared to conventional FP16 mixed precision, BF16 provides a wider dynamic exponent range that prevents underflow during loss calculation. Using BF16 precision within Triton kernels ensures stable gradient propagation throughout training.
-
-Integration with Hugging Face's SFTTrainer allows developers to retain familiar dataset loading pipelines while benefiting from Unsloth's underlying kernel speedups. Unsloth patches Hugging Face trainer classes automatically upon initialization, ensuring full backward compatibility with existing training workflows.
-
-## How Do You Prepare Instruction Datasets for Llama 3 Chat Templates?
-
-You prepare instruction datasets for Llama 3 chat templates by formatting raw prompt-response pairs into Meta's specific header token syntax and applying proper loss masking during tokenization. Llama 3 models utilize special header tokens like `<|start_header_id|>`, `<|end_header_id|>`, and `<|eot_id|>` to distinguish system prompt rules, user questions, and assistant responses. If your dataset formatting script omits these special tokens or misaligns sequence boundaries, the fine-tuned model will generate broken formatting syntax in production.
+Formatting conversations with Llama 3's chat template (`<|start_header_id|>`, `<|end_header_id|>`, `<|eot_id|>`) is only half the job. If you train on the full sequence without masking prompt tokens, the model wastes gradient steps memorizing your system prompt and user questions.
 
 ![Dataset Prep & Loss Masking](/static/images/fine-tuning-llama-3-lora-unsloth-guide-dataset-formatting.jpg)
 
-Loss masking is equally critical during dataset preparation to ensure the model learns to generate assistant answers rather than memorizing user prompt questions. During backpropagation, cross-entropy loss calculations must ignore prompt question tokens by assigning `-100` label indices to all input tokens preceding the assistant response header.
+Use `tokenizer.apply_chat_template()` and Unsloth's **`train_on_responses_only`** wrapper so loss (`-100` ignore index) is computed **strictly on assistant turns**:
 
 ```python
-# Dataset formatting script applying Llama 3 chat template and loss masking
-def format_llama3_chat_prompt(sample: dict, tokenizer) -> dict:
-    messages = [
-        {"role": "system", "content": "You are an expert Python engineering assistant."},
-        {"role": "user", "content": sample["instruction"]},
-        {"role": "assistant", "content": sample["response"]}
-    ]
-    
-    # Apply official Llama 3 Jinja template to construct formatted text string
-    formatted_text = tokenizer.apply_chat_template(
-        messages,
-        tokenize=False,
-        add_generation_prompt=False
-    )
-    return {"text": formatted_text}
+from trl import SFTConfig, SFTTrainer
+from unsloth import is_bfloat16_supported
+from unsloth.chat_templates import train_on_responses_only
 
-# Example validation of template text formatting
-print("Formatted chat template function constructed successfully.")
+def format_batch(examples: dict) -> dict:
+    texts = [
+        tokenizer.apply_chat_template(
+            convo,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        for convo in examples["conversations"]
+    ]
+    return {"text": texts}
+
+train_dataset = raw_train_dataset.map(format_batch, batched=True)
+eval_dataset = raw_eval_dataset.map(format_batch, batched=True)
+
+trainer = SFTTrainer(
+    model=model,
+    processing_class=tokenizer,
+    train_dataset=train_dataset,
+    eval_dataset=eval_dataset,
+    args=SFTConfig(
+        output_dir="./llama31-lora-out",
+        dataset_text_field="text",
+        max_length=MAX_SEQ_LENGTH,
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=8, # Effective batch size = 16
+        warmup_steps=10,
+        num_train_epochs=2,
+        learning_rate=2e-4,
+        fp16=not is_bfloat16_supported(),
+        bf16=is_bfloat16_supported(),
+        optim="adamw_8bit",
+        weight_decay=0.01,
+        lr_scheduler_type="cosine",
+        eval_strategy="steps",
+        eval_steps=50,
+        logging_steps=10,
+        seed=3407,
+    ),
+)
+
+# Mask system + user tokens (-100) so only assistant tokens contribute to loss
+trainer = train_on_responses_only(
+    trainer,
+    instruction_part="<|start_header_id|>user<|end_header_id|>\n\n",
+    response_part="<|start_header_id|>assistant<|end_header_id|>\n\n",
+)
+
+trainer.train()
 ```
 
-The Python snippet above shows how Hugging Face tokenizers apply official Jinja template rules to generate compliant text strings. Using `tokenizer.apply_chat_template()` guarantees that special header control tokens insert into text sequences at exact structural positions required by Llama 3's pre-trained attention layers.
-
-Tokenizing text sequences requires setting fixed maximum sequence lengths to prevent dynamic padding memory allocation overhead. Setting `max_seq_length=2048` truncates oversized dataset samples while padding shorter sequences to uniform batch boundaries. Truncating text gracefully prevents hidden sequence corruption during tokenization.
-
-Filtering corrupt, duplicate, or low-quality training samples from your dataset is necessary before launching training runs. Fine-tuning models on noisy datasets introduces instruction degeneration, where the model echoes prompt text or generates repetitive phrasing loops. Pre-cleaning datasets using deduplication and length filtering guarantees high model output quality.
-
-Data collusion between training and evaluation splits invalidates benchmark validation metrics. Separating evaluation datasets prior to tokenization ensures that loss metrics reflect real generalization performance rather than memorized dataset sequences. Maintaining strict dataset split boundaries ensures trustworthy validation tracking.
-
-## How Do You Tune LoRA Rank and Alpha Parameters for Optimal Accuracy?
-
-You tune LoRA rank and alpha parameters for optimal accuracy by balancing adapter parameter capacity against overfitting risks, using a default alpha-to-rank ratio of one to one or two to one. The LoRA rank parameter determines the inner dimension of low-rank update matrices, controlling how much adaptation capacity the adapter adds to the base model. Setting rank values too low limits the model's ability to learn complex domain knowledge, while setting rank values too high increases VRAM footprint and risks memorizing small training datasets.
+## 4. Hyperparameter Rules of Thumb
 
 ![LoRA Hyperparameter Tuning](/static/images/fine-tuning-llama-3-lora-unsloth-guide-hyperparameter-tuning.jpg)
 
-The scaling parameter, `lora_alpha`, acts as a constant multiplier over adapter weights, adjusting the magnitude of adapter updates relative to frozen base model parameters. A standard empirical practice sets `lora_alpha` equal to `lora_rank` or `2 * lora_rank`, providing stable numerical scaling across gradient steps without requiring manual learning rate recalculation.
+- **Target all 7 linear layers at `r=16`:** Consistently beats attention-only (`q_proj`, `v_proj`) at `r=64`.
+- **Keep `lora_alpha = r` (or `2 * r`) and `lr = 2e-4`:** Watch `eval_loss` closely; on 500-2,000 clean samples, overfitting usually starts after 2-3 epochs (when `train_loss` keeps dropping while `eval_loss` rises).
+- **Clean data beats bigger rank:** Deduplicate near-identical prompts and verify zero train/eval leakage before touching hyperparameters.
 
-```python
-# Script configuring SFTTrainer with optimized LoRA hyperparameters
-from trl import SFTTrainer
-from transformers import TrainingArguments
-
-def configure_fine_tuning_trainer(model, tokenizer, dataset):
-    training_args = TrainingArguments(
-        output_dir="./llama3_lora_results",
-        per_device_train_batch_size=4,
-        gradient_accumulation_steps=4,
-        warmup_steps=10,
-        max_steps=60,
-        learning_rate=2e-4,  # Standard learning rate for QLoRA fine-tuning
-        fp16=not torch.cuda.is_bf16_supported(),
-        bf16=torch.cuda.is_bf16_supported(),
-        logging_steps=1,
-        optim="adamw_8bit",  # Use 8-bit AdamW to minimize VRAM footprint
-        weight_decay=0.01,
-        lr_scheduler_type="linear",
-        seed=3407
-    )
-    
-    trainer = SFTTrainer(
-        model=model,
-        tokenizer=tokenizer,
-        train_dataset=dataset,
-        dataset_text_field="text",
-        max_seq_length=2048,
-        dataset_num_proc=2,
-        args=training_args
-    )
-    return trainer
-```
-
-The configuration script above illustrates standard hyperparameter settings for fine-tuning Llama 3 using 8-bit AdamW optimizers. Setting `learning_rate=2e-4` with linear decay provides stable loss reduction across adapter matrices without destabilizing frozen base weights.
-
-Targeting all linear projection layers inside transformer blocks yields significantly higher adaptation quality than targetting query and value projection layers exclusively. Research shows that targeting `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, and `down_proj` layers simultaneously enables lower rank settings like `r=16` while outperforming restricted `r=64` configurations.
-
-Learning rate selection for QLoRA fine-tuning requires higher rates than full parameter tuning. Because base weights remain frozen and only adapter matrices accept updates, learning rates between `1e-4` and `3e-4` allow adapter parameters to converge rapidly without disrupting underlying base model representations.
-
-Monitoring evaluation loss curves alongside training loss curves detects early signs of dataset overfitting. If training loss continues dropping while validation loss ticks upward, training should be halted immediately. Applying early stopping callbacks prevents adapter parameters from overfitting to specialized training prompt patterns.
-
-## How Do You Export Fine Tuned Weights to GGUF for Local Serving?
-
-You export fine tuned weights to GGUF for local serving by merging low-rank adapter matrices back into base model weights, saving the combined model in 16-bit Hugging Face format, and converting the checkpoint using `llama.cpp` quantization tools. Quantizing fine-tuned weights into 4-bit or 5-bit GGUF files enables running your customized model locally inside Ollama or vLLM with low VRAM footprint.
+## 5. Exporting to GGUF (Ollama) or Merged Safetensors (vLLM)
 
 ![GGUF Export & Ollama Deployment](/static/images/fine-tuning-llama-3-lora-unsloth-guide-gguf-export.jpg)
 
-Unsloth includes native export methods that automate merging adapters and building GGUF quant files directly inside Python code. This built-in export capability eliminates the need to compile external `llama.cpp` C++ binaries manually.
+Choose export format based on your serving engine:
+- **Local / Ollama (`GGUF`):** Use `model.save_pretrained_gguf("out-gguf", tokenizer, quantization_method="q4_k_m")`.
+- **Production GPU serving (`vLLM`):** Export merged 16-bit Safetensors (`model.save_pretrained_merged("out-merged", tokenizer, save_method="merged_16bit")`) or serve multiple lightweight LoRA adapters dynamically via vLLM `--enable-lora`.
 
 ```python
-# Script demonstrating native GGUF export and Ollama Modelfile generation
-def export_model_to_gguf(model, tokenizer, output_dir: str):
-    print("Saving fine-tuned model and merging LoRA adapters...")
-    
-    # Save merged FP16 model and native 4-bit Q4_K_M GGUF file
-    model.save_pretrained_gguf(
-        output_dir,
-        tokenizer,
-        quantization_method="q4_k_m"
-    )
-    print(f"Exported Q4_K_M GGUF model successfully to {output_dir}")
+from pathlib import Path
 
-# Generate Modelfile for Ollama integration
-def generate_ollama_modelfile(gguf_filename: str) -> str:
-    modelfile_text = "FROM ./" + gguf_filename + "
-" + "PARAMETER temperature 0.2
-" + 'SYSTEM "You are a fine-tuned Python assistant."'
-    return modelfile_text
+model.save_pretrained_gguf(
+    "llama31-domain-gguf",
+    tokenizer,
+    quantization_method="q4_k_m",
+)
+
+modelfile = "\n".join([
+    "FROM ./llama31-domain-gguf/unsloth.Q4_K_M.gguf",
+    "PARAMETER temperature 0.2",
+    'SYSTEM "You are a concise Python engineering assistant."',
+])
+Path("Modelfile").write_text(modelfile + "\n", encoding="utf-8")
 ```
 
-The Python snippet above demonstrates how to execute GGUF export using Unsloth's native `.save_pretrained_gguf()` method. Exporting directly to `q4_k_m` format produces an optimized model file ready for instant local deployment.
+Then register and test locally: `ollama create llama31-domain -f Modelfile && ollama run llama31-domain`.
 
-Verifying exported GGUF model weight integrity requires testing text generation accuracy using local CLI runtimes before pushing checkpoints to production registries. Running test evaluation prompts through `llama-cli` confirms that special control tokens and character encoding mappings remained intact during quantization.
+## Frequently Asked Questions
 
-Deploying fine-tuned GGUF models into local Ollama daemons involves building a named model reference using `ollama create`. Developers point the command at the generated `Modelfile` to register the custom fine-tuned weights into Ollama's local model inventory.
+<FAQ>
+  <Question>How much GPU VRAM do I need to fine-tune Llama 3.1 8B with Unsloth?</Question>
+  <Answer>
+    With 4-bit QLoRA, `adamw_8bit`, and `use_gradient_checkpointing="unsloth"`, an 8B model at `max_length=2048` fits comfortably inside 10-12 GB VRAM (and can run on 8 GB GPUs with smaller batch sizes / shorter context).
+  </Answer>
 
-Managing versioned model artifacts requires storing fine-tuned adapter weights separately from base model weights in artifact registries. Storing compact twenty-megabyte adapter files alongside base model checksum references simplifies artifact versioning across engineering teams.
+  <Question>Does Unsloth work on Apple Silicon MacBooks?</Question>
+  <Answer>
+    No. Unsloth depends on NVIDIA CUDA / Triton kernels. On Apple Silicon Macs, use Apple's `mlx-lm` (`mlx_lm.lora`) instead.
+  </Answer>
 
-## What Are the Most Common Questions About Fine Tuning Llama 3?
-
-### How much VRAM is required to fine-tune Llama 3 8B with Unsloth and QLoRA?
-
-Fine-tuning Llama 3 8B with Unsloth and QLoRA requires a minimum of seven gigabytes of GPU VRAM when using a context sequence length of two thousand tokens. This memory efficiency enables fine-tuning on consumer graphics cards like NVIDIA RTX 3080 or RTX 4080 GPUs.
-
-### Should you fine-tune base Llama 3 models or instruct-tuned Llama 3 models?
-
-You should fine-tune instruct-tuned Llama 3 models if your target application requires chat interactions, instruction following, or tool calling. Base models require significantly larger instruction datasets to learn basic chat turn formatting rules.
-
-### How many training samples are needed for effective LoRA domain adaptation?
-
-For specialized task adaptation or style alignment, high-quality datasets containing five hundred to two thousand cleaned instruction samples yield strong results. Domain knowledge expansion requires larger datasets containing tens of thousands of samples.
-
-### Does QLoRA fine-tuning degrade model accuracy compared to full FP16 fine-tuning?
-
-Extensive empirical research shows that QLoRA fine-tuning with 4-bit NormalFloat quantization matches full FP16 fine-tuning accuracy across standard NLP benchmarks while using a fraction of the hardware memory.
-
-### Can you fine-tune Llama 3 models on Apple Silicon MacBooks using Unsloth?
-
-No, Unsloth requires NVIDIA CUDA GPUs and custom Triton kernel bindings. For fine-tuning open-weight models on Apple Silicon MacBooks, frameworks like MLX or Axolotl with PyTorch MPS backends represent the recommended choice.
-
-### What is the difference between LoRA rank and LoRA alpha parameters?
-
-LoRA rank defines the inner dimension of adapter matrices, determining total trainable parameter capacity. LoRA alpha is a scaling factor that scales adapter matrix weight updates during forward passes.
-
-## How Should You Deploy Fine Tuned Models to Production Clusters?
-
-You should deploy fine tuned models to production clusters by serving merged GGUF or Safetensors weights using high-throughput inference engines like vLLM or Ollama. Serving unmerged adapter weights in production introduces extra computation latency during inference forward passes. Merging LoRA adapters into base model parameters creates a single unified model checkpoint that executes at maximum inference speed.
-
-Establishing automated continuous integration pipelines for model fine-tuning guarantees reproducible model deployments. CI workflows should execute dataset validation checks, trigger automated fine-tuning jobs on cloud GPU workers, evaluate output perplexity against test benchmarks, and register validated GGUF artifacts into central model registries automatically.
-
-Monitoring inference performance and output quality across deployed fine-tuned endpoints provides continuous operational feedback. Tracking latency metrics, user feedback signals, and token generation speeds ensures your custom model maintains high service quality under real production workloads.
-
-By combining LoRA parameter efficiency, Unsloth Triton kernel acceleration, and structured GGUF export workflows, you establish an end-to-end model customization pipeline. This technical stack empowers software teams to adapt open-weight models efficiently without requiring expensive GPU cluster infrastructure.
-
-## You Might Also Like
-
-- [AI Coding Assistants: Best Practices for 2026](/en/blog/ai-coding-assistants)
-- [Cursor vs Claude Code: Which AI Coding Tool Actually Wins in 2026?](/en/blog/cursor-and-claude)
-- [Claude Code & Agentic Workflows: Autonomous Coding Loops, Eval Gates & Multi-Agent Architecture](/en/blog/claude-code-agentic-workflow-engineering)
-- [How I Actually Use ChatGPT, Claude, and Gemini for Development Work](/en/blog/ai-tools)
-
+  <Question>Should I fine-tune the Base model or Instruct model?</Question>
+  <Answer>
+    Start from the **Instruct** checkpoint (`Meta-Llama-3.1-8B-Instruct`) for chat, structured JSON, or tool-use tasks so you do not have to re-teach basic turn-taking and instruction following.
+  </Answer>
+</FAQ>
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A machine learning engineer is fine-tuning a Llama 3 8B model on a consumer GPU with 24GB of VRAM. They initially attempt full parameter fine-tuning but encounter an 'out-of-memory' error. Which factor is the primary cause of this memory exhaustion?",
+      "question": "What is the purpose of wrapping `SFTTrainer` with `train_on_responses_only()` when fine-tuning Llama 3.1 Instruct?",
       "options": [
-        "The model's base weights alone exceed the available VRAM.",
-        "The combined VRAM required for base model weights, gradient states, and Adam optimizer states far exceeds 24GB.",
-        "The dataset being used for fine-tuning is too large and cannot fit into VRAM.",
-        "The learning rate chosen for full parameter fine-tuning was too high, leading to memory fragmentation."
+        "It deletes the user prompt from the dataset before tokenization.",
+        "It masks system and user prompt tokens with label `-100` so cross-entropy loss is computed strictly on assistant responses.",
+        "It switches the optimizer from `adamw_8bit` to SGD.",
+        "It automatically exports the model to GGUF."
       ],
       "correctAnswer": 1,
-      "explanation": "Full parameter fine-tuning of an 8B model requires storing base weights (16GB in fp16), gradients (16GB), and Adam optimizer states (32 to 48GB), requiring upwards of 80 to 120GB VRAM. LoRA freezes base weights and trains lightweight rank-adapter matrices, reducing VRAM requirements to under 16GB."
+      "explanation": "Response-only loss masking stops the adapter from overfitting to prompt wording and focuses gradient updates purely on the desired assistant outputs."
     },
     {
-      "question": "A developer needs to fine-tune a Llama 3 model for a domain-specific task on hardware with limited VRAM (e.g., 16GB). They are considering using either LoRA or QLoRA. Which of the following statements accurately describes a key advantage of QLoRA over standard LoRA in this scenario?",
+      "question": "When should you choose QLoRA fine-tuning over RAG?",
       "options": [
-        "QLoRA trains a larger number of parameters, leading to higher model accuracy.",
-        "QLoRA eliminates the need for any optimizer states, unlike LoRA.",
-        "QLoRA further compresses base model weights using 4-bit NormalFloat, significantly reducing VRAM for the base model.",
-        "QLoRA completely removes the need for gradient checkpointing, simplifying the training process."
+        "Whenever you need the model to quote today's stock prices or constantly changing database records.",
+        "When you want to adapt output style, strict structured formatting, or domain-specific reasoning patterns rather than injecting live mutable facts.",
+        "Whenever your GPU has less than 4 GB VRAM.",
+        "To eliminate the need for any evaluation dataset."
       ],
-      "correctAnswer": 2,
-      "explanation": "Quantized Low-Rank Adaptation (QLoRA) compresses base model weights further by converting them into a specialized 4-bit NormalFloat data type. This direct compression of base weights is a key advantage for reducing VRAM consumption, especially on hardware with limited memory. LoRA reduces trainable parameters but doesn't quantize the base model weights themselves, which QLoRA does to achieve even greater memory savings."
+      "correctAnswer": 1,
+      "explanation": "RAG injects dynamic external knowledge at query time; fine-tuning adapts model behavior, formatting consistency, and domain conventions."
     }
   ]
 } />
 
+## You Might Also Like
+
+- [Fine-Tuning DeepSeek R1 with Unsloth & LoRA: Memory-Efficient Reasoning Models](/en/blog/deepseek-r1-fine-tuning-unsloth-lora)
+- [vLLM vs Ollama: Local LLM Throughput & GPU Benchmarks](/en/blog/vllm-vs-ollama-local-llm-benchmarking)
+- [Running Local AI Models with Ollama: My Journey from Server Bills to Privacy-First Development](/en/blog/running-local-ai-models-ollama)
+- [DeepSeek-R1 & Distilled Reasoning Models: Local vLLM Deployment, Quantization & Architecture](/en/blog/deepseek-r1-reasoning-patterns-local-vllm)
