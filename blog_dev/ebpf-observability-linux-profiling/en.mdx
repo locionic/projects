@@ -1,6 +1,7 @@
 ---
 title: 'eBPF in Production: Low-Overhead Linux Observability, Tracing, and Kernel Profiling'
 date: '2026-09-23'
+lastUpdated: '2026-12-19'
 summary: Implement low-overhead Linux kernel observability using eBPF. Profile system call latency, track memory allocations, and monitor network sockets without sidecars.
 tags:
 - ebpf
@@ -14,7 +15,7 @@ category: Tech
 images:
 - /static/images/ebpf-observability-linux-profiling.webp
 ---
-As systems engineers, we exist in a state of perpetual trade-off. We need deep, granular visibility into our production systems to debug performance regressions, identify security threats, and ensure reliability. Yet, the very act of observing often perturbs the system we're trying to measure. Traditional tools like `strace` can impose a crippling 100x performance penalty. Sidecar proxies, the cornerstone of many service meshes, add network latency and consume significant CPU and memory resources for every single pod. This is the "observability tax" - a price we pay in performance and complexity for insight. What if we could achieve near-zero overhead observability by safely programming the kernel itself? This isn't a hypothetical; it's the production reality enabled by eBPF.
+As systems engineers, we exist in a state of perpetual trade-off. We need deep, granular visibility into our production systems to debug performance regressions, identify security threats, and ensure reliability. Yet, the very act of observing often perturbs the system we're trying to measure. Traditional tools like `strace` can impose a severe performance penalty (often 10x to 100x slowdown in syscall-heavy workloads). Sidecar proxies, the cornerstone of many service meshes, add network latency and consume significant CPU and memory resources for every single pod. This is the "observability tax" - a price we pay in performance and complexity for insight. What if we could achieve near-zero overhead observability by safely programming the kernel itself? This isn't a hypothetical; it's the production reality enabled by eBPF.
 
 <AudioPlayer src="/static/audio/ebpf-observability-linux-profiling.mp3" title="Listen to this article" />
 
@@ -79,7 +80,7 @@ We will accomplish this by attaching eBPF programs to two tracepoints: `sys_ente
 
 ### The eBPF Kernel Program (C)
 
-The C program contains the logic that will run inside the kernel. We'll use a `BPF_HASH_MAP` to store the start timestamp when a process enters the syscall and a `BPF_RINGBUF` to send the final event data to userspace. The ring buffer is the modern, preferred way to send high-volume data as it's memory-efficient and doesn't drop data under load, unlike its predecessor, the perf buffer.
+The C program contains the logic that will run inside the kernel. We'll use a `BPF_HASH_MAP` to store the start timestamp when a process enters the syscall and a `BPF_RINGBUF` to send the final event data to userspace. The ring buffer is the modern, preferred way to send high-volume data because it shares a single memory buffer across CPUs and preserves event ordering (if userspace falls behind and the fixed-size buffer fills up, `bpf_ringbuf_reserve()` returns `NULL` and events are still dropped, so size it for your peak burst).
 
 ```c
 // File: syscall_tracer.c
@@ -98,12 +99,18 @@ struct event {
     char filename[MAX_FILENAME_LEN];
 };
 
-// Map to store start timestamps, keyed by thread ID (TID)
+// Data captured at syscall entry and looked up at syscall exit
+struct start_data {
+    u64 ts;
+    const char *filename;
+};
+
+// Map to store entry timestamp and filename pointer, keyed by thread ID (TID)
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 10240);
     __type(key, u32);
-    __type(value, u64);
+    __type(value, struct start_data);
 } start SEC(".maps");
 
 // Ring buffer to send events to userspace
@@ -117,10 +124,13 @@ SEC("tracepoint/syscalls/sys_enter_openat")
 int tracepoint__syscalls__sys_enter_openat(struct trace_event_raw_sys_enter* ctx) {
     u64 id = bpf_get_current_pid_tgid();
     u32 tid = (u32)id;
-    u64 ts = bpf_ktime_get_ns();
+    struct start_data data = {
+        .ts = bpf_ktime_get_ns(),
+        // ctx->args[1] is const char *pathname on sys_enter_openat
+        .filename = (const char *)ctx->args[1],
+    };
 
-    // Store the start timestamp
-    bpf_map_update_elem(&start, &tid, &ts, BPF_ANY);
+    bpf_map_update_elem(&start, &tid, &data, BPF_ANY);
     return 0;
 }
 
@@ -129,15 +139,16 @@ SEC("tracepoint/syscalls/sys_exit_openat")
 int tracepoint__syscalls__sys_exit_openat(struct trace_event_raw_sys_exit* ctx) {
     u64 id = bpf_get_current_pid_tgid();
     u32 tid = (u32)id;
-    u64 *ts_ptr;
+    struct start_data *data_ptr;
 
-    // Retrieve start timestamp
-    ts_ptr = bpf_map_lookup_elem(&start, &tid);
-    if (ts_ptr == 0) {
+    // Retrieve entry data (sys_exit_openat does not expose syscall arguments)
+    data_ptr = bpf_map_lookup_elem(&start, &tid);
+    if (!data_ptr) {
         return 0; // Missed the entry event
     }
 
-    u64 latency = bpf_ktime_get_ns() - *ts_ptr;
+    u64 latency = bpf_ktime_get_ns() - data_ptr->ts;
+    const char *filename_ptr = data_ptr->filename;
     bpf_map_delete_elem(&start, &tid);
 
     // Filter out very short-lived events
@@ -159,9 +170,7 @@ int tracepoint__syscalls__sys_exit_openat(struct trace_event_raw_sys_exit* ctx) 
     // Get command name
     bpf_get_current_comm(&e->comm, sizeof(e->comm));
 
-    // Get filename from the context (ctx->args[1] is the char *pathname)
-    // Using bpf_probe_read_user_str for safe access to userspace memory
-    const char __user *filename_ptr = (const char __user *)ctx->args[1];
+    // Read filename safely from userspace memory using the pointer saved at entry
     bpf_probe_read_user_str(&e->filename, sizeof(e->filename), filename_ptr);
 
     // Submit the event to userspace
@@ -200,26 +209,35 @@ struct event {
 };
 BPF_RINGBUF_OUTPUT(events, 8);
 
-BPF_HASH(start, u32);
+struct start_data {
+    u64 ts;
+    const char *filename;
+};
+
+BPF_HASH(start, u32, struct start_data);
 
 int tracepoint__syscalls__sys_enter_openat(struct tracepoint__syscalls__sys_enter_openat *args) {
     u64 id = bpf_get_current_pid_tgid();
     u32 tid = (u32)id;
-    u64 ts = bpf_ktime_get_ns();
-    start.update(&tid, &ts);
+    struct start_data data = {
+        .ts = bpf_ktime_get_ns(),
+        .filename = args->filename,
+    };
+    start.update(&tid, &data);
     return 0;
 }
 
 int tracepoint__syscalls__sys_exit_openat(struct tracepoint__syscalls__sys_exit_openat *args) {
     u64 id = bpf_get_current_pid_tgid();
     u32 tid = (u32)id;
-    u64 *ts_ptr = start.lookup(&tid);
+    struct start_data *data_ptr = start.lookup(&tid);
 
-    if (ts_ptr == 0) {
+    if (!data_ptr) {
         return 0;
     }
 
-    u64 latency = bpf_ktime_get_ns() - *ts_ptr;
+    u64 latency = bpf_ktime_get_ns() - data_ptr->ts;
+    const char *filename_ptr = data_ptr->filename;
     start.delete(&tid);
 
     if (latency < 1000) {
@@ -234,9 +252,6 @@ int tracepoint__syscalls__sys_exit_openat(struct tracepoint__syscalls__sys_exit_
     e->pid = id >> 32;
     e->latency_ns = latency;
     bpf_get_current_comm(&e->comm, sizeof(e->comm));
-    
-    // The filename is the second argument to openat
-    const char __user* filename_ptr = (const char __user*)args->filename;
     bpf_probe_read_user_str(&e->filename, sizeof(e->filename), filename_ptr);
 
     events.ringbuf_submit(e, 0);
@@ -280,28 +295,11 @@ BCC's magic lies in its runtime compilation. It simplifies development but requi
 
 For production services, Go combined with the `cilium/ebpf` library provides a robust, performant, and self-contained solution. This workflow follows the "Compile Once, Run Everywhere" (CO-RE) paradigm. The C code is compiled ahead of time into an ELF object file, which is then embedded into the Go binary.
 
-First, let's set up the build process using `go generate`.
+First, install `bpf2go` (or invoke it directly with `go run` via a `//go:generate` directive in `go_loader.go`):
 
 ```bash
-# Install the bpf2go tool
+# Optional: install bpf2go locally
 go install github.com/cilium/ebpf/cmd/bpf2go@latest
-
-# Create a build file
-# File: build.go
-//go:build ignore
-
-package main
-
-import (
-    "log"
-    "github.com/cilium/ebpf/cmd/bpf2go"
-)
-
-func main() {
-    if err := bpf2go.Generate("syscall_bpf", []string{"syscall_tracer.c"}, "-O2 -g -Wall"); err != nil {
-        log.Fatalf("Generating eBPF Go bindings: %v", err)
-    }
-}
 ```
 
 Now, run `go generate` in your project directory. This will compile `syscall_tracer.c` and create `syscall_bpf.go` containing the compiled bytecode and Go structs for accessing maps and programs.
@@ -329,7 +327,7 @@ import (
     "github.com/cilium/ebpf/ringbuf"
 )
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go syscall_bpf syscall_tracer.c -- -O2 -g -Wall
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -type event -cflags "-O2 -g -Wall" syscall_bpf syscall_tracer.c
 
 func main() {
     stopper := make(chan os.Signal, 1)
@@ -420,10 +418,10 @@ By moving this logic from a userspace sidecar into kernel-level eBPF programs, C
 
 ## You Might Also Like
 
-- [Real-Time Voice AI: Streaming Whisper Transcription with WebRTC & WebSockets in Rust](/en/blog/local-whisper-streaming-transcription-webrtc)
-- [Compiling C Programs with Make: What I Wish I Knew](/en/blog/compiling-c-programs-with-make-a-step-by)
-- [Unwritten Rules of Terminal Programs](/en/blog/unwritten-rules-of-terminal-programs)
-- [Why pipes sometimes get \"stuck\": buffering](/en/blog/why-pipes-sometimes-get-stuck-buffering)
+- [eBPF & Cilium in Kubernetes: High-Throughput Routing, Network Policies & Hubble Observability](/en/blog/ebpf-cilium-kubernetes-networking-observability)
+- [eBPF Security Observability with Cilium Tetragon: Real-Time Runtime Enforcement in Kubernetes](/en/blog/ebpf-cilium-tetragon-kubernetes-security)
+- [OpenTelemetry Collector & eBPF in Production: Zero-Code Tracing, Metrics & Prometheus Pipelines](/en/blog/opentelemetry-collector-ebpf-kubernetes-production)
+- [Linux cgroups v2 Memory Throttling and the OOM Killer Explained](/en/blog/linux-cgroups-v2-memory-throttling-oom-killer)
 
 
 ## Test Your Knowledge
@@ -435,11 +433,11 @@ By moving this logic from a userspace sidecar into kernel-level eBPF programs, C
       "options": [
         "eBPF XDP (eXpress Data Path) for network packet inspection.",
         "eBPF TC (Traffic Control) hooks for network policy enforcement.",
-        "eBPF kprobes attached to system call entry/exit points.",
+        "eBPF tracepoints/kprobes attached to system call entry/exit points.",
         "eBPF maps for storing large datasets of application logs."
       ],
       "correctAnswer": 2,
-      "explanation": "EBPF kprobes allow dynamic instrumentation of kernel functions, including system calls, with minimal overhead. This enables precise measurement of system call latency without the significant performance penalty associated with tools like `strace`. XDP and TC hooks are primarily for networking, and eBPF maps are for data storage/communication, not direct instrumentation."
+      "explanation": "eBPF tracepoints (like `sys_enter_openat`/`sys_exit_openat`) and kprobes allow low-overhead instrumentation of system calls in the kernel. This enables precise measurement of system call latency without the significant performance penalty associated with `strace`. XDP and TC hooks are primarily for networking, and eBPF maps are for data storage/communication, not direct instrumentation."
     },
     {
       "question": "When deploying eBPF programs for production observability, a key concern is ensuring system stability and security. Which characteristic of eBPF directly addresses the risk of malicious or buggy programs crashing the kernel or accessing unauthorized memory?",

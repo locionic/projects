@@ -2,7 +2,7 @@
 title: "ScyllaDBとSeastarのアーキテクチャ：スレッドパーコア実行、Shared-Nothing C++、P99レイテンシ"
 images: ['/static/images/scylladb-seastar-asynchronous-thread-per-core.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["database", "scylladb", "cassandra", "c++", "performance"]
 category: Tech
 draft: false
@@ -49,6 +49,8 @@ Seastarは、Futureベースの非同期プログラミングモデルを採用�
 
 ```cpp
 // Example: Seastar asynchronous I/O
+#include <algorithm>
+#include <iostream>
 #include <seastar/core/app-template.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/file.hh>
@@ -57,16 +59,18 @@ Seastarは、Futureベースの非同期プログラミングモデルを採用�
 
 // Function to write data asynchronously to a file
 seastar::future<> write_to_file(const seastar::sstring& filename, const seastar::sstring& data) {
-    // Open the file asynchronously. O_CREAT | O_TRUNC | O_WRONLY are standard flags.
-    // 0644 is file permissions.
-    return seastar::open_file_dma(filename, seastar::open_flags::rw_create | seastar::open_flags::truncate).then([data](seastar::file f) {
-        // Allocate a DMA-aligned buffer for efficient I/O
-        auto buffer = seastar::temporary_buffer<char>::aligned(4096, data.size());
+    // Open the file asynchronously with write, create, and truncate flags.
+    return seastar::open_file_dma(filename, seastar::open_flags::wo | seastar::open_flags::create | seastar::open_flags::truncate).then([filename, data](seastar::file f) {
+        // Allocate a DMA-aligned buffer (both pointer and size must be aligned for O_DIRECT)
+        const size_t align = f.disk_write_dma_alignment();
+        const size_t aligned_size = (data.size() + align - 1) & ~(align - 1);
+        auto buffer = seastar::temporary_buffer<char>::aligned(align, aligned_size);
+        std::fill(buffer.begin(), buffer.end(), '\0');
         std::copy(data.begin(), data.end(), buffer.begin());
 
-        // Write the buffer to the file asynchronously
-        return f.dma_write(buffer.get(), 0, buffer.size()).then([f = std::move(f), buffer = std::move(buffer)] (size_t bytes_written) {
-            std::cout << "Wrote " << bytes_written << " bytes to " << f.get_path() << std::endl;
+        // Write the buffer to the file asynchronously (offset, buffer, length)
+        return f.dma_write(0, buffer.get(), buffer.size()).then([filename, f = std::move(f), buffer = std::move(buffer)](size_t bytes_written) mutable {
+            std::cout << "Wrote " << bytes_written << " bytes to " << filename << std::endl;
             // Close the file asynchronously
             return f.close();
         });
@@ -80,15 +84,17 @@ seastar::future<> write_to_file(const seastar::sstring& filename, const seastar:
 // Function to read data asynchronously from a file
 seastar::future<seastar::sstring> read_from_file(const seastar::sstring& filename) {
     return seastar::open_file_dma(filename, seastar::open_flags::ro).then([filename](seastar::file f) {
-        // Get file size to allocate buffer
+        // Get file size to allocate a DMA-aligned buffer
         return f.size().then([f = std::move(f), filename](uint64_t size) mutable {
-            auto buffer = seastar::temporary_buffer<char>::aligned(4096, size);
-            // Read into the buffer asynchronously
-            return f.dma_read(buffer.get(), 0, size).then([f = std::move(f), buffer = std::move(buffer)](size_t bytes_read) mutable {
-                std::cout << "Read " << bytes_read << " bytes from " << f.get_path() << std::endl;
+            const size_t align = f.disk_read_dma_alignment();
+            const size_t aligned_size = (size + align - 1) & ~(align - 1);
+            auto buffer = seastar::temporary_buffer<char>::aligned(align, aligned_size);
+            // Read into the buffer asynchronously (offset, buffer, length)
+            return f.dma_read(0, buffer.get(), aligned_size).then([f = std::move(f), filename, buffer = std::move(buffer)](size_t bytes_read) mutable {
+                std::cout << "Read " << bytes_read << " bytes from " << filename << std::endl;
                 // Close the file asynchronously
-                return f.close().then([buffer = std::move(buffer)]() mutable {
-                    return seastar::sstring(buffer.begin(), buffer.size());
+                return f.close().then([buffer = std::move(buffer), bytes_read]() mutable {
+                    return seastar::sstring(buffer.get(), bytes_read);
                 });
             });
         });
@@ -146,6 +152,8 @@ ScyllaDBは、可能な限りカーネルのブロックレイヤーをバイパ
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <cerrno>
+#include <cstring>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -285,9 +293,9 @@ ScyllaDBのアーキテクチャ上の選択は、高スループット（例：
     *   **修正:** `isolcpus`または`cpuset`カーネルパラメータが`/etc/default/grub`（または同等）でScyllaDB用にコアを分離するように正しく設定されていることを確認してください。RHEL/CentOSでは`tuned-adm profile scylla`を使用するか、`irqbalance`を手動で設定してScyllaDBコアへの割り込みルーティングを避けてください。`lscpu -e`と`taskset -cp <pid>`で確認してください。
 
 2.  **NUMAの不整合:**
-    *   **症状:** `numastat -m`で高い`numa_hit`と`numa_miss`メトリクス、または`perf`が顕著なリモートメモリアクセスを示している。
+    *   **症状:** `numastat -m`で高い`numa_miss`や`numa_foreign`メトリクス（注: 高い`numa_hit`は正常な状態です）、または`perf`が顕著なリモートメモリアクセスを示している。
     *   **原因:** ScyllaDBプロセスがそれぞれのNUMAノードに正しくバインドされていないか、メモリがリモートノードから割り当てられている。
-    *   **修正:** ScyllaDBは通常、NUMAバインディングを自動的に処理します。`numactl`がインストールされていることを確認してください。NUMA関連の警告がないかScyllaDBログをチェックしてください。`scylla.yaml` `smp`および`memory`の設定がハードウェアに適していることを確認してください。例えば、2つのNUMAノードがある場合、`smp`は総コア数の半分、メモリは総RAMの半分であるべきです。
+    *   **修正:** ScyllaDBは通常、NUMAバインディングを自動的に処理します。`numactl`がインストールされていることを確認してください。NUMA関連の警告がないかScyllaDBログをチェックしてください。`--smp`および`--memory`の設定（`/etc/scylla.d/cpuset.conf`、systemdのオーバーライド、または`scylla_setup`で設定）が、NUMAノード単位ではなくホスト全体の専用コア数および割り当てRAMと一致していることを確認してください。
 
 3.  **`io_uring` / AIOリソースの不足:**
     *   **症状:** ログにI/Oキュー深度の警告、高速ストレージにもかかわらず高いディスクI/Oレイテンシー、`iostat`が高い`await`時間を示している。
@@ -307,9 +315,9 @@ ScyllaDBのアーキテクチャ上の選択は、高スループット（例：
 
 ## こちらもおすすめ
 
-- [Node.jsからBun 1.2への本番環境移行：フルスタックHTTP、SQLite、パッケージパフォーマンス](/ja/blog/bun-1-2-production-migration-guide)
-- [TursoとlibSQL: 低レイテンシーバックエンドのための分散SQLiteと組み込みレプリカ](/ja/blog/turso-libsql-distributed-sqlite-edge-replicas)
-- [PrismaとTypeScriptを用いたデータベースシーディング戦略](/ja/blog/prisma-seed-typescript-strategies)
+- [2026年版ScyllaDB対ApacheCassandra: P99レイテンシー、C++Seastar、TCOベンチマーク](/ja/blog/scylladb-vs-cassandra-latency-benchmarks)
+- [2026年におけるKafka対Redpanda：スレッドパーコアアーキテクチャ、ゼロディスクキャッシュ、P99レイテンシベンチマーク](/ja/blog/redpanda-vs-kafka-event-streaming-2026)
+- [RedisからValkey 8への本番環境移行: 無停止レプリケーションとレイテンシベンチマーク](/ja/blog/valkey-vs-redis-7-migration-benchmarks)
 - [ハイパーグロースのための最新データベースシャーディング戦略](/ja/blog/db-sharding)
 
 
@@ -352,7 +360,7 @@ ScyllaDBのアーキテクチャ上の選択は、高スループット（例：
     ScyllaDBは「共有なし、スレッド・パー・コア」モデルを採用しています。各CPUコアは、独自のローカルメモリ、ネットワーク、I/Oキューを持つ専用のSeastarスレッドを実行します。コア内の並行処理は、Futureと継続を使用した協調的マルチタスクによって管理されます。コア間の通信は、明示的なメッセージパッシングを介して行われ、共有メモリの競合やロックを回避します。
 
 3.  **`io_uring`とは何ですか？ScyllaDBのパフォーマンスにとってなぜ重要なのでしょうか？**
-    `io_uring`は、非同期I/Oのための最新のLinuxカーネルインターフェースです。これにより、ScyllaDBは各操作でシステムコールやコンテキストスイッチなしに、ユーザー空間からI/Oリクエストを直接発行および完了できます。これにより、従来のカーネルバッファードI/Oや古いAIOインターフェースと比較して、I/Oオーバーヘッドが大幅に削減され、スループットが向上し、レイテンシーが低下します。
+    `io_uring`は、非同期I/Oのための最新のLinuxカーネルインターフェースです。ユーザー空間とカーネル間で共有されるリングバッファを介してI/Oリクエストの提出と完了を行うことで、システムコールのオーバーヘッドを大幅に削減し（`SQPOLL`モードでは操作ごとのシステムコールを回避可能）、コンテキストスイッチも抑制します。これにより、従来のカーネルバッファードI/Oや古いAIOインターフェースと比較して、スループットが向上し、レイテンシーが低下します。
 
 4.  **ScyllaDBはどのようにデータ局所性とNUMAアウェアネスを確保していますか？**
     ScyllaDBのSeastarエンジンはNUMAアウェアに設計されています。メモリプールとI/Oキューをパーティション化し、各Seastarスレッド（CPUコアに固定されている）が主にローカルNUMAノードからメモリを割り当ててアクセスするようにします。これにより、マルチソケットサーバーで一貫した高パフォーマンスを実現するために不可欠な、より低速なクロスNUMAノードメモリアクセスが最小限に抑えられます。

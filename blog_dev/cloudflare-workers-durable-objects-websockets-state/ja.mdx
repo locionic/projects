@@ -2,14 +2,14 @@
 title: "Cloudflare Workers Durable Objects:分散協調、WebSockets、エッジステート"
 images: ['/static/images/cloudflare-workers-durable-objects-websockets-state.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["cloudflare", "edge", "typescript", "architecture", "serverless"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "TypeScript"
-summary: "Cloudflare Workers Durable Objectsの分散協調、WebSockets、エッジステートについて、本番環境レベルのアーキテクチャとコード例を交えて解説する包括的なガイドです。"
+summary: 'Cloudflare Durable Objectsによるステートフルなエッジコンピューティング: WebSocket Hibernation API、分散協調、トランザクショナルストレージ、実際のストレージ制限を解説します。'
 ---
 
 Cloudflare Durable Objects（DO）は、エッジで強力な一貫性と低遅延のストレージおよびコンピューティングを提供し、グローバルに分散されたステートフルなアプリケーションの構築を可能にします。このドキュメントでは、DOを活用してリアルタイムの状態を管理し、分散協調を促進し、大量のWebSocket接続を効率的に処理するためのアーキテクチャパターンについて詳しく説明します。
@@ -35,14 +35,14 @@ Durable Objectは、単一のCloudflareデータセンター上に存在する�
 
 ### プロジェクト構造
 
-```
-.
-├── src
-│   ├── index.ts          # Worker entry point, routes requests to DOs
-│   ├── chatRoom.ts       # Durable Object for a chat room
-│   └── types.ts          # Shared types
-├── wrangler.toml         # Cloudflare Workers configuration
-└── package.json
+```mermaid
+flowchart TD
+    Root["chat-service/"] --> Src["src/"]
+    Root --> Wrangler["wrangler.toml (Workers & DO config)"]
+    Root --> Pkg["package.json"]
+    Src --> Index["index.ts (Worker entry point, routes to DOs)"]
+    Src --> Room["chatRoom.ts (ChatRoom Durable Object)"]
+    Src --> Types["types.ts (Shared message types)"]
 ```
 
 ### `wrangler.toml`設定
@@ -52,12 +52,16 @@ Durable Objectバインディングを定義します。
 ```toml
 name = "chat-service"
 main = "src/index.ts"
-compatibility_date = "2024-01-01"
+compatibility_date = "2026-01-01"
 
 [[durable_objects.bindings]]
 name = "CHAT_ROOM"
 class_name = "ChatRoom"
-script_name = "chat-service" # Optional: if DO is in a different worker
+# script_name = "chat-service" # Only needed if DO is defined in a different Worker
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ChatRoom"]
 ```
 
 ### `src/types.ts`
@@ -82,6 +86,7 @@ export interface WebSocketMessage {
 このDOは、チャットルームの状態を管理し、WebSocket接続を処理し、最近のメッセージを永続化します。
 
 ```typescript
+import { DurableObject } from 'cloudflare:workers';
 import { ChatMessage, WebSocketMessage } from './types';
 
 // Maximum number of messages to store in memory and persist
@@ -89,23 +94,23 @@ const MAX_MESSAGES = 100;
 // Key for storing messages in Durable Object storage
 const MESSAGES_STORAGE_KEY = 'messages';
 
-export class ChatRoom {
-  private state: DurableObjectState;
-  private env: Env; // Environment variables, if any
-  private sessions: WebSocket[] = []; // Active WebSocket connections
+interface Env {
+  CHAT_ROOM: DurableObjectNamespace<ChatRoom>;
+}
+
+export class ChatRoom extends DurableObject<Env> {
   private messages: ChatMessage[] = []; // In-memory message buffer
 
-  constructor(state: DurableObjectState, env: Env) {
-    this.state = state;
-    this.env = env;
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
 
-    // Restore messages from storage on DO activation
-    this.state.blockConcurrencyWhile(async () => {
-      const storedMessages = await this.state.storage.get<ChatMessage[]>(MESSAGES_STORAGE_KEY);
+    // Restore messages from storage on DO activation or wake from hibernation
+    this.ctx.blockConcurrencyWhile(async () => {
+      const storedMessages = await this.ctx.storage.get<ChatMessage[]>(MESSAGES_STORAGE_KEY);
       if (storedMessages) {
         this.messages = storedMessages;
       }
-      console.log(`ChatRoom ${this.state.id.toString()} initialized with ${this.messages.length} messages.`);
+      console.log(`ChatRoom ${this.ctx.id.toString()} initialized with ${this.messages.length} messages.`);
     });
   }
 
@@ -114,10 +119,15 @@ export class ChatRoom {
     const url = new URL(request.url);
 
     if (url.pathname === '/websocket') {
-      // Upgrade the request to a WebSocket connection
+      if (request.headers.get('Upgrade') !== 'websocket') {
+        return new Response('Expected WebSocket upgrade', { status: 426 });
+      }
+
       const { 0: client, 1: server } = new WebSocketPair();
 
-      this.handleWebSocket(server);
+      // Use the Hibernation API instead of server.accept() so idle sockets hibernate cleanly
+      this.ctx.acceptWebSocket(server);
+      server.send(JSON.stringify({ type: 'history', payload: this.messages }));
 
       return new Response(null, { status: 101, webSocket: client });
     } else if (url.pathname === '/messages') {
@@ -130,58 +140,52 @@ export class ChatRoom {
     return new Response('Not Found', { status: 404 });
   }
 
-  // Handles the lifecycle of a single WebSocket connection
-  private async handleWebSocket(server: WebSocket) {
-    server.accept();
-    this.sessions.push(server);
+  // Hibernation API handler for incoming WebSocket messages
+  async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer) {
+    try {
+      const text = typeof rawMessage === 'string' ? rawMessage : new TextDecoder().decode(rawMessage);
+      const message: WebSocketMessage = JSON.parse(text);
 
-    // Send historical messages to the new client
-    server.send(JSON.stringify({ type: 'history', payload: this.messages }));
-
-    server.addEventListener('message', async (event) => {
-      try {
-        const message: WebSocketMessage = JSON.parse(event.data as string);
-        if (message.type === 'chat') {
-          const chatMessage: ChatMessage = {
-            ...message.payload as ChatMessage,
-            timestamp: Date.now(),
-          };
-          this.broadcastMessage(chatMessage);
-          await this.storeMessage(chatMessage);
-        } else if (message.type === 'join') {
-          const user = (message.payload as { user: string }).user;
-          this.broadcastSystemMessage(`${user} joined the room.`);
-        }
-      } catch (err) {
-        console.error('WebSocket message parsing error:', err);
-        server.send(JSON.stringify({ type: 'error', payload: 'Invalid message format.' }));
+      if (message.type === 'chat') {
+        const chatMessage: ChatMessage = {
+          ...(message.payload as ChatMessage),
+          timestamp: Date.now(),
+        };
+        this.broadcastMessage(chatMessage);
+        await this.storeMessage(chatMessage);
+      } else if (message.type === 'join') {
+        const user = (message.payload as { user: string }).user;
+        this.broadcastSystemMessage(`${user} joined the room.`);
       }
-    });
-
-    server.addEventListener('close', async (event) => {
-      console.log(`WebSocket closed: ${event.code} ${event.reason}`);
-      this.sessions = this.sessions.filter(s => s !== server);
-      // Optionally broadcast leave message
-    });
-
-    server.addEventListener('error', (err) => {
-      console.error('WebSocket error:', err);
-      server.close(1011, 'Internal Error');
-    });
+    } catch (err) {
+      console.error('WebSocket message parsing error:', err);
+      ws.send(JSON.stringify({ type: 'error', payload: 'Invalid message format.' }));
+    }
   }
 
-  // Broadcasts a message to all connected clients
+  // Hibernation API handler for closed WebSocket connections
+  async webSocketClose(ws: WebSocket, code: number, reason: string, _wasClean: boolean) {
+    console.log(`WebSocket closed: ${code} ${reason}`);
+    ws.close(code, reason);
+  }
+
+  // Hibernation API handler for WebSocket errors
+  async webSocketError(ws: WebSocket, err: unknown) {
+    console.error('WebSocket error:', err);
+    ws.close(1011, 'Internal Error');
+  }
+
+  // Broadcasts a message to all connected clients retrieved via getWebSockets()
   private broadcastMessage(message: ChatMessage) {
     const wsMessage: WebSocketMessage = { type: 'chat', payload: message };
     const serializedMessage = JSON.stringify(wsMessage);
-    this.sessions.forEach(session => {
+    for (const session of this.ctx.getWebSockets()) {
       try {
         session.send(serializedMessage);
       } catch (err) {
         console.error('Failed to send message to session:', err);
-        // Consider removing broken sessions here
       }
-    });
+    }
   }
 
   // Broadcasts a system message (e.g., join/leave)
@@ -189,13 +193,13 @@ export class ChatRoom {
     const systemMessage: ChatMessage = { sender: 'System', message: text, timestamp: Date.now() };
     const wsMessage: WebSocketMessage = { type: 'chat', payload: systemMessage };
     const serializedMessage = JSON.stringify(wsMessage);
-    this.sessions.forEach(session => {
+    for (const session of this.ctx.getWebSockets()) {
       try {
         session.send(serializedMessage);
       } catch (err) {
         console.error('Failed to send system message to session:', err);
       }
-    });
+    }
   }
 
   // Stores a message in memory and persists it to Durable Object storage
@@ -206,42 +210,33 @@ export class ChatRoom {
     }
 
     // Persist messages transactionally
-    await this.state.storage.transaction(async (txn) => {
-      txn.put(MESSAGES_STORAGE_KEY, this.messages);
+    await this.ctx.storage.transaction(async (txn) => {
+      await txn.put(MESSAGES_STORAGE_KEY, this.messages);
     });
 
     // Set an alarm to prune old messages or perform other background tasks
-    // This demonstrates using alarms for cron-like functionality
-    const currentAlarm = await this.state.storage.getAlarm();
-    if (currentAlarm === null || currentAlarm < Date.now() + 60 * 1000) { // Set alarm for 1 minute from now
-      await this.state.storage.setAlarm(Date.now() + 60 * 1000);
+    const currentAlarm = await this.ctx.storage.getAlarm();
+    if (currentAlarm === null || currentAlarm < Date.now() + 60 * 1000) {
+      await this.ctx.storage.setAlarm(Date.now() + 60 * 1000);
     }
   }
 
-  // Alarm handler for background tasks
+  // Alarm handler for background tasks (at-least-once delivery; keep idempotent)
   async alarm() {
-    console.log(`Alarm triggered for ChatRoom ${this.state.id.toString()}. Pruning messages.`);
-    // Example: Prune messages older than 24 hours
+    console.log(`Alarm triggered for ChatRoom ${this.ctx.id.toString()}. Pruning messages.`);
     const twentyFourHoursAgo = Date.now() - (24 * 60 * 60 * 1000);
     const initialLength = this.messages.length;
     this.messages = this.messages.filter(msg => msg.timestamp > twentyFourHoursAgo);
 
     if (this.messages.length < initialLength) {
-      // Only persist if messages were actually pruned
-      await this.state.storage.transaction(async (txn) => {
-        txn.put(MESSAGES_STORAGE_KEY, this.messages);
+      await this.ctx.storage.transaction(async (txn) => {
+        await txn.put(MESSAGES_STORAGE_KEY, this.messages);
       });
       console.log(`Pruned ${initialLength - this.messages.length} messages.`);
     }
 
-    // Optionally reschedule the alarm for the next pruning cycle
-    await this.state.storage.setAlarm(Date.now() + 24 * 60 * 60 * 1000); // Reschedule for 24 hours later
+    await this.ctx.storage.setAlarm(Date.now() + 24 * 60 * 60 * 1000);
   }
-}
-
-// Define the environment interface for type safety
-interface Env {
-  CHAT_ROOM: DurableObjectNamespace;
 }
 ```
 
@@ -283,7 +278,7 @@ export { ChatRoom };
 Durable Objectsは、多数のアイドル状態のWebSocket接続を管理するのに優れています。WebSocketがアイドル状態（メッセージの送受信がない）の場合、Cloudflareは自動的に「ハイバネート」します。DOインスタンスはアクティブなままですが、接続に関連するCPUコストは実質的にゼロです。メッセージが送受信された場合にのみ、接続は「ウェイクアップ」し、CPU使用量が発生します。これにより、単一のDOインスタンスで数万の同時アイドル接続を管理できます。
 
 **`ChatRoom`での実装**:
-`sessions: WebSocket[]`配列は、アクティブなWebSocket接続への参照を保持します。Cloudflareのランタイムはハイバネーションを透過的に処理します。`addEventListener`コールバックは、アクティビティが発生した場合にのみ呼び出されます。
+`this.ctx.acceptWebSocket(server)`を呼び出すことで、ソケットはCloudflareのWebSocket Hibernation APIに登録されます（従来の`server.accept()` + `addEventListener`パターンではisolateが起動したままになります）。DOが`webSocketMessage`、`webSocketClose`、`webSocketError`で起床するたび`this.ctx.getWebSockets()`から接続を取得できるため、インメモリの`sessions`配列は不要です。
 
 ### 2. トランザクションストレージ（SQLiteのようなセマンティクス）
 
@@ -291,8 +286,8 @@ Durable Objectsは、多数のアイドル状態のWebSocket接続を管理す�
 
 **`ChatRoom`での実装**:
 ```typescript
-await this.state.storage.transaction(async (txn) => {
-  txn.put(MESSAGES_STORAGE_KEY, this.messages);
+await this.ctx.storage.transaction(async (txn) => {
+  await txn.put(MESSAGES_STORAGE_KEY, this.messages);
 });
 ```
 これにより、DOがクラッシュしたり、トランザクション中にエラーが発生したりした場合に、`this.messages`がストレージ内で完全に更新されるか、まったく更新されないかのどちらかになり、部分的な書き込みを防ぎます。完全なリレーショナルデータベースではありませんが、`transaction()`は一貫性のある状態管理のための強力なプリミティブを提供します。
@@ -312,7 +307,7 @@ async alarm() {
   await this.state.storage.setAlarm(Date.now() + 24 * 60 * 60 * 1000); // Reschedule
 }
 ```
-`alarm()`メソッドは、スケジュールされた時刻が到来したときにCloudflareランタイムによって呼び出されます。最大1回実行されることが保証されています。DOがエビクトされた場合でも、アラームは永続化され、DOが再アクティブ化されたときにトリガーされます。
+`alarm()`メソッドは、スケジュールされた時刻が到来したときにCloudflareランタイムによって呼び出されます。アラームは**少なくとも1回（at-least-once）**実行されるセマンティクスを持ち、エラー発生時は自動リトライされるため、処理は冪等に実装する必要があります。DOがエビクトまたはハイバネートされても、アラームは永続化され、時刻が来るとDOを起こして実行されます。
 
 ### 4. 分散協調
 
@@ -345,8 +340,8 @@ Durable Objectの単一インスタンス保証は、分散協調のための最
     *   **修正**: トランザクションロジックが冪等であり、再試行を適切に処理するようにしてください。再実行すべきではないトランザクションコールバック内で副作用を避けてください。
     *   **症状**: ログに`TransactionAborted`エラーが表示されるか、正しく処理されない場合に状態が不整合になる。
 
-3.  **WebSocketの切断**: クライアントは切断されます。DOは、アクティブなリストからセッションを削除することで、これらを適切に処理する必要があります。未処理の切断は、メモリリーク（閉じられたWebSocketオブジェクトを保持し続ける）や、切断された接続へのメッセージ送信の試行につながる可能性があります。
-    *   **修正**: `server.addEventListener('close', ...)`と`server.addEventListener('error', ...)`を実装して、`sessions`をクリーンアップします。
+3.  **WebSocketの切断**: クライアントは切断されます。Hibernation APIでは、`webSocketClose()`と`webSocketError()`内でソケットを適切に閉じる必要があります。そうしないと、切断済みソケットが残ったりブロードキャスト時に例外が発生したりします。
+    *   **修正**: `async webSocketClose(ws, code, reason)`と`async webSocketError(ws, err)`を実装し、`this.ctx.getWebSockets()`のループ内で`session.send()`を`try/catch`で囲みます。
     *   **症状**: `Failed to send message to session`エラー、時間の経過とともにメモリ使用量の増加、またはアクティブなすべてのクライアントにメッセージが届かない。
 
 4.  **アラームのスケジューリング**: 過去の時刻にアラームが設定されている場合、すぐにトリガーされます。アラームを設定した直後に別のアラームを設定すると、2番目のアラームが最初のものを上書きしたり、正確なタイミングとランタイムの動作によっては両方がトリガーされたりする可能性があります。
@@ -399,13 +394,13 @@ Durable Objectの単一インスタンス保証は、分散協調のための最
 ## よくある質問
 
 1.  **Durable Objectsは互いに通信できますか？**
-    はい。Durable Objectは、`env.OTHER_DO_NAMESPACE.idFromName(id).get(id)`を使用して別のDurable Object（異なるクラスのものでも）のスタブを取得し、それを`fetch()`できます。これにより、複雑なDO間の通信と協調パターンが可能になります。
+    はい。Durable Objectは、`const id = env.OTHER_DO_NAMESPACE.idFromName(name); const stub = env.OTHER_DO_NAMESPACE.get(id);`で別のDurable Object（異なるクラスのものでも）のスタブを取得し、`stub.fetch(...)`（または`DurableObject`を継承したクラスのRPCメソッド）を呼び出せます。これにより、複雑なDO間の通信と協調パターンが可能になります。
 
 2.  **`state.storage`のスキーマ移行はどのように処理しますか？**
     `state.storage`はキーバリューストアであるため、スキーマ移行は手動です。キーの下に保存されているデータの構造を変更する場合、DOのコンストラクタまたは`fetch`メソッドで、古いスキーマを検出し、新しいスキーマに移行するロジックを実装する必要があります。これには通常、古いデータを読み取り、変換し、新しいデータを書き込み、オプションで古いキーを削除する作業が含まれます。
 
 3.  **Durable Objectストレージの制限は何ですか？**
-    各Durable Objectは、`state.storage`に最大128KBのデータを保存できます。この制限は、すべてのキーと値のペアの合計サイズに適用されます。より大きなデータの場合は、R2オブジェクトまたは他の外部ストレージへの参照を保存し、DOをメタデータと協調に使用することを検討してください。
+    **SQLiteバックエンドのDurable Objects**（現在の推奨デフォルト）では、1オブジェクトあたり最大**10 GB**（1行/値あたり最大2 MB）保存できます。従来の**KVバックエンドのDurable Objects**では、個々の値は最大**128 KB**ですが、全キー合計サイズは実質無制限（GB月単位課金）です。大容量のバイナリデータはR2に保存し、DOには参照とメタデータ・協調ロジックを持たせるのが定石です。
 
 4.  **Durable Objectが常に利用可能であることをどのように保証しますか？**
     Durable Objectsは本質的に高可用性です。Cloudflareのランタイムは、DOをデータセンター間で自動的に移行し、基盤となるマシンが故障した場合は再起動します。明示的なフェイルオーバーロジックを実装する必要はありません。コンストラクタの`state.blockConcurrencyWhile()`は、DOがアクティベーションまたは移行後にリクエストを処理する準備ができていることを保証するために不可欠です。

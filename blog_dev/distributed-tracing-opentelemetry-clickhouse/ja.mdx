@@ -2,7 +2,7 @@
 title: "OpenTelemetry、Kafka、ClickHouseによる大容量分散トレーシング"
 images: ['/static/images/distributed-tracing-opentelemetry-clickhouse.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["observability", "clickhouse", "opentelemetry", "kafka", "devops"]
 category: Tech
 draft: false
@@ -80,28 +80,19 @@ processors:
     num_traces: 100000 # Max number of traces to hold in memory for sampling
     expected_new_traces_per_sec: 10000 # Expected new traces per second
     policies:
-      [
-        {
-          name: "always-sample-errors",
-          type: status_code,
-          status_code: {
-            status_codes: [ERROR, UNSET], # Keep traces with ERROR or UNSET status
-            drop_nested_spans: false
-          }
-        },
-        {
-          name: "drop-ok-traces",
-          type: probabilistic,
-          probabilistic: {
-            sampling_percentage: 5 # Keep 5% of all other traces (e.g., 200 OK)
-          }
-        }
-      ]
+      - name: "always-sample-errors"
+        type: status_code
+        status_code:
+          status_codes: [ERROR] # ERRORスパンを含むトレースを保持（正常スパンはデフォルトでUNSET）
+      - name: "sample-healthy-traces"
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5 # その他すべてのトレースの5%を保持
 ```
 
 このテールベースサンプリング設定により、以下の点が保証されます。
-1.  `ERROR`または`UNSET`ステータスコードを持つスパンを含むトレースは、*常に*保持されます。これは本番環境の問題をデバッグする上で最も重要です。
-2.  その他のすべてのトレース（通常は正常な`200 OK`レスポンス）については、5%のみが保持されます。これにより、重要でないトレースのデータ量が大幅に削減されます。
+1.  `ERROR`ステータスコードを持つスパンを含むトレースは、*常に*保持されます。（ここに`UNSET`を含めないでください。OpenTelemetry仕様では正常スパンのデフォルトが`UNSET`であるため、`UNSET`を対象にするとほぼ全トラフィックが保持されてしまいます。）
+2.  その他のすべてのトレース（通常は正常な`200 OK`レスポンス）については、5%のみが保持されます。なお、`tail_sampling`を複数レプリカのCollectorで運用する場合は、同じ`trace_id`の全スパンが同一Collectorに届くよう、前段に`loadbalancing`エクスポーター層を配置してください。
 
 ### エクスポーターの設定: Kafka
 
@@ -211,63 +202,45 @@ ALTER TABLE traces.spans ADD INDEX trace_id_idx trace_id TYPE bloom_filter GRANU
 
 ### KafkaからClickHouseへの取り込み
 
-ClickHouseは、`Kafka`テーブルエンジンを使用してKafkaから直接データを消費できます。これにより、個別のコンシューマーアプリケーションが不要になり、取り込みパイプラインが簡素化されます。
+本番環境でKafkaからClickHouseへスパンを取り込むには、次の2つのクリーンなアプローチがあります。
+1. **ネイティブOTLP（`otlp_proto` / `otlp_json`）の推奨構成:** ステートレスなOpenTelemetry Collectorコンシューマー層を配置し、`kafka`レシーバーと公式の`clickhouse`エクスポーターを使用します。OTLP JSONは`resourceSpans[].scopeSpans[].spans[]`のように深くネストされているため、Collectorの公式エクスポーターを使うことで複雑なSQLパースなしに展開・バッチ書き込みができます。
+2. **ClickHouse `Kafka`エンジン + マテリアライズドビュー（フラット化済みスパンJSON向け）:** 上流プロセッサが各スパンを1メッセージ1オブジェクトのフラットなJSONに正規化している場合は、`JSONAsString`とマテリアライズドビューで直接取り込めます。
 
 ```sql
 CREATE TABLE IF NOT EXISTS traces.spans_kafka_raw
 (
-    `trace_id` String,
-    `span_id` String,
-    `parent_span_id` String,
-    `trace_state` String,
-    `service_name` String,
-    `operation_name` String,
-    `kind` String,
-    `start_time_us` UInt64,
-    `end_time_us` UInt64,
-    `duration_us` UInt64,
-    `status_code` UInt8,
-    `status_message` String,
-    `attributes` String, -- Raw JSON string for attributes
-    `resource_attributes` String, -- Raw JSON string for resource attributes
-    `events.time_unix_nano` Array(UInt64),
-    `events.name` Array(String),
-    `events.attributes` Array(String), -- Raw JSON string for event attributes
-    `links.trace_id` Array(String),
-    `links.span_id` Array(String),
-    `links.trace_state` Array(String),
-    `links.attributes` Array(String) -- Raw JSON string for link attributes
+    `message` String
 )
 ENGINE = Kafka
 SETTINGS
     kafka_broker_list = 'kafka-broker-1:9092,kafka-broker-2:9092',
-    kafka_topic_list = 'opentelemetry-traces',
+    kafka_topic_list = 'opentelemetry-spans-flat',
     kafka_group_name = 'clickhouse_otel_consumer_group',
-    kafka_format = 'JSONEachRow', -- OTLP JSON is essentially JSONEachRow
-    kafka_num_consumers = 4, -- Number of parallel consumers
-    kafka_max_block_size = 1048576, -- Max bytes per block
-    kafka_skip_broken_messages = 10; -- Skip up to 10 broken messages per block
+    kafka_format = 'JSONAsString', -- 1 Kafkaメッセージにつき1件のフラット化されたスパンJSON
+    kafka_num_consumers = 4,
+    kafka_max_block_size = 1048576,
+    kafka_skip_broken_messages = 10;
 ```
 
-次に、マテリアライズドビューを使用して、Kafkaテーブルから最適化された`spans`テーブルにデータを変換して挿入します。これにより、データ型変換（例: JSON文字列から`Map`へ）、デフォルト値の割り当て、および`duration_us`の事前計算が可能になります。
+次に、マテリアライズドビューで`message`文字列を解析し、最適化された`traces.spans`テーブルへ挿入します。
 
 ```sql
 CREATE MATERIALIZED VIEW IF NOT EXISTS traces.spans_mv TO traces.spans AS
 SELECT
-    JSONExtractString(message, 'resource.attributes.service.name') AS service_name, -- Extract service name from resource attributes
-    JSONExtractString(message, 'span_id') AS span_id,
     JSONExtractString(message, 'trace_id') AS trace_id,
+    JSONExtractString(message, 'span_id') AS span_id,
     JSONExtractString(message, 'parent_span_id') AS parent_span_id,
     JSONExtractString(message, 'trace_state') AS trace_state,
+    JSONExtractString(message, 'service_name') AS service_name,
     JSONExtractString(message, 'name') AS operation_name,
     JSONExtractString(message, 'kind') AS kind,
-    JSONExtractUInt(message, 'start_time_unix_nano') / 1000 AS start_time_us,
-    JSONExtractUInt(message, 'end_time_unix_nano') / 1000 AS end_time_us,
-    (JSONExtractUInt(message, 'end_time_unix_nano') - JSONExtractUInt(message, 'start_time_unix_nano')) / 1000 AS duration_us,
-    JSONExtractUInt(message, 'status.code') AS status_code,
-    JSONExtractString(message, 'status.message') AS status_message,
+    intDiv(JSONExtractUInt(message, 'start_time_unix_nano'), 1000) AS start_time_us,
+    intDiv(JSONExtractUInt(message, 'end_time_unix_nano'), 1000) AS end_time_us,
+    intDiv(JSONExtractUInt(message, 'end_time_unix_nano') - JSONExtractUInt(message, 'start_time_unix_nano'), 1000) AS duration_us,
+    JSONExtractUInt(message, 'status_code') AS status_code,
+    JSONExtractString(message, 'status_message') AS status_message,
     JSONExtract(message, 'attributes', 'Map(LowCardinality(String), String)') AS attributes,
-    JSONExtract(message, 'resource.attributes', 'Map(LowCardinality(String), String)') AS resource_attributes,
+    JSONExtract(message, 'resource_attributes', 'Map(LowCardinality(String), String)') AS resource_attributes,
     arrayMap(x -> JSONExtractUInt(x, 'time_unix_nano'), JSONExtractArrayRaw(message, 'events')) AS `events.time_unix_nano`,
     arrayMap(x -> JSONExtractString(x, 'name'), JSONExtractArrayRaw(message, 'events')) AS `events.name`,
     arrayMap(x -> JSONExtract(x, 'attributes', 'Map(LowCardinality(String), String)'), JSONExtractArrayRaw(message, 'events')) AS `events.attributes`,
@@ -277,8 +250,6 @@ SELECT
     arrayMap(x -> JSONExtract(x, 'attributes', 'Map(LowCardinality(String), String)'), JSONExtractArrayRaw(message, 'links')) AS `links.attributes`
 FROM traces.spans_kafka_raw;
 ```
-
-**OTLP JSON構造に関する注意**: OpenTelemetry Collector Kafkaエクスポーターからの`otlp_json`エンコーディングは、スパンごとにJSONオブジェクトを生成します。`JSONExtract`関数は、この構造を解析するために使用されます。`service_name`は通常、`resource.attributes`内に見つかります。
 
 ## 秒未満のSQLトレースクエリ
 
@@ -319,7 +290,7 @@ SELECT
     status_message
 FROM traces.spans
 WHERE service_name = 'my-critical-service'
-  AND status_code != 0 -- OTLP status_code 0 is OK
+  AND status_code = 2 -- OTLP StatusCode: 0 = UNSET, 1 = OK, 2 = ERROR
   AND toDateTime(start_time_us / 1000000) BETWEEN '2023-10-26 00:00:00' AND '2023-10-26 23:59:59'
 ORDER BY start_time_us DESC
 LIMIT 100;
@@ -414,10 +385,10 @@ ClickHouseはマップキーと値を効率的にクエリします。
 
 ## こちらもおすすめ
 
+- [Kubernetes本番環境におけるOpenTelemetry CollectorとeBPF](/ja/blog/opentelemetry-collector-ebpf-kubernetes-production)
+- [Prometheus、Grafana、OpenTelemetryによる本番LGTMオブザーバビリティスタック](/ja/blog/prometheus-grafana-opentelemetry-lgtm-stack)
+- [ClickHouseのMaterializedViewとReplacingMergeTree：サブ秒リアルタイム分析](/ja/blog/clickhouse-materialized-views-realtime-analytics)
 - [ClickHouseとSnowflake 2026年版: リアルタイム分析、クエリレイテンシー、コスト80%削減](/ja/blog/clickhouse-vs-snowflake-cost-and-performance-2026)
-- [BigQueryとCloud Runによるサーバーレス分析ウェアハウス：GA4ストリームから自動SEOアラートまで](/ja/blog/bigquery-analytics-warehouse-pipeline)
-- [BigQuery + Cloud Run: 本番向けのサーバーレスデータ取込パイプライン構築](/ja/blog/bigquery-and-cloud-run-production-data-pipeline)
-- [2026年におけるCloudRunとGKEの比較：コスト分析、並行処理、アーキテクチャのトレードオフ](/ja/blog/cloud-run-vs-kubernetes-cost-architecture-2026)
 
 
 ## 知識を確認する（インタラクティブクイズ）

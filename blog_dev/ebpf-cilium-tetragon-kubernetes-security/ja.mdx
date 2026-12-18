@@ -2,7 +2,7 @@
 title: "Cilium TetragonによるeBPFセキュリティオブザーバビリティ: Kubernetesにおけるリアルタイムランタイム強制"
 images: ['/static/images/ebpf-cilium-tetragon-kubernetes-security.webp']
 date: '2026-10-04'
-lastUpdated: '2026-10-04'
+lastUpdated: '2026-12-19'
 tags: ["kubernetes", "security", "devops", "cloud", "ebpf"]
 category: Tech
 draft: false
@@ -21,7 +21,7 @@ Kubernetesのランタイムセキュリティには、きめ細かく低遅延�
 
 eBPFは、システムコール、ネットワークイベント、カーネルトレースポイントなど、さまざまなイベントによってトリガーされるサンドボックス化されたプログラムをLinuxカーネル内で実行することを可能にします。これにより、セキュリティ監視と強制のための比類ない視点が得られます。ユーザー空間エージェントとは異なり、eBPFプログラムはカーネル内で直接動作し、ユーザーアプリケーションによって処理される前にイベントを監視するため、以下の利点があります。
 
-1.  **ユーザー空間の遅延オーバーヘッドゼロ：** イベントはカーネル内で捕捉および処理されるため、初期分析のためのコンテキストスイッチやユーザー空間へのデータコピーが不要になります。
+1.  **ユーザー空間の遅延オーバーヘッドを最小化：** イベントはカーネル内で捕捉およびフィルタリングされるため、初期ポリシー評価のための不要なコンテキストスイッチやユーザー空間へのデータコピーを削減します。
 2.  **改ざん耐性：** eBPFプログラムはカーネルにロードされ、侵害されたユーザー空間プロセスがそれを無効にしたり回避したりすることは困難です。
 3.  **きめ細かな可視性：** 生のシステムコール引数、プロセスコンテキスト、ネットワークメタデータへのアクセスにより、ランタイム動作に関する深い洞察が得られます。
 4.  **動的な強制：** eBPFプログラムは、システムコールの戻り値を変更したり、操作をブロックしたり、エラーを挿入したりすることができ、リアルタイムの強制を可能にします。
@@ -72,12 +72,11 @@ helm repo add cilium https://helm.cilium.io/
 helm repo update
 
 # Install Tetragon
-# Ensure your kernel headers are available on nodes for eBPF compilation.
-# For GKE, AKS, EKS, this is typically handled. For custom kernels, you might need to install them.
+# Tetragon ships CO-RE eBPF bytecode and relies on kernel BTF (/sys/kernel/btf/vmlinux)
+# rather than requiring kernel headers on every node.
 helm install tetragon cilium/tetragon --namespace kube-system \
-  --set tetragon.exporter.stdout.enabled=true \
-  --set tetragon.exporter.otlp.url="grpc://otel-collector.observability.svc.cluster.local:4317" \
-  --set tetragon.exporter.otlp.enabled=false # We'll enable this later for ClickHouse
+  --set tetragon.exportFilename=tetragon.log \
+  --set tetragon.enableProcessCred=true
 ```
 
 デプロイを確認します。
@@ -94,7 +93,7 @@ kubectl get pods -n kube-system -l app.kubernetes.io/name=tetragon
 
 ### 例1：機密ファイルアクセス（`/etc/shadow`）の検出
 
-このポリシーは`openat`システムコールをトレースし、特に`/etc/shadow`を開こうとする試みを監視します。
+このポリシーはカーネルのLSMフック`security_file_open`（TOCTOU競合を回避し正規化されたパスを解決）をフックし、`/etc/shadow`を開こうとする試みを監視します。
 
 ```yaml
 # sensitive-file-access.yaml
@@ -104,29 +103,25 @@ metadata:
   name: detect-shadow-access
 spec:
   kprobes:
-  - call: "openat"
+  - call: "security_file_open"
+    syscall: false
     args:
     - index: 0
-      type: "int" # dirfd
-    - index: 1
-      type: "string" # pathname
-    - index: 2
-      type: "int" # flags
-    - index: 3
-      type: "int" # mode
+      type: "file" # struct file * (resolved to canonical path)
     selectors:
     - matchArgs:
-      - index: 1
+      - index: 0
         operator: "Equal"
         values:
         - "/etc/shadow"
       matchPIDs:
-      - operator: NotEqual
+      - operator: NotIn
         followForks: true
         isNamespacePID: true
         values:
         - 1 # Exclude PID 1 (init process) to reduce noise
-    action: "Follow" # Log the event
+      matchActions:
+      - action: Post # Emit event to export stream
 ```
 
 ポリシーを適用します。
@@ -183,16 +178,15 @@ metadata:
   name: detect-reverse-shell-exec
 spec:
   kprobes:
-  - call: "execve"
+  - call: "sys_execve"
+    syscall: true
     args:
     - index: 0
       type: "string" # filename
-    - index: 1
-      type: "string[]" # argv
     selectors:
     - matchArgs:
       - index: 0
-        operator: "In"
+        operator: "Equal"
         values:
         - "/bin/bash"
         - "/bin/sh"
@@ -204,12 +198,13 @@ spec:
         - "/usr/bin/ruby"
         - "/usr/bin/zsh"
       matchPIDs:
-      - operator: NotEqual
+      - operator: NotIn
         followForks: true
         isNamespacePID: true
         values:
         - 1
-    action: "Follow"
+      matchActions:
+      - action: Post
 ```
 
 ポリシーを適用します。
@@ -228,8 +223,8 @@ metadata:
   name: reverse-shell-test
 spec:
   containers:
-  - name: busybox
-    image: busybox
+  - name: shell-test
+    image: debian:stable-slim
     command: ["sh", "-c", "bash -i >& /dev/tcp/127.0.0.1/8080 0>&1 || echo 'Simulated reverse shell'"]
   restartPolicy: Never
 ```
@@ -254,19 +249,14 @@ metadata:
   name: detect-host-path-access
 spec:
   kprobes:
-  - call: "openat"
+  - call: "security_file_open"
+    syscall: false
     args:
     - index: 0
-      type: "int"
-    - index: 1
-      type: "string"
-    - index: 2
-      type: "int"
-    - index: 3
-      type: "int"
+      type: "file"
     selectors:
     - matchArgs:
-      - index: 1
+      - index: 0
         operator: "Prefix"
         values:
         - "/host/proc"
@@ -277,12 +267,13 @@ spec:
         - "/host/root"
         - "/host/boot"
       matchPIDs:
-      - operator: NotEqual
+      - operator: NotIn
         followForks: true
         isNamespacePID: true
         values:
         - 1
-    action: "Follow"
+      matchActions:
+      - action: Post
 ```
 
 ポリシーを適用します。
@@ -329,7 +320,7 @@ Tetragonは単なるロギングを超えて、プロセスの終了やシステ
 
 ### 例：機密ファイルアクセスのブロック
 
-`detect-shadow-access`ポリシーを変更して、`openat`呼び出しをブロックします。
+`detect-shadow-access`ポリシーを変更して、`security_file_open`の戻り値を`-1`（`-EPERM`）でオーバーライドし、カーネルがファイルオープンを完了する前にインラインでブロックします。
 
 ```yaml
 # sensitive-file-access-block.yaml
@@ -339,32 +330,29 @@ metadata:
   name: block-shadow-access
 spec:
   kprobes:
-  - call: "openat"
+  - call: "security_file_open"
+    syscall: false
     args:
     - index: 0
-      type: "int"
-    - index: 1
-      type: "string"
-    - index: 2
-      type: "int"
-    - index: 3
-      type: "int"
+      type: "file"
     selectors:
     - matchArgs:
-      - index: 1
+      - index: 0
         operator: "Equal"
         values:
         - "/etc/shadow"
       matchPIDs:
-      - operator: NotEqual
+      - operator: NotIn
         followForks: true
         isNamespacePID: true
         values:
         - 1
-    action: "Override" # This will block the syscall
-    return:
-      isErr: true
-      value: 1 # EPERM (Operation not permitted)
+      matchActions:
+      - action: Override
+        argError: -1 # Returns -EPERM (Operation not permitted)
+  options:
+  - name: "disable-kprobe-multi"
+    value: "1"
 ```
 
 ブロックポリシーを適用します（以前の`detect-shadow-access`が削除または更新されていることを確認してください）。
@@ -586,15 +574,15 @@ metadata:
   namespace: observability
 data:
   logging.xml: |
-    <yandex>
+    <clickhouse>
         <logger>
-            <level>trace</level>
+            <level>information</level>
             <log>/var/log/clickhouse-server/clickhouse-server.log</log>
             <errorlog>/var/log/clickhouse-server/clickhouse-server.err.log</log>
             <size_log>1000M</size_log>
             <count_log>10</count_log>
         </logger>
-    </yandex>
+    </clickhouse>
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -603,9 +591,10 @@ metadata:
   namespace: observability
 data:
   users.xml: |
-    <yandex>
+    <clickhouse>
         <users>
             <default>
+                <!-- Demo only: configure a strong password secret and restricted CIDRs in production -->
                 <password></password>
                 <networks>
                     <ip>::/0</ip>
@@ -614,7 +603,7 @@ data:
                 <quota>default</quota>
             </default>
         </users>
-    </yandex>
+    </clickhouse>
 ```
 
 ```bash
@@ -647,15 +636,26 @@ SETTINGS index_granularity = 8192;
 "
 ```
 
-### 3. TetragonをOTLPにエクスポートするように設定
+### 3. OpenTelemetry CollectorでTetragonのJSONログを転送する
 
-Tetragon Helmリリースを更新して、OTLPエクスポートを有効にします。
+Tetragonは構造化JSONイベントを標準出力またはローテーションログファイルにネイティブ出力します（組み込みの`tetragon.exporter.otlp` Helmフラグはありません）。本番環境では、`filelog`レシーバーを備えたDaemonSet形式のOpenTelemetry Collectorで`/var/run/cilium/tetragon/tetragon.log`を読み取り、中央のCollector / ClickHouseパイプラインへ転送します。
+
+```yaml
+# Example filelog receiver snippet for a node-level OTel Collector DaemonSet
+receivers:
+  filelog/tetragon:
+    include:
+      - /var/run/cilium/tetragon/tetragon.log
+    operators:
+      - type: json_parser
+```
+
+Tetragonがそのファイルへエクスポートするように設定します。
 
 ```bash
 helm upgrade tetragon cilium/tetragon --namespace kube-system \
-  --set tetragon.exporter.stdout.enabled=false \
-  --set tetragon.exporter.otlp.url="otel-collector.observability.svc.cluster.local:4317" \
-  --set tetragon.exporter.otlp.enabled=true
+  --set tetragon.exportFilename=tetragon.log \
+  --set tetragon.exportRateLimit=1000
 ```
 
 これで、テストPodを再実行します。イベントはOpenTelemetry Collectorを介してClickHouseに流れます。ClickHouseをクエリしてデータを確認できます。
@@ -712,7 +712,7 @@ Grafanaに組み込みのTetragonダッシュボードをインポートする�
 
 | 機能             | 従来のユーザー空間エージェント（例：Falco、OSSEC） | Cilium Tetragon (eBPF)                                |
 | :------------------ | :------------------------------------------------ | :---------------------------------------------------- |
-| **メカニズム**       | `ptrace`、auditd、カーネルモジュール、ユーザー空間フック | カーネルトレースポイント/kprobesにアタッチされたeBPFプログラム  |
+| **メカニズム**       | `ptrace`、auditd、カーネルモジュール、または最新eBPF（Falco `modern_ebpf`） | カーネルトレースポイント/kprobes/LSMフックにアタッチされたeBPFプログラム |
 | **遅延**         | 高い（コンテキストスイッチ、データコピー）            | ほぼゼロ（カーネル内処理）                      |
 | **オーバーヘッド**        | 著しいCPU/メモリ                            | 最小限のCPU/メモリ                                    |
 | **改ざん耐性** | ユーザー空間攻撃に対して脆弱                  | 高い（カーネルレベル、サンドボックス化）                        |
@@ -723,17 +723,17 @@ Grafanaに組み込みのTetragonダッシュボードをインポートする�
 
 ## 本番環境での落とし穴とトラブルシューティング
 
-1.  **カーネルヘッダーの不一致：**
-    *   **症状：** Tetragon Podが起動せず、ログに「failed to load BPF program: kernel headers not found」や「BPF compilation failed」のようなエラーが表示される。
-    *   **原因：** eBPFプログラムは、実行中のカーネルのヘッダーに対してコンパイルされます。ヘッダーが見つからないか、カーネルバージョンと一致しない場合、コンパイルは失敗します。
-    *   **修正：** すべてのノードにカーネルヘッダーがインストールされており、正確なカーネルバージョンと一致していることを確認してください。クラウドプロバイダーの場合、これは通常管理されていますが、カスタムAMIやオンプレミスの場合、`linux-headers-$(uname -r)`または同様のパッケージをインストールする必要があるかもしれません。一部のディストリビューションでは`kernel-devel`または`kernel-headers`が必要です。
+1.  **BTFデータの欠如（CO-RE互換性）：**
+    *   **症状：** Tetragon Podが起動せず、BPFプログラムのロード時にBTF関連のエラーがログに出力される。
+    *   **原因：** 現在のTetragonは実行時にカーネルヘッダーに対してコンパイルするのではなく、CO-RE（Compile Once, Run Everywhere）の事前コンパイル済みeBPFバイトコードを使用します。そのためカーネルBTF（`/sys/kernel/btf/vmlinux`）または対応するBTFファイルが必要です。
+    *   **修正：** ノード上に`/sys/kernel/btf/vmlinux`が存在すること（`CONFIG_DEBUG_INFO_BTF=y`）を確認してください。BTFを内蔵しない古い／カスタムカーネルでは、Helm値`tetragon.btf`で一致するBTFファイルを指定するか、BTF対応カーネル（主要ディストリビューションでは通常5.8以降）にアップグレードしてください。
 
 2.  **過剰なイベント量：**
     *   **症状：** Tetragonのログが圧倒的で、OTLPコレクターがバックログされ、ClickHouseの取り込みが滞り、TetragonエージェントのCPU/メモリ使用率が高い。
     *   **原因：** 広すぎる`TracingPolicy`定義（例：特定のフィルターなしですべての`openat`呼び出しをトレースする）は、毎秒数百万のイベントを生成する可能性があります。
     *   **修正：**
         *   **ポリシーの改善：** `matchArgs`、`matchPIDs`、`matchNamespaces`を非常に具体的にします。必要に応じて`Prefix`または`Suffix`演算子を使用します。
-        *   **レート制限：** Tetragonには内部レート制限があります。Helm値で`tetragon.eventRateLimit`を設定します。
+        *   **レート制限：** Tetragonには内部レート制限があります。Helm値で`tetragon.exportRateLimit`を設定します。
         *   **バッチ処理：** OTLPコレクターに適切なバッチ処理が設定されていることを確認します（`batch`プロセッサー）。
         *   **サンプリング：** 大量のイベントの場合、すべてのイベントで完全な忠実度が厳密に必要でない場合は、確率的サンプリングを検討してください。
 
@@ -754,7 +754,7 @@ Grafanaに組み込みのTetragonダッシュボードをインポートする�
     *   **原因：** アプリケーションが正当に必要とする重要なシステムコールをブロックしている。
     *   **修正：**
         *   **徹底的なテスト：** `Override`ポリシーは常に非本番環境で最初にテストしてください。
-        *   **まず`Follow`を使用：** まず`action: Follow`から始めてイベントを監視し、ポリシーが悪意のある動作のみに一致することを確認します。
+        *   **まず`Post`を使用：** まず`matchActions: [{ action: Post }]`から始めてイベントを監視し、ポリシーが悪意のある動作のみに一致することを確認します。
         *   **きめ細かいホワイトリスト：** アプリケーションが機密性の高いアクションを実行する必要がある場合、その特定のアプリケーションに対してその正確なアクションをホワイトリストに登録するための特定の`TracingPolicy`を作成します（例：`podLabels`または`containerName`による）。
 
 5.  **コントロールプレーン（ClickHouse/Prometheus）でのリソース消費：**
@@ -799,7 +799,7 @@ Grafanaに組み込みのTetragonダッシュボードをインポートする�
         "eBPFはネットワークイベントのレイテンシーを削減するが、カーネル内の引数解析の複雑さにより、syscallトレースには依然として高いレイテンシーが発生する。"
       ],
       "correctAnswer": 2,
-      "explanation": "eBPFが「ユーザー空間のレイテンシーオーバーヘッドゼロ：イベントはカーネル内でキャプチャおよび処理され、初期分析のためにユーザー空間へのコンテキストスイッチングとデータコピーを排除します。」と明示的に述べています。これは、eBPFのカーネルネイティブな操作がユーザー空間の代替手段と比較してレイテンシーを最小限に抑える方法を説明することで、パフォーマンスの懸念に直接対処しています。"
+      "explanation": "eBPFは「ユーザー空間の遅延オーバーヘッドを最小化：イベントはカーネル内で捕捉およびフィルタリングされるため、初期ポリシー評価のための不要なコンテキストスイッチやユーザー空間へのデータコピーを削減します」と説明されています。これにより、カーネルネイティブな動作がユーザー空間エージェントと比較してレイテンシーを最小限に抑える理由が示されます。"
     }
   ]
 } />
@@ -811,10 +811,10 @@ Grafanaに組み込みのTetragonダッシュボードをインポートする�
     TetragonはeBPFベースであるため、オーバーヘッドは最小限です。eBPFプログラムはカーネル内で直接実行され、コンテキストスイッチやユーザー空間へのデータコピーを回避します。ベンチマークでは、高いイベント負荷の下でも通常、CPUオーバーヘッドは数パーセント程度であり、`ptrace`ベースやユーザー空間エージェントよりもはるかに効率的です。
 
 2.  **Tetragonはネットワーク接続をブロックできますか？**
-    はい、Tetragonは`connect`、`bind`、`accept`などのシステムコールをオーバーライドすることでネットワーク接続をブロックできます。特定の宛先IP、ポート、またはプロセスコンテキストに一致する`TracingPolicy`ルールを定義し、`action: Override`を使用して呼び出し元プロセスにエラー（例：`EPERM`）を返すことができます。
+    はい、Tetragonは`security_socket_connect`や`sys_connect`などのフック/システムコールをオーバーライドすることでネットワーク接続をブロックできます。特定の宛先IP、ポート、またはプロセスコンテキストに一致する`TracingPolicy`ルールを定義し、`matchActions: [{ action: Override, argError: -1 }]`を追加して呼び出し元プロセスに`-EPERM`を返すことができます。
 
 3.  **TetragonはFalcoと比較してどうですか？**
-    FalcoとTetragonはどちらもランタイムセキュリティを提供します。Falcoは伝統的にカーネルモジュール（`falco-probe`）または`ptrace`を使用してシステムコールにフックし、ユーザー定義のルールに基づいてイベントを生成します。TetragonはeBPFのみを使用します。Tetragonは一般的に、オーバーヘッドが低く、システムコール引数に対するきめ細かい制御が可能で、Falcoの従来のアーキテクチャでは達成が難しいカーネル内での直接的な強制機能（システムコールのブロック/オーバーライド）を提供します。Falcoはより広範なルールセットとコミュニティを持っていますが、Tetragonは特にKubernetesネイティブなユースケースにおいて急速に追いついています。
+    FalcoとTetragonはどちらもランタイムセキュリティを提供します。Falcoは歴史的にカーネルモジュール（`kmod`）を使用してきましたが、現在は最新のeBPFドライバー（`modern_ebpf`）をデフォルトとしてイベントを捕捉しルールを評価します。TetragonはeBPFのみを使用し、可観測性とともに**カーネル内での同期的な強制**（操作完了前のシステムコールブロック/オーバーライドや`SIGKILL`送信）を`TracingPolicy` CRD経由で重視しています。Falcoは幅広いルールエコシステムを持ち、TetragonはKubernetesネイティブな防止機能に強みがあります。
 
 4.  **TetragonはKubernetes専用ですか？**
     TetragonはKubernetesと深く統合されていますが（CRD、Pod/コンテナコンテキストを使用）、基盤となるeBPFテクノロジーとTetragonエージェント自体は、ポリシーを監視および強制するために任意のLinuxホストにデプロイできます。Kubernetes統合は主に`TracingPolicy` CRDを提供し、Kubernetesメタデータでイベントを強化します。

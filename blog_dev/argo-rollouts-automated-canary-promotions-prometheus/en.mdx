@@ -2,7 +2,7 @@
 title: 'Argo Rollouts & Prometheus: Automated Progressive Delivery & Analysis Templates'
 images: ['/static/images/argo-rollouts-automated-canary-promotions-prometheus.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["kubernetes", "devops", "ci-cd", "cloud", "observability"]
 category: Tech
 draft: false
@@ -44,35 +44,10 @@ Ensure you have a Kubernetes cluster (v1.22+) with:
 
 We'll use a simple NGINX application that can be configured to return errors for demonstration purposes.
 
-First, define the `Deployment` and `Service` for our application. Note that Argo Rollouts will manage the `Deployment` lifecycle, so we define a standard `Deployment` manifest which Argo Rollouts will convert into a `Rollout` resource.
+First, define the `Service` resources for our stable and canary traffic splits. Argo Rollouts manages pods directly through a `Rollout` resource (replacing a standard Kubernetes `Deployment`, or optionally referencing a scaled-to-zero `Deployment` via `workloadRef`), and dynamically injects the `rollouts-pod-template-hash` selector into each service.
 
 ```yaml
-# app.yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: canary-app
-  labels:
-    app: canary-app
-spec:
-  replicas: 3
-  selector:
-    matchLabels:
-      app: canary-app
-  template:
-    metadata:
-      labels:
-        app: canary-app
-    spec:
-      containers:
-      - name: nginx
-        image: nginx:1.23.3 # Initial stable version
-        ports:
-        - containerPort: 80
-        env:
-        - name: ERROR_RATE
-          value: "0" # Simulate no errors initially
----
+# services.yaml
 apiVersion: v1
 kind: Service
 metadata:
@@ -98,24 +73,24 @@ spec:
     targetPort: 80
 ```
 
-Apply these: `kubectl apply -f app.yaml`
+Apply these: `kubectl apply -f services.yaml`
 
-Next, configure Gateway API to manage traffic. We'll create a `Gateway` and an `HTTPRoute` that initially points all traffic to the stable service.
+Next, configure Gateway API (`v1` GA) to manage traffic. Create a `Gateway` and an `HTTPRoute` that lists both `canary-app-stable` and `canary-app-canary` in `backendRefs`, initially routing 100% of traffic to stable.
 
 ```yaml
 # gateway-api.yaml
-apiVersion: gateway.networking.k8s.io/v1beta1
+apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: my-gateway
 spec:
-  gatewayClassName: envoy # Replace with your GatewayClass name
+  gatewayClassName: eg # Replace with your GatewayClass name
   listeners:
   - name: http
     protocol: HTTP
     port: 80
 ---
-apiVersion: gateway.networking.k8s.io/v1beta1
+apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: canary-app-route
@@ -129,13 +104,16 @@ spec:
     - name: canary-app-stable
       port: 80
       weight: 100
+    - name: canary-app-canary
+      port: 80
+      weight: 0
 ```
 
 Apply these: `kubectl apply -f gateway-api.yaml`
 
 ## Argo Rollouts Configuration
 
-Now, define the `Rollout` resource. This will replace our `Deployment` and instruct Argo Rollouts on the canary strategy.
+Now, define the `Rollout` resource. Argo Rollouts integrates with Gateway API via the official `argoproj-labs/gatewayAPI` traffic router plugin (installed in the `argo-rollouts-config` ConfigMap). When the final step succeeds, Argo Rollouts automatically promotes the canary to stable.
 
 ```yaml
 # rollout.yaml
@@ -155,7 +133,7 @@ spec:
     spec:
       containers:
       - name: nginx
-        image: nginx:1.23.3 # Initial stable version
+        image: nginx:1.27 # Initial stable version
         ports:
         - containerPort: 80
         env:
@@ -166,13 +144,10 @@ spec:
       canaryService: canary-app-canary
       stableService: canary-app-stable
       trafficRouting:
-        gatewayAPI:
-          httpRoute: canary-app-route
-          # The controllerName is crucial for Argo Rollouts to find the correct Gateway API controller.
-          # This typically matches the 'controllerName' field in your GatewayClass.
-          # For Envoy Gateway, it might be "gateway.envoyproxy.io/gatewayclass-controller" or similar.
-          # Consult your GatewayClass definition.
-          controllerName: "gateway.envoyproxy.io/gatewayclass-controller" # Adjust as per your Gateway API setup
+        plugins:
+          argoproj-labs/gatewayAPI:
+            httpRoute: canary-app-route
+            namespace: default
       steps:
       - setWeight: 10 # Send 10% traffic to canary
       - pause: {} # Manual pause for initial observation
@@ -198,8 +173,6 @@ spec:
           args:
           - name: service
             value: "canary-app-canary"
-      - promote: {} # Promote canary to stable
-      - pause: { duration: 30s } # Final pause before full promotion
 ```
 
 Apply this: `kubectl apply -f rollout.yaml`
@@ -225,16 +198,13 @@ spec:
   - name: error-rate
     interval: 30s # How often to run the query
     failureLimit: 1 # Fail if this many checks fail
-    successCondition: "result[0] < 0.01" # Error rate < 1%
-    # Prometheus query for 5xx errors over the last 5 minutes
-    # We use `sum(rate(...))` to get the rate of errors and total requests.
-    # The `service` label is passed as an argument to target the correct service.
-    # `{{args.service}}` is how arguments are referenced in AnalysisTemplates.
-    # This query calculates the percentage of 5xx errors.
+    successCondition: "len(result) == 0 || result[0] < 0.01" # Error rate < 1% (handles zero-error empty series)
+    # Prometheus query for 5xx errors over the last 5 minutes.
+    # `or vector(0)` ensures zero 5xx responses return 0 instead of an empty vector/NaN.
     prometheus:
       address: http://prometheus-kube-prometheus-stack.monitoring:9090 # Adjust Prometheus service address
       query: |
-        sum(rate(http_requests_total{service="{{args.service}}", status_code=~"5.."}[5m]))
+        (sum(rate(http_requests_total{service="{{args.service}}", status_code=~"5.."}[5m])) or vector(0))
         /
         sum(rate(http_requests_total{service="{{args.service}}", status_code!~"4.."}[5m]))
   - name: p99-latency
@@ -263,31 +233,25 @@ GATEWAY_IP=$(kubectl get svc -n envoy-gateway-system envoy-gateway -o jsonpath='
 while true; do curl -s -H "Host: canary.example.com" http://$GATEWAY_IP/ > /dev/null; sleep 0.1; done
 ```
 
-Now, update the `Rollout` to a new image. We'll use a custom NGINX image that returns 500 errors based on an environment variable.
+Now, update the `Rollout` to a new image. We'll use the official NGINX template mechanism (`/etc/nginx/templates/`, processed by `envsubst` at startup) paired with the built-in `split_clients` directive to inject 500 errors based on `ERROR_RATE`:
 
 ```dockerfile
 # Dockerfile for error-injecting NGINX
-FROM nginx:1.23.3
-COPY default.conf /etc/nginx/conf.d/default.conf
-# default.conf will check for ERROR_RATE env var and return 500 for a percentage of requests
+FROM nginx:1.27
+COPY default.conf.template /etc/nginx/templates/default.conf.template
 ```
 
-`default.conf`:
+`default.conf.template`:
 ```nginx
+split_clients "${remote_addr}${msec}" $inject_error {
+    ${ERROR_RATE}% 1;
+    *              0;
+}
+
 server {
     listen 80;
     location / {
-        set $error_rate $env_ERROR_RATE;
-        if ($error_rate = "") {
-            set $error_rate "0";
-        }
-
-        # Generate a random number between 0 and 99
-        set $random_num "";
-        perl_set $random_num 'int(rand(100))';
-
-        # If random_num is less than ERROR_RATE, return 500
-        if ($random_num < $error_rate) {
+        if ($inject_error = 1) {
             return 500 "Internal Server Error\n";
         }
 
@@ -296,28 +260,27 @@ server {
 }
 ```
 
-Build and push this image (e.g., `myregistry/nginx-error:1.24.0`).
+Build and push this image (e.g., `myregistry/nginx-error:1.27-err`).
 
-Now, update the `Rollout` to use this new image and set `ERROR_RATE` to `20` (20% errors).
+Now, update the `Rollout` container image and set `ERROR_RATE` to `20` (20% errors) using `kubectl patch` (applying a partial `Rollout` manifest directly with `kubectl apply` would fail schema validation because required fields like `selector` and `strategy` are omitted):
 
-```yaml
-# rollout-update.yaml (partial update)
-apiVersion: argoproj.io/v1alpha1
-kind: Rollout
-metadata:
-  name: canary-app
-spec:
-  template:
-    spec:
-      containers:
-      - name: nginx
-        image: myregistry/nginx-error:1.24.0 # New image with potential errors
-        env:
-        - name: ERROR_RATE
-          value: "20" # Introduce 20% errors
+```bash
+kubectl patch rollout canary-app --type=strategic -p '{
+  "spec": {
+    "template": {
+      "spec": {
+        "containers": [
+          {
+            "name": "nginx",
+            "image": "myregistry/nginx-error:1.27-err",
+            "env": [{"name": "ERROR_RATE", "value": "20"}]
+          }
+        ]
+      }
+    }
+  }
+}'
 ```
-
-Apply this update: `kubectl apply -f rollout-update.yaml --field-manager=kubectl-client-side-apply`
 
 Observe the rollout status: `kubectl argo rollouts get rollout canary-app`.
 Argo Rollouts will deploy the new canary, shift 10% traffic, and then the `analysis` step will begin. Prometheus will scrape metrics from the canary. The `error-rate` metric in the `AnalysisTemplate` will detect the 20% error rate, which violates `result[0] < 0.01`. Argo Rollouts will then automatically abort the rollout and roll back to the stable version.
@@ -350,57 +313,43 @@ Integrate Slack notifications for rollout events. This requires configuring a Sl
 apiVersion: v1
 kind: Secret
 metadata:
-  name: argo-rollouts-slack-webhook
+  name: argo-rollouts-notification-secret
+  namespace: argo-rollouts
 stringData:
-  url: "https://example.com/api/slack-webhook-placeholder" # Replace with your Slack webhook URL
+  slack-webhook-url: "https://hooks.slack.com/services/<WORKSPACE_ID>/<CHANNEL_ID>/<WEBHOOK_TOKEN>" # Replace with your Slack Incoming Webhook URL
 ```
 
 Apply this: `kubectl apply -f slack-secret.yaml`
 
-Now, configure Argo Rollouts to use this webhook for notifications. This is typically done via the `argocd-notifications-cm` ConfigMap if you're using Argo CD Notifications, or directly in the `Rollout` spec if using a custom notification controller. For simplicity, we'll assume a basic notification setup that can consume a webhook.
-
-A more robust solution involves Argo CD Notifications, which can be configured to send alerts for `Rollout` events.
+Now configure the built-in Argo Rollouts Notifications engine via `argo-rollouts-notification-configmap` in the `argo-rollouts` namespace. Note that `service.slack` expects a Slack Bot OAuth token (`xoxb-...`), whereas an Incoming Webhook URL uses `service.webhook.<name>`:
 
 ```yaml
-# Example of Argo CD Notifications ConfigMap entry (if using Argo CD)
+# argo-rollouts-notification-configmap.yaml
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: argocd-notifications-cm
-  namespace: argocd # Or your Argo CD namespace
+  name: argo-rollouts-notification-configmap
+  namespace: argo-rollouts
 data:
-  service.slack: |
-    token: $argo-rollouts-slack-webhook:url # Reference the secret
-  template.rollout-status: |
-    message: |
-      Rollout {{.app.metadata.name}} status: {{.rollout.status.phase}}
-      {{if .rollout.status.message}}Message: {{.rollout.status.message}}{{end}}
-      {{if .rollout.status.canary.currentStepIndex}}Current Step: {{.rollout.status.canary.currentStepIndex}}/{{len .rollout.spec.strategy.canary.steps}}{{end}}
-      {{if .rollout.status.canary.trafficRouting.gatewayAPI.currentWeight}}Traffic Weight: {{.rollout.status.canary.trafficRouting.gatewayAPI.currentWeight}}%{{end}}
-    slack:
-      attachments:
-      - title: Rollout Details
-        title_link: {{.context.argocdUrl}}/applications/{{.app.metadata.name}}
-        color: "{{if eq .rollout.status.phase "Succeeded"}}#00FF00{{else if eq .rollout.status.phase "Failed"}}#FF0000{{else}}#FFFF00{{end}}"
-        fields:
-        - title: Application
-          value: {{.app.metadata.name}}
-          short: true
-        - title: Namespace
-          value: {{.app.metadata.namespace}}
-          short: true
-        - title: Status
-          value: {{.rollout.status.phase}}
-          short: true
-        - title: Revision
-          value: {{.rollout.status.currentRevision}}
-          short: true
-  trigger.on-rollout-status-change: |
-    - when: rollout.status.phase != rollout.status.previousPhase
-      send: [rollout-status]
+  service.webhook.slack-webhook: |
+    url: $slack-webhook-url
+    headers:
+    - name: Content-Type
+      value: application/json
+  template.rollout-aborted: |
+    webhook:
+      slack-webhook:
+        method: POST
+        body: |
+          {
+            "text": "Rollout {{.rollout.metadata.name}} ({{.rollout.metadata.namespace}}) aborted: {{.rollout.status.message}}"
+          }
+  trigger.on-rollout-aborted: |
+    - send: [rollout-aborted]
+      when: rollout.status.abort == true
 ```
 
-This `ConfigMap` would be applied to the Argo CD namespace. Then, in your `Rollout` manifest, you would add annotations to enable notifications:
+Then subscribe the `Rollout` resource using its notification annotation:
 
 ```yaml
 # rollout.yaml (with notification annotations)
@@ -409,8 +358,7 @@ kind: Rollout
 metadata:
   name: canary-app
   annotations:
-    notifications.argoproj.io/subscribe.on-rollout-status-change.slack: "true"
-    # Or specify a channel: notifications.argoproj.io/subscribe.on-rollout-status-change.slack: "#my-channel"
+    notifications.argoproj.io/subscribe.on-rollout-aborted.slack-webhook: ""
 spec:
   # ... rest of your rollout spec
 ```
@@ -442,7 +390,7 @@ This table highlights that while Istio offers a comprehensive service mesh, the 
         *   Verify your `GatewayClass` and `Gateway` are correctly configured and the controller is running.
         *   Check Argo Rollouts logs (`kubectl logs -f -n argo-rollouts deploy/argo-rollouts`) for errors related to Gateway API updates.
         *   Inspect the `HTTPRoute` resource directly (`kubectl get httproute canary-app-route -o yaml`) to see if Argo Rollouts is attempting to modify its `backendRefs` weights.
-        *   Ensure the `controllerName` in your `Rollout`'s `trafficRouting.gatewayAPI` section exactly matches the `controllerName` defined in your `GatewayClass`. This is a common misconfiguration.
+        *   Ensure the `argoproj-labs/gatewayAPI` traffic router plugin is configured in `argo-rollouts-config` and the Argo Rollouts controller ServiceAccount has RBAC permissions to patch `HTTPRoute` resources.
 
 3.  **AnalysisTemplate Query Failures**:
     *   **Gotcha**: Analysis runs fail with "no data" or "query error" even when metrics exist.
@@ -501,7 +449,7 @@ This table highlights that while Istio offers a comprehensive service mesh, the 
 ## Frequently Asked Questions
 
 1.  **Can I use other ingress controllers besides Envoy Gateway with Gateway API?**
-    Yes. The beauty of Gateway API is its abstraction. As long as your ingress controller implements the Gateway API specification (e.g., NGINX Gateway Fabric, Contour, Istio), Argo Rollouts can integrate with it. You just need to ensure the `controllerName` in your `Rollout` matches your `GatewayClass`.
+    Yes. The beauty of Gateway API is its abstraction. As long as your ingress controller implements the Gateway API `v1` specification (e.g., Envoy Gateway, NGINX Gateway Fabric, Cilium, Istio), the `argoproj-labs/gatewayAPI` Argo Rollouts plugin updates the `HTTPRoute` backend weights identically across implementations.
 
 2.  **How do I handle database schema migrations with canary deployments?**
     Database schema migrations are complex with canaries. The general approach is to make migrations backward-compatible, allowing both the old and new application versions to run simultaneously against the same database schema. This often involves a two-step migration:

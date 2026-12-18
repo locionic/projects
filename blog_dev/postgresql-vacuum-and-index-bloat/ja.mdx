@@ -1,6 +1,7 @@
 ---
 title: PostgreSQLのVACUUMとインデックス肥大化：検知、軽減、そして自動チューニング
 date: '2026-09-23'
+lastUpdated: '2026-12-19'
 summary: PostgreSQLのテーブルとインデックスの肥大化を診断・解消します。自動バキュームのチューニング方法、pg_repackによるゼロダウンタイムでの再構築、MVCCの可視性マップまでを解説します。
 tags:
 - postgresql
@@ -62,153 +63,120 @@ graph TD
 このクエリは、スーパーユーザーまたはテーブル統計を調査するのに十分な権限を持つロールによって実行されるように設計されています。
 
 ```sql
--- Detects table and index bloat.
--- Works on PostgreSQL 9.5+
--- Note: The accuracy of this query depends on the freshness of table statistics.
--- Run ANALYZE on your tables before trusting this output for the first time.
+-- プランナの統計情報を使ってテーブルとB-treeインデックスの肥大化を推定します。
+-- PostgreSQL 12+ 対応（精度のため事前に ANALYZE を実行してください）。
+-- 物理ページ単位の正確な測定には pgstattuple 拡張機能を使用してください。
 
 WITH constants AS (
   SELECT
     current_setting('block_size')::numeric AS bs,
-    23 AS hdr,
-    4 AS ma
+    24 AS tuple_hdr,
+    8 AS maxalign,
+    4 AS item_id_bytes,
+    24 AS page_hdr
 ),
-tables AS (
+table_estimates AS (
   SELECT
-    ns.nspname AS schema_name,
-    tbl.relname AS table_name,
-    hdr,
-    ma,
-    bs,
-    tbl.reltuples,
-    tbl.relpages,
-    (
-      (tbl.reltuples * (
-        -- Average row width, accounting for overhead
-        AVG(stat.stanullfrac) * (
-          -- Average width of nullable columns
-          SELECT SUM(stynsp) FROM pg_type typ JOIN pg_attribute attr ON typ.oid = attr.atttypid WHERE attr.attrelid = tbl.oid AND NOT attr.attnotnull AND attr.attnum > 0
-        ) + (1 - AVG(stat.stanullfrac)) * (
-          -- Average width of non-nullable columns
-          SELECT SUM(stynsp) FROM pg_type typ JOIN pg_attribute attr ON typ.oid = attr.atttypid WHERE attr.attrelid = tbl.oid AND attr.attnotnull AND attr.attnum > 0
-        )
-      ) + ma - (
-        -- Null bitmap overhead
-        CASE WHEN tbl.reltuples > 0 THEN ((COUNT(DISTINCT stat.staattnum) + 7) / 8) ELSE 0 END
-      ))
-      -- Add tuple header overhead
-      + hdr
-    ) AS avg_row_width
-  FROM
-    pg_class tbl
-  JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-  JOIN pg_attribute attr ON attr.attrelid = tbl.oid
-  JOIN pg_statistic stat ON stat.starelid = tbl.oid AND stat.staattnum = attr.attnum
-  WHERE
-    tbl.relkind = 'r' -- only tables
-    AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND tbl.reltuples > 0
-  GROUP BY
-    ns.nspname, tbl.relname, hdr, ma, bs, tbl.reltuples, tbl.relpages
+    n.nspname AS schema_name,
+    c.relname AS table_name,
+    c.reltuples::numeric AS live_tuples,
+    c.relpages::numeric AS actual_pages,
+    k.bs,
+    k.page_hdr,
+    k.item_id_bytes,
+    k.tuple_hdr + COALESCE(SUM(s.avg_width * (1 - s.null_frac)), 0) AS est_row_width,
+    GREATEST(
+      COALESCE(
+        NULLIF(substring(array_to_string(c.reloptions, ' ') FROM 'fillfactor=([0-9]+)'), '')::numeric,
+        100
+      ),
+      10
+    ) AS fillfactor
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+  CROSS JOIN constants k
+  WHERE c.relkind = 'r'
+    AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+    AND c.relpages > 10
+    AND c.reltuples > 0
+  GROUP BY n.nspname, c.relname, c.reltuples, c.relpages, c.reloptions,
+           k.bs, k.page_hdr, k.item_id_bytes, k.tuple_hdr
 ),
 table_bloat AS (
   SELECT
+    'table' AS object_type,
     schema_name,
-    table_name,
-    reltuples AS live_tuples,
-    relpages AS page_count,
-    bs,
-    -- Estimated pages needed for live data
-    CEIL((reltuples * avg_row_width) / (bs - hdr)) AS estimated_pages,
-    relpages AS actual_pages,
-    -- Actual size
-    pg_size_pretty(relpages * bs) AS actual_size
-  FROM
-    tables
+    table_name AS object_name,
+    actual_pages,
+    CEIL(
+      live_tuples * (est_row_width + item_id_bytes)
+      / NULLIF((bs - page_hdr) * (fillfactor / 100.0), 0)
+    ) AS est_pages,
+    bs
+  FROM table_estimates
 ),
-table_bloat_summary AS (
+index_estimates AS (
   SELECT
-    schema_name,
-    table_name,
-    live_tuples,
-    -- Bloat in pages and bytes
-    (actual_pages - estimated_pages) AS bloat_pages,
-    pg_size_pretty((actual_pages - estimated_pages) * bs) AS bloat_size,
-    -- Bloat percentage
-    ROUND(100 * (actual_pages - estimated_pages) / actual_pages, 2) AS bloat_percentage
-  FROM
-    table_bloat
-  WHERE
-    -- Filter for significant bloat
-    (actual_pages - estimated_pages) > 0
+    n.nspname AS schema_name,
+    idx.relname AS index_name,
+    idx.reltuples::numeric AS index_tuples,
+    idx.relpages::numeric AS actual_pages,
+    k.bs,
+    k.page_hdr,
+    COALESCE(SUM(s.avg_width * (1 - s.null_frac)), 8) AS est_key_width,
+    GREATEST(
+      COALESCE(
+        NULLIF(substring(array_to_string(idx.reloptions, ' ') FROM 'fillfactor=([0-9]+)'), '')::numeric,
+        90
+      ),
+      10
+    ) AS fillfactor
+  FROM pg_index i
+  JOIN pg_class idx ON idx.oid = i.indexrelid
+  JOIN pg_class tbl ON tbl.oid = i.indrelid
+  JOIN pg_namespace n ON n.oid = tbl.relnamespace
+  JOIN pg_am am ON am.oid = idx.relam AND am.amname = 'btree'
+  LEFT JOIN LATERAL unnest(i.indkey::int2[]) AS kcol(attnum) ON kcol.attnum > 0
+  LEFT JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = kcol.attnum
+  LEFT JOIN pg_stats s ON s.schemaname = n.nspname
+                      AND s.tablename = tbl.relname
+                      AND s.attname = a.attname
+  CROSS JOIN constants k
+  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+    AND idx.relpages > 10
+    AND idx.reltuples > 0
+  GROUP BY n.nspname, idx.relname, idx.reltuples, idx.relpages, idx.reloptions,
+           k.bs, k.page_hdr
 ),
 index_bloat AS (
   SELECT
-    ns.nspname AS schema_name,
-    tbl.relname AS table_name,
-    idx.relname AS index_name,
-    idx.reltuples,
-    idx.relpages,
-    -- Estimated index size
-    ROUND((idx.reltuples * (
-      -- Average index entry size
-      SELECT
-        -- Index header + item identifier + data
-        16 + AVG(pg_column_size(indexdatacolumns))
-      FROM
-        pg_index i
-      JOIN pg_stats s ON s.tablename = tbl.relname
-      AND s.attname = ANY(string_to_array(i.indkey::text, ' ')::text[])
-      WHERE i.indexrelid = idx.oid
-    )) / current_setting('block_size')::numeric, 1) AS estimated_pages,
-    idx.relpages AS actual_pages,
-    pg_size_pretty(idx.relpages * current_setting('block_size')::numeric) AS actual_size
-  FROM
-    pg_class idx
-  JOIN pg_index i ON i.indexrelid = idx.oid
-  JOIN pg_class tbl ON tbl.oid = i.indrelid
-  JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-  WHERE
-    idx.relkind = 'i' -- only indexes
-    AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND idx.reltuples > 0
-),
-index_bloat_summary AS (
-  SELECT
+    'index' AS object_type,
     schema_name,
-    table_name,
-    index_name,
-    reltuples,
-    (actual_pages - estimated_pages) AS bloat_pages,
-    pg_size_pretty((actual_pages - estimated_pages) * current_setting('block_size')::numeric) AS bloat_size,
-    ROUND(100 * (actual_pages - estimated_pages) / actual_pages, 2) AS bloat_percentage
-  FROM
-    index_bloat
-  WHERE
-    (actual_pages - estimated_pages) > 10 -- Filter for significant bloat
+    index_name AS object_name,
+    actual_pages,
+    CEIL(
+      index_tuples * (est_key_width + 12)
+      / NULLIF((bs - page_hdr) * (fillfactor / 100.0), 0)
+    ) AS est_pages,
+    bs
+  FROM index_estimates
+),
+combined AS (
+  SELECT * FROM table_bloat
+  UNION ALL
+  SELECT * FROM index_bloat
 )
--- Combine and present the results
 SELECT
-  'table' AS object_type,
+  object_type,
   schema_name,
-  table_name AS object_name,
-  bloat_percentage,
-  bloat_size
-FROM
-  table_bloat_summary
-WHERE bloat_percentage > 20.0
-UNION ALL
-SELECT
-  'index' AS object_type,
-  schema_name,
-  index_name AS object_name,
-  bloat_percentage,
-  bloat_size
-FROM
-  index_bloat_summary
-WHERE bloat_percentage > 30.0
-ORDER BY
-  bloat_size DESC;
+  object_name,
+  ROUND(100.0 * GREATEST(actual_pages - est_pages, 0) / NULLIF(actual_pages, 0), 2) AS bloat_percentage,
+  pg_size_pretty(GREATEST(actual_pages - est_pages, 0) * bs) AS bloat_size
+FROM combined
+WHERE (object_type = 'table' AND actual_pages > est_pages * 1.25)
+   OR (object_type = 'index' AND actual_pages > est_pages * 1.43)
+ORDER BY GREATEST(actual_pages - est_pages, 0) * bs DESC;
 ```
 
 **出力の解釈：**
@@ -269,7 +237,7 @@ ALTER TABLE public.event_logs SET (
 -- faster by reducing its sleep time between operations.
 -- This table will now be vacuumed more often and more quickly.
 ALTER TABLE public.event_logs SET (
-  autovacuum_vacuum_cost_delay = '10ms' -- Default is 20ms on some versions
+  autovacuum_vacuum_cost_delay = '1ms' -- PostgreSQL 12以降はデフォルト2ms（旧バージョンは20ms）
 );
 ```
 
@@ -332,12 +300,14 @@ CREATE EXTENSION pg_repack;
 その後、データベースサーバー上、またはネットワークアクセスと`pg_repack`バイナリを持つ任意のマシンからターミナルで実行します：
 
 ```bash
-# Example: Repack the 'event_logs' table in the 'mydb' database
-# -k, --no-order: Skips clustering by primary key. Faster, but you lose physical ordering.
-# -j 4: Use 4 parallel jobs for index creation (if supported).
-# --wait-timeout=60: Wait up to 60 seconds to acquire the final lock. Abort if a long-running query blocks it.
+# 例: 'mydb'データベースの'event_logs'テーブルを再パックする
+# -k, --no-superuser-check: クライアント側のスーパーユーザー確認をスキップ（マネージドPostgresで便利）
+# -n, --no-order: 主キーでのクラスタリングをスキップ（オンライン版VACUUM FULL相当で高速）
+# -j 4: インデックス再構築に4並列ジョブを使用（テーブル全体のリパック時のみ）
+# --wait-timeout=60: 最終ロック取得を最大60秒待機し、超過時はブロッキングクエリをキャンセル
+# --no-kill-backend: タイムアウト時にブロッキングクエリを終了せず、そのテーブルをスキップ
 
-pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeout=60 --table public.event_logs
+pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -n -j 4 --wait-timeout=60 --no-kill-backend --table public.event_logs
 ```
 
 **前提条件：**
@@ -351,7 +321,7 @@ pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeo
 
 `VACUUM`が実行されると、VMが更新されます。これは、特定の種類のクエリ、すなわち**インデックスオンリースキャン（index-only scans）**に対して絶大なパフォーマンス上の影響を与えます。
 
-インデックスに完全に含まれるカラムをクエリする場合（例：`SELECT user_id FROM event_logs WHERE processed_at > NOW() - '1 day'`）、そしてVMが、インデックスが指し示すページ上のすべてのタプルがすべて可視であることを確認できた場合、Postgresはインデックスのみを読み取ることでクエリに答えることができます。メインテーブルのヒープにアクセスする必要がありません。これは非常に高速です。
+インデックスに完全に含まれるカラムをクエリする場合（例：`SELECT user_id FROM event_logs WHERE processed_at > NOW() - INTERVAL '1 day'`）、そしてVMが、インデックスが指し示すページ上のすべてのタプルがすべて可視であることを確認できた場合、Postgresはインデックスのみを読み取ることでクエリに答えることができます。メインテーブルのヒープにアクセスする必要がありません。これは非常に高速です。
 
 バキュームの頻度が低いためにVMが古くなっていると、Postgresはタプルの可視性について確信が持てません。その結果、`xmin`/`xmax`の値を確認するために、すべての行に対して**インデックススキャンに続くヒープフェッチ**を実行せざるを得なくなります。これはインデックスオンリースキャンの利点を完全に無効にし、不可解なクエリの遅さの一般的な原因となります。
 
@@ -371,7 +341,7 @@ pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeo
   <Answer>
     これは古典的で、フラストレーションのたまるシナリオです。主な原因は2つあります：
     1.  **長時間実行されるトランザクション：** `VACUUM`は、まだそのタプルを見ることができる可能性のあるオープンなトランザクションが存在する場合、不要タプルを回収できません。たった一つの長時間実行トランザクション（例えば、何時間も実行されている分析クエリや、問題のあるクライアントからのアイドル状態のトランザクション）が、何百万もの不要タプルをピン留めし、`VACUUM`がその仕事をするのを妨げることがあります。`SELECT pid, datname, usename, state, backend_xid, backend_xmin, query, age(clock_timestamp(), xact_start) as xact_age FROM pg_stat_activity WHERE state != 'idle' AND backend_xmin IS NOT NULL ORDER BY xact_age DESC;` というクエリを使って、長時間実行されているトランザクションを見つけてください。
-    2.  **I/Oスロットリング：** 自動バキュームワーカーは「良き市民」であるように設計されており、I/Oサブシステムを圧倒しないようになっています。数ページを処理した後、`autovacuum_vacuum_cost_delay`（デフォルト20ms）だけスリープします。非常に書き込みの多いテーブルで、不要タプルの生成率が、スロットリングされたワーカーがそれらをクリーンアップできる率を上回ると、ワーカーが絶えず実行されていても肥大化は増大します。この場合、テーブルごとに`autovacuum_vacuum_cost_delay`を*減少させる*（例：`5ms`や`10ms`へ）か、`autovacuum_vacuum_cost_limit`（デフォルト200）を*増加させる*ことで、ワーカーをより積極的にする必要があるかもしれません。慎重に行い、I/Oへの影響を監視してください。
+    2.  **I/Oスロットリング：** 自動バキュームワーカーは「良き市民」であるように設計されており、I/Oサブシステムを圧倒しないようになっています。数ページを処理した後、`autovacuum_vacuum_cost_delay`（PostgreSQL 12以降のデフォルトは2ms）だけスリープします。非常に書き込みの多いテーブルで、不要タプルの生成率が、スロットリングされたワーカーがそれらをクリーンアップできる率を上回ると、ワーカーが絶えず実行されていても肥大化は増大します。この場合、テーブルごとに`autovacuum_vacuum_cost_delay`を*減少させる*（例：`1ms`や`0ms`へ）か、`autovacuum_vacuum_cost_limit`（デフォルト200）を*増加させる*ことで、ワーカーをより積極的にする必要があるかもしれません。慎重に行い、I/Oへの影響を監視してください。
   </Answer>
   <Question>`pg_repack`は主キーや外部キーをどのように扱いますか？</Question>
   <Answer>
@@ -401,7 +371,7 @@ pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeo
         "大量の`INSERT`操作により、テーブルが急速に成長している。"
       ],
       "correctAnswer": 2,
-      "explanation": "実際のデータ取り込み速度をはるかに上回るディスク使用量の着実な増加」と、「`EXPLAIN ANALYZE`による妥当な実行計画にもかかわらず、I/O時間が容赦なく上昇している」ことが、MVCCによる'デッドタプル'が引き起こす'テーブルとインデックスの肥大化（bloat）'の典型的な症状であると明示的に述べています。他の選択肢もパフォーマンス問題を引き起こす可能性がありますが、ディスク使用量の増加とライブデータの増加が対応しないこと、および良好なクエリ計画にもかかわらずI/O時間が増加することの組み合わせを直接説明できるのはbloatだけです。`shared_buffers`の不足はディスク読み取りを増加させますが、ディスクの成長を必ずしも説明しません。最適化されていないクエリは、`EXPLAIN ANALYZE`で悪い計画として現れます。大量の`INSERT`はディスク使用量を増加させますが、それは実際のデータ取り込みに対応するものであり、「はるかに上回る」ものではありません。"
+      "explanation": "実際のデータ取り込み速度を上回るディスク使用量の着実な増加と、妥当な`EXPLAIN ANALYZE`実行計画にもかかわらずI/O時間が上昇する現象は、MVCCによる不要タプル蓄積が引き起こすテーブル・インデックス肥大化（bloat）の典型的な症状です。`shared_buffers`不足はディスク読み取りを増やしますがディスク使用量の増加は説明せず、非効率なクエリは実行計画に表れ、大量の`INSERT`はライブデータに比例して増加します。"
     },
     {
       "question": "重要な本番テーブルで深刻な肥大化（bloat）が確認されました。チームは修復のための選択肢を検討しています。以下のうち、スペースの再利用には効果的であるものの、高トラフィック環境での実行中にアプリケーションのダウンタイムやパフォーマンス低下のリスクが最も高いアプローチはどれですか？",
@@ -412,7 +382,7 @@ pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeo
         "古い未使用データをテーブルから定期的に`DELETE`するカスタムスクリプトを実装する。"
       ],
       "correctAnswer": 2,
-      "explanation": "`VACUUM FULL`がスペースを再利用する方法として言及されています。提供されたスニペットには明示的に詳述されていませんが、`VACUUM FULL`はテーブル全体を書き換え、`ACCESS EXCLUSIVE`ロックを取得します。このロックは、操作の期間中、テーブルに対する他のすべての操作（読み取りと書き込み）をブロックし、特に大規模なテーブルでは重大なアプリケーションのダウンタイムにつながります。`autovacuum`を積極的に調整することは緩和戦略であり、通常は最小限のロックでバックグラウンドで実行されます。`pg_repack`は「ゼロダウンタイムの圧縮」ツールとして特に強調されています。古いデータを削除することはライブデータの量を減らし、時間の経過とともにbloatの解消に役立ちますが、`DELETE`操作自体は、テーブル全体の書き換えにおける`VACUUM FULL`と同じレベルのブロッキングを引き起こしません。"
+      "explanation": "`VACUUM FULL`はテーブル全体を書き換えながら`ACCESS EXCLUSIVE`ロックを保持し、処理中はすべての読み取りと書き込みをブロックします。大規模で高トラフィックの本番テーブルでは深刻なダウンタイムの原因になります。`autovacuum`のチューニングは最小限のロックでバックグラウンド実行され、`pg_repack`は短いスワップロックのみでオンライン再構築でき、古いデータの`DELETE`はテーブル全体を書き換えるロックを取りません。"
     }
   ]
 } />
@@ -426,7 +396,7 @@ pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeo
 1.  **監視：** ここで提供した肥大化検知クエリを使用してください。週次で実行するようにスケジュールし、その結果を監視システムに送り、肥大化のしきい値（例：25%）を超えたテーブルについてアラートを出すようにします。
 2.  **プロアクティブなチューニング：** `pg_stat_user_tables`を使用して、書き込みの多いトップ10〜20のテーブルを特定します。すぐに、テーブルごとに積極的な自動バキューム設定を適用してください。肥大化が問題になるまで待ってはいけません。
 3.  **安全な修復：** すでに著しく肥大化しているテーブルを見つけたら、トラフィックの少ない時間帯に`pg_repack`操作をスケジュールします。ダウンタイムは最小限ですが、それでも主要な操作は注意深く実行するのがベストプラクティスです。
-4.  **啓蒙：** チームが長時間実行トランザクションの影響を理解するように徹底してください。PgBouncerの`idle_in_transaction_session_timeout`のような接続プーラーの設定を実装し、アイドル状態でありながらまだオープンなトランザクションを自動的に終了させます。
+4.  **啓蒙：** チームが長時間実行トランザクションの影響を理解するように徹底してください。PostgreSQL側の`idle_in_transaction_session_timeout`（接続プーラーのPgBouncerを使う場合は`idle_transaction_timeout`）を設定し、アイドル状態でありながらまだオープンなトランザクションを自動的に終了させます。
 
 この検知、予防、そして修復のサイクルをマスターすることで、あなたは受動的な火消し役から戦略的なデータベースエンジニアへと移行し、PostgreSQLインフラストラクチャが大規模になっても高速で、効率的で、信頼性を保てるように保証するのです。
 
@@ -434,4 +404,4 @@ pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeo
 *   [PostgreSQL Documentation: The Autovacuum Daemon](https://www.postgresql.org/docs/current/routine-vacuuming.html#AUTOVACUUM)
 *   [PostgreSQL Documentation: VACUUM](https://www.postgresql.org/docs/current/sql-vacuum.html)
 *   [The `pg_repack` Official Documentation](https://reorg.github.io/pg_repack/)
-*   [The Visible Internals of PostgreSQL: A Deep Dive into MVCC](https://locionic.com/blog/postgresql-mvcc-internals/) (架空の関連記事)
+*   [PostgreSQL 17クエリ最適化と実行計画](/ja/blog/postgresql-17-query-optimization-execution-plans)

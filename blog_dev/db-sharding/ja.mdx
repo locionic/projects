@@ -1,6 +1,7 @@
 ---
 title: "ハイパーグロースのための最新データベースシャーディング戦略"
 date: "2026-09-28"
+lastUpdated: "2026-12-19"
 summary: "水平パーティショニング、レンジキーとコンシステントハッシュキー、クロスシャード結合、分散トランザクション（2PCとSaga）、Vitess、Citusなど、最新のデータベースシャーディングアーキテクチャを習得しましょう。"
 tags: ["database", "architecture", "scaling", "backend", "postgresql", "mysql"]
 draft: false
@@ -21,21 +22,12 @@ images: ["/static/images/db-sharding.webp"]
 
 データベースをシャードに分割する前に、以下の暫定的なステップをすべて試したことを確認してください。
 
-```
-Scaling Stages:
-1. Index Optimization & Slow Query Tuning (EXPLAIN ANALYZE)
-      │ (hit CPU/IOPS limits)
-      ▼
-2. Read/Write Splitting (Primary for writes, Replicas for reads)
-      │ (write throughput saturates primary node)
-      ▼
-3. Table Partitioning (PostgreSQL declarative partitioning / MySQL partition)
-      │ (single machine disk/memory/lock contention saturated)
-      ▼
-4. Functional Partitioning (Extract Auth, Billing, Analytics to isolated DBs)
-      │ (a single domain table like `orders` or `events` exceeds 1 node capacity)
-      ▼
-5. Horizontal Sharding (Split identical table schema across N database nodes)
+```mermaid
+flowchart TD
+    S1["1. インデックス最適化・スロークエリ改善<br/>(EXPLAIN ANALYZE)"] -->|"CPU/IOPS限界に到達"| S2["2. 読み書き分離<br/>(プライマリで書き込み、レプリカで読み取り)"]
+    S2 -->|"書き込みスループットが飽和"| S3["3. テーブルパーティショニング<br/>(PostgreSQL宣言的 / MySQLパーティション)"]
+    S3 -->|"単一ノードのディスク/メモリ/ロック競合"| S4["4. 機能分割<br/>(Auth、Billing、Analyticsを別DBへ分離)"]
+    S4 -->|"単一テーブルが1ノード容量を超過"| S5["5. 水平シャーディング<br/>(同一スキーマをNノードに分割)"]
 ```
 
 単一のテーブルが**5億行以上**を超え、書き込み操作が継続的なロック競合を引き起こし、WAL/redoレプリケーションの遅延がレプリカが取り込める速度よりも速く増加する場合、水平シャーディングが必要です。
@@ -53,9 +45,9 @@ Scaling Stages:
 *   **利点:** 単一シャード内での日付/ID範囲のクエリが容易。シャード全体を削除することで古いデータをアーカイブするのが簡単。
 *   **欠点（主要）:** 深刻な**書き込みホットスポット**。すべての新しい書き込みは最も高い範囲のシャード（例：今日の日付）に集中し、古いシャードはアイドル状態になる一方で、最新のノードは過負荷になります。
 
-### 戦略B：ハッシュベースのシャーディング（コンシステントハッシュ）
+### 戦略B：ハッシュベースのシャーディング（モジュロ vs コンシステントハッシュ）
 
-シャーディングキーを暗号学的または高速な非暗号学的ハッシュ関数（MurmurHash3やxxHashなど）に通し、シャード数で割った余りを取るか、仮想ノードを持つコンシステントハッシュリングにマッピングします。
+シャーディングキーを高速な非暗号学的ハッシュ関数（MurmurHash3やxxHashなど）に通します。単純な**モジュロハッシュ**（`hash(key) % N`）は負荷を均等分散しますが、`N`を変更すると約`(N-1)/N`のキーを再配置する必要があります。本番のシャーディングシステムでは、キーを**仮想シャード（または仮想ノード付きコンシステントハッシュリング）**にマップし、仮想シャードを物理ノードへ割り当てることで再配置を最小化します。
 
 $$\text{Shard ID} = \text{hash}(\text{sharding\_key}) \pmod N$$
 
@@ -67,13 +59,13 @@ class ShardRouter:
         self.shard_count = shard_count
 
     def get_shard_id(self, entity_id: str) -> int:
-        # MurmurHash3 ensures uniform distribution across shards
-        hash_val = mmh3.hash(str(entity_id))
-        return abs(hash_val) % self.shard_count
+        # 単純なモジュロルーティング（オンラインリシャーディングには仮想シャードリングを使用）
+        hash_val = mmh3.hash(str(entity_id), signed=False)
+        return hash_val % self.shard_count
 
 router = ShardRouter(shard_count=8)
-print(router.get_shard_id("user_98314"))  # -> Shard 3
-print(router.get_shard_id("user_98315"))  # -> Shard 7
+print(router.get_shard_id("user_98314"))
+print(router.get_shard_id("user_98315"))
 ```
 
 *   **利点:** すべてのノードに読み書きが均等に分散される。書き込みホットスポットがない。
@@ -109,7 +101,7 @@ class ShardedDatabaseManager:
 
     def get_shard_for_tenant(self, tenant_id: str) -> int:
         import hashlib
-        h = int(hashlib.md5(tenant_id.encode()).hexdigest(), 16)
+        h = int.from_bytes(hashlib.blake2b(tenant_id.encode(), digest_size=8).digest(), "big")
         return h % len(self.pools)
 
     async def execute_query(
@@ -148,10 +140,12 @@ class ShardedDatabaseManager:
 *   **UUIDv7:** 時間順の128ビットUUID（データベースインデックスの局所性が良好で、中央での調整が不要）。
 *   **Snowflake ID:** `[Timestamp (41 bits) | Worker ID (10 bits) | Sequence (12 bits)]`で構成される64ビット整数。データベースロックなしで、毎秒数百万個のソート可能な一意IDを生成します。
 
-```
-Snowflake 64-Bit Structure:
-[ 1 bit sign ] [ 41 bits timestamp (ms) ] [ 10 bits machine/shard ID ] [ 12 bits sequence ]
-```
+| ビット領域 | ビット幅 | 用途 |
+| :--- | :--- | :--- |
+| **符号ビット** | 1 bit | 常に`0`とし、符号付き64ビット正の整数を保証 |
+| **タイムスタンプ (ms)** | 41 bit | カスタムエポックからの経過ミリ秒（約69年分の時系列ソート可能） |
+| **ワーカー / シャードID** | 10 bit | 最大1,024台の独立生成ノード |
+| **シーケンス** | 12 bit | 1ミリ秒・1ワーカーあたり最大4,096個の一意ID |
 
 ### 2. クロスシャード結合
 
@@ -172,11 +166,21 @@ Snowflake 64-Bit Structure:
 #### トランザクションアウトボックスを用いたSagaパターン
 同期的な分散ロックを非同期的な補償トランザクションに置き換えます。
 
-```
-1. [Shard 1] Deduct $100 from Account A -> Write "MoneyDebited" event to local `outbox` table (Atomic local commit)
-2. CDC worker reads `outbox` -> Publishes to Kafka
-3. Worker reads Kafka -> [Shard 2] Credit $100 to Account B
-4. If Shard 2 fails permanently -> Emit "CreditFailed" event -> Compensating transaction on Shard 1 to refund $100 to Account A
+```mermaid
+sequenceDiagram
+    participant S1 as Shard 1 (口座A)
+    participant CDC as Debezium / Outbox Worker
+    participant K as Kafka
+    participant S2 as Shard 2 (口座B)
+
+    S1->>S1: $100引き落とし + ローカルoutboxにMoneyDebited記録（アトミック）
+    CDC->>S1: outboxテーブルの変更を監視
+    CDC->>K: MoneyDebitedを発行
+    K->>S2: ワーカーが口座Bへ$100入金
+    alt Shard 2が恒久的に失敗
+        S2-->>K: CreditFailedを発行
+        K-->>S1: 口座Aへ$100を返金する補償トランザクション実行
+    end
 ```
 
 ---
@@ -187,9 +191,9 @@ Snowflake 64-Bit Structure:
 
 | アプローチ | 例 | 仕組み | 最適な用途 |
 |---|---|---|---|
-| **透過的プロキシ** | [Vitess](https://vitess.io/) (MySQL), [Citus](https://www.citusdata.com/) (Postgres) | アプリケーションと標準のMySQL/Postgresの間に位置する。アプリは標準SQLを話し、プロキシがASTを解析してシャードをルーティングする。 | アプリケーションSQLを書き換えることなく、既存のモノリシックなリレーショナルデータベースをスケーリングする場合。 |
+| **透過的プロキシ / DB拡張機能** | [Vitess](https://vitess.io/) (MySQLプロキシ), [Citus](https://www.citusdata.com/) (PostgreSQL拡張機能) | VitessはMySQL前段のプロキシ（`vtgate`）として動作し、CitusはPostgreSQL内部のコーディネーター/ワーカー拡張機能として動作。いずれも標準SQLを解析してシャードへルーティングする。 | アプリケーションSQLを書き換えることなく、既存のモノリシックなリレーショナルデータベースをスケーリングする場合。 |
 | **分散SQL（ネイティブ）** | [CockroachDB](https://www.cockroachlabs.com/), [TiDB](https://docs.pingcap.com/tidb/stable), Google Spanner | ストレージエンジンがネイティブに分散されている（Raftコンセンサス + LSMツリー/Pebble）。シャード（範囲）は自動的に分割され、再バランスされる。 | 標準ACIDトランザクションを備えた水平書き込みが必要な、グリーンフィールドのクラウドネイティブシステム。 |
-| **アプリレベルシャーディング** | カスタムルーター / Hibernate Shards / SQLAlchemy Routing | アプリケーションがエンティティIDに基づいて接続文字列を明示的に選択する。 | プロキシのレイテンシオーバーヘッド（1～2ms）が許容できない、極めて高いスループットの場合。 |
+| **アプリレベルシャーディング** | カスタムルーター / Apache ShardingSphere / SQLAlchemy Routing | アプリケーションがエンティティIDに基づいて接続文字列を明示的に選択する。 | プロキシのレイテンシオーバーヘッド（1～2ms）が許容できない、極めて高いスループットの場合。 |
 
 ---
 

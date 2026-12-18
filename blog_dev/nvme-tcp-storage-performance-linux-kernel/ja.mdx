@@ -2,7 +2,7 @@
 title: "NVMe-over-TCPを本番環境で使う：Linuxカーネルアーキテクチャ、SPDK、高IOPS Kubernetesストレージ"
 images: ['/static/images/nvme-tcp-storage-performance-linux-kernel.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["storage", "linux", "kubernetes", "systems", "performance"]
 category: Tech
 draft: false
@@ -87,24 +87,30 @@ sudo pvcreate /dev/nvme0n1
 sudo vgcreate nvme_vg /dev/nvme0n1
 sudo lvcreate -L 100G -n nvme_lv nvme_vg
 
-# 3. Configure NVMe/TCP Target
-#    Create a subsystem (nqn.2023-10.com.locionic:k8s-storage)
-#    This NQN (NVMe Qualified Name) uniquely identifies the storage subsystem.
-sudo nvme target create -t tcp -n nqn.2023-10.com.locionic:k8s-storage
+# 3. Configure NVMe/TCP Target via kernel configfs (or use `nvmetcli`)
+NQN="nqn.2023-10.com.locionic:k8s-storage"
+NVMET="/sys/kernel/config/nvmet"
 
-# 4. Add a controller (listener) for the target
+#    Create a subsystem (this NQN uniquely identifies the storage subsystem)
+sudo mkdir -p "${NVMET}/subsystems/${NQN}"
+echo 1 | sudo tee "${NVMET}/subsystems/${NQN}/attr_allow_any_host"
+
+# 4. Create a namespace (nsid 1) and attach the logical volume
+sudo mkdir -p "${NVMET}/subsystems/${NQN}/namespaces/1"
+echo -n "/dev/nvme_vg/nvme_lv" | sudo tee "${NVMET}/subsystems/${NQN}/namespaces/1/device_path"
+echo 1 | sudo tee "${NVMET}/subsystems/${NQN}/namespaces/1/enable"
+
+# 5. Create a TCP port (listener) and link the subsystem
 #    Replace 192.168.1.100 with your target server's IP address
-sudo nvme target add-listener -t tcp -n nqn.2023-10.com.locionic:k8s-storage -a 192.168.1.100 -s 4420
-
-# 5. Create a namespace and attach the logical volume
-#    The namespace ID (nsid) must be unique within the subsystem.
-sudo nvme target add-namespace -t tcp -n nqn.2023-10.com.locionic:k8s-storage -d /dev/nvme_vg/nvme_lv -s 1
-
-# 6. Enable the subsystem
-sudo nvme target enable -t tcp -n nqn.2023-10.com.locionic:k8s-storage
+sudo mkdir -p "${NVMET}/ports/1"
+echo "192.168.1.100" | sudo tee "${NVMET}/ports/1/addr_traddr"
+echo "tcp" | sudo tee "${NVMET}/ports/1/addr_trtype"
+echo "4420" | sudo tee "${NVMET}/ports/1/addr_trsvcid"
+echo "ipv4" | sudo tee "${NVMET}/ports/1/addr_adrfam"
+sudo ln -s "${NVMET}/subsystems/${NQN}" "${NVMET}/ports/1/subsystems/${NQN}"
 
 # Verify target configuration
-sudo nvme target show
+ls -la "${NVMET}/ports/1/subsystems/"
 ```
 
 ### 2. Kubernetesイニシエーターのセットアップ (ワーカーノード)
@@ -242,29 +248,35 @@ spec:
 **ターゲット側 (2つのIPアドレスの例):**
 
 ```bash
-# On NVMe/TCP Target Server
-# Assuming 192.168.1.100 and 192.168.1.101 are target IPs
-sudo nvme target add-listener -t tcp -n nqn.2023-10.com.locionic:k8s-storage -a 192.168.1.100 -s 4420
-sudo nvme target add-listener -t tcp -n nqn.2023-10.com.locionic:k8s-storage -a 192.168.1.101 -s 4420
+# On NVMe/TCP Target Server (via configfs)
+# Assuming 192.168.1.100 (port 1 already created) and 192.168.1.101 are target IPs
+NQN="nqn.2023-10.com.locionic:k8s-storage"
+NVMET="/sys/kernel/config/nvmet"
+
+sudo mkdir -p "${NVMET}/ports/2"
+echo "192.168.1.101" | sudo tee "${NVMET}/ports/2/addr_traddr"
+echo "tcp" | sudo tee "${NVMET}/ports/2/addr_trtype"
+echo "4420" | sudo tee "${NVMET}/ports/2/addr_trsvcid"
+echo "ipv4" | sudo tee "${NVMET}/ports/2/addr_adrfam"
+sudo ln -s "${NVMET}/subsystems/${NQN}" "${NVMET}/ports/2/subsystems/${NQN}"
 ```
 
 **イニシエーター側 (Kubernetesワーカーノード):**
 
-`nvme connect`コマンドは、ターゲットNQNとポートが同じでIPが異なる場合、複数のパスを自動的に検出します。その後、`multipathd`がこれらのパスを管理します。
+最新のLinuxカーネルでは、`device-mapper-multipath`（`multipathd`）よりも推奨される**ネイティブNVMeマルチパス**（`nvme_core.multipath=Y`）が有効になっています。有効であることを確認し、`nvme list-subsys`でパスを検査します。
 
 ```bash
 # On Kubernetes Worker Node
+# Check native NVMe multipathing is enabled (should output Y)
+cat /sys/module/nvme_core/parameters/multipath
+
 # Connect to both target IPs
 sudo nvme connect -t tcp -n nqn.2023-10.com.locionic:k8s-storage -a 192.168.1.100 -s 4420
 sudo nvme connect -t tcp -n nqn.2023-10.com.locionic:k8s-storage -a 192.168.1.101 -s 4420
 
-# Verify multipath device
-sudo multipath -ll
-# Expected output will show a single device with multiple paths
-# e.g., mpatha (360014050000000000000000000000000) dm-0 NVME,Linux
-# size=100G features='0' hwhandler='0' wp=rw
-# |- 0:0:0:0 nvme0n1 8:0 active ready running
-# `- 1:0:0:0 nvme1n1 8:16 active ready running
+# Verify native multipath subsystem and paths
+sudo nvme list-subsys
+# Expected output shows one subsystem with two live TCP controllers/paths
 ```
 
 CSIドライバーはこれを抽象化し、指定されたすべてのターゲットIPに接続します。
@@ -391,7 +403,7 @@ fio --name=randwrite_test \
 ## 本番環境での落とし穴とトラブルシューティング
 
 1.  **カーネルモジュールがロードされていない:**
-    *   **症状:** `nvme connect`が「No such device」で失敗するか、`lsmod | grep nvme-tcp`に何も表示されない。
+    *   **症状:** `nvme connect`が「No such device」で失敗するか、`lsmod | grep nvme_tcp`に何も表示されない。
     *   **修正:** `sudo modprobe nvme-tcp`と`sudo modprobe nvmet-tcp` (ターゲット上)。これらを`/etc/modules-load.d/nvme.conf`に追加して、再起動後も永続化されるようにします。
 
 2.  **ネットワーク接続の問題:**
@@ -400,7 +412,7 @@ fio --name=randwrite_test \
 
 3.  **NQNの不一致:**
     *   **症状:** `nvme connect`が「Invalid NQN」などで失敗する。
-    *   **修正:** `nvme connect`で使用されているNQNが、ターゲットで設定されたもの (`nvme target create -n ...`) と正確に一致していることを再確認します。NQNは大文字と小文字を区別します。
+    *   **修正:** `nvme connect`で使用されているNQNが、ターゲット上の`/sys/kernel/config/nvmet/subsystems/`に設定されたサブシステムディレクトリ名と正確に一致していることを再確認します。NQNは大文字と小文字を区別します。
 
 4.  **マルチパス構成エラー:**
     *   **症状:** 1つのパスのみがアクティブであるか、`multipath -ll`が単一のマルチパスデバイスではなく個別のデバイスを表示する。

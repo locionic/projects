@@ -2,7 +2,7 @@
 title: 'High-Volume Distributed Tracing with OpenTelemetry, Kafka & ClickHouse'
 images: ['/static/images/distributed-tracing-opentelemetry-clickhouse.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["observability", "clickhouse", "opentelemetry", "kafka", "devops"]
 category: Tech
 draft: false
@@ -80,28 +80,19 @@ processors:
     num_traces: 100000 # Max number of traces to hold in memory for sampling
     expected_new_traces_per_sec: 10000 # Expected new traces per second
     policies:
-      [
-        {
-          name: "always-sample-errors",
-          type: status_code,
-          status_code: {
-            status_codes: [ERROR, UNSET], # Keep traces with ERROR or UNSET status
-            drop_nested_spans: false
-          }
-        },
-        {
-          name: "drop-ok-traces",
-          type: probabilistic,
-          probabilistic: {
-            sampling_percentage: 5 # Keep 5% of all other traces (e.g., 200 OK)
-          }
-        }
-      ]
+      - name: "always-sample-errors"
+        type: status_code
+        status_code:
+          status_codes: [ERROR] # Keep traces containing ERROR spans (normal spans default to UNSET)
+      - name: "sample-healthy-traces"
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5 # Keep 5% of all other traces
 ```
 
 This tail-based sampling configuration ensures that:
-1.  Any trace containing a span with an `ERROR` or `UNSET` status code is *always* kept. This is critical for debugging production issues.
-2.  For all other traces (etypically healthy `200 OK` responses), only 5% are retained. This drastically reduces data volume for non-critical traces.
+1.  Any trace containing a span with an `ERROR` status code is *always* kept. (Do **not** include `UNSET` here: per the OpenTelemetry spec, healthy spans leave status as `UNSET` by default, so sampling `UNSET` would retain nearly 100% of traffic.)
+2.  For all other traces (typically healthy `200 OK` responses), only 5% are retained. Note that if you run multiple Collector replicas with `tail_sampling`, you must place a trace-ID-aware `loadbalancing` exporter tier in front so all spans for the same `trace_id` land on the same Collector instance.
 
 ### Exporter Configuration: Kafka
 
@@ -211,63 +202,45 @@ ALTER TABLE traces.spans ADD INDEX trace_id_idx trace_id TYPE bloom_filter GRANU
 
 ### Ingestion from Kafka to ClickHouse
 
-ClickHouse can directly consume from Kafka using the `Kafka` table engine. This simplifies the ingestion pipeline by removing the need for a separate consumer application.
+In production, there are two clean ways to get spans from Kafka into ClickHouse:
+1. **Recommended for native OTLP (`otlp_proto` / `otlp_json`):** Run a stateless consumer tier of the OpenTelemetry Collector with a `kafka` receiver and the official `clickhouse` exporter. Because OTLP JSON wraps spans inside nested `resourceSpans[].scopeSpans[].spans[]` arrays, the Collector's native exporter handles unnesting, batching, and schema mapping without complex SQL parsing.
+2. **ClickHouse `Kafka` Engine + Materialized View (for pre-flattened span JSON):** If an upstream processor flattens each span into a single JSON document per Kafka message, you can ingest directly via `JSONAsString` and a Materialized View:
 
 ```sql
 CREATE TABLE IF NOT EXISTS traces.spans_kafka_raw
 (
-    `trace_id` String,
-    `span_id` String,
-    `parent_span_id` String,
-    `trace_state` String,
-    `service_name` String,
-    `operation_name` String,
-    `kind` String,
-    `start_time_us` UInt64,
-    `end_time_us` UInt64,
-    `duration_us` UInt64,
-    `status_code` UInt8,
-    `status_message` String,
-    `attributes` String, -- Raw JSON string for attributes
-    `resource_attributes` String, -- Raw JSON string for resource attributes
-    `events.time_unix_nano` Array(UInt64),
-    `events.name` Array(String),
-    `events.attributes` Array(String), -- Raw JSON string for event attributes
-    `links.trace_id` Array(String),
-    `links.span_id` Array(String),
-    `links.trace_state` Array(String),
-    `links.attributes` Array(String) -- Raw JSON string for link attributes
+    `message` String
 )
 ENGINE = Kafka
 SETTINGS
     kafka_broker_list = 'kafka-broker-1:9092,kafka-broker-2:9092',
-    kafka_topic_list = 'opentelemetry-traces',
+    kafka_topic_list = 'opentelemetry-spans-flat',
     kafka_group_name = 'clickhouse_otel_consumer_group',
-    kafka_format = 'JSONEachRow', -- OTLP JSON is essentially JSONEachRow
-    kafka_num_consumers = 4, -- Number of parallel consumers
-    kafka_max_block_size = 1048576, -- Max bytes per block
-    kafka_skip_broken_messages = 10; -- Skip up to 10 broken messages per block
+    kafka_format = 'JSONAsString', -- One flattened span JSON object per Kafka message
+    kafka_num_consumers = 4,
+    kafka_max_block_size = 1048576,
+    kafka_skip_broken_messages = 10;
 ```
 
-Then, use a materialized view to transform and insert data from the Kafka table into the optimized `spans` table. This allows for data type conversions (e.g., JSON strings to `Map`), default value assignments, and pre-calculation of `duration_us`.
+Then attach a Materialized View to parse the `message` string into the typed `traces.spans` table:
 
 ```sql
 CREATE MATERIALIZED VIEW IF NOT EXISTS traces.spans_mv TO traces.spans AS
 SELECT
-    JSONExtractString(message, 'resource.attributes.service.name') AS service_name, -- Extract service name from resource attributes
-    JSONExtractString(message, 'span_id') AS span_id,
     JSONExtractString(message, 'trace_id') AS trace_id,
+    JSONExtractString(message, 'span_id') AS span_id,
     JSONExtractString(message, 'parent_span_id') AS parent_span_id,
     JSONExtractString(message, 'trace_state') AS trace_state,
+    JSONExtractString(message, 'service_name') AS service_name,
     JSONExtractString(message, 'name') AS operation_name,
     JSONExtractString(message, 'kind') AS kind,
-    JSONExtractUInt(message, 'start_time_unix_nano') / 1000 AS start_time_us,
-    JSONExtractUInt(message, 'end_time_unix_nano') / 1000 AS end_time_us,
-    (JSONExtractUInt(message, 'end_time_unix_nano') - JSONExtractUInt(message, 'start_time_unix_nano')) / 1000 AS duration_us,
-    JSONExtractUInt(message, 'status.code') AS status_code,
-    JSONExtractString(message, 'status.message') AS status_message,
+    intDiv(JSONExtractUInt(message, 'start_time_unix_nano'), 1000) AS start_time_us,
+    intDiv(JSONExtractUInt(message, 'end_time_unix_nano'), 1000) AS end_time_us,
+    intDiv(JSONExtractUInt(message, 'end_time_unix_nano') - JSONExtractUInt(message, 'start_time_unix_nano'), 1000) AS duration_us,
+    JSONExtractUInt(message, 'status_code') AS status_code,
+    JSONExtractString(message, 'status_message') AS status_message,
     JSONExtract(message, 'attributes', 'Map(LowCardinality(String), String)') AS attributes,
-    JSONExtract(message, 'resource.attributes', 'Map(LowCardinality(String), String)') AS resource_attributes,
+    JSONExtract(message, 'resource_attributes', 'Map(LowCardinality(String), String)') AS resource_attributes,
     arrayMap(x -> JSONExtractUInt(x, 'time_unix_nano'), JSONExtractArrayRaw(message, 'events')) AS `events.time_unix_nano`,
     arrayMap(x -> JSONExtractString(x, 'name'), JSONExtractArrayRaw(message, 'events')) AS `events.name`,
     arrayMap(x -> JSONExtract(x, 'attributes', 'Map(LowCardinality(String), String)'), JSONExtractArrayRaw(message, 'events')) AS `events.attributes`,
@@ -277,8 +250,6 @@ SELECT
     arrayMap(x -> JSONExtract(x, 'attributes', 'Map(LowCardinality(String), String)'), JSONExtractArrayRaw(message, 'links')) AS `links.attributes`
 FROM traces.spans_kafka_raw;
 ```
-
-**Note on OTLP JSON structure**: The `otlp_json` encoding from the OpenTelemetry Collector Kafka exporter produces a JSON object per span. The `JSONExtract` functions are used to parse this structure. The `service_name` is typically found within `resource.attributes`.
 
 ## Sub-Second SQL Trace Queries
 
@@ -319,7 +290,7 @@ SELECT
     status_message
 FROM traces.spans
 WHERE service_name = 'my-critical-service'
-  AND status_code != 0 -- OTLP status_code 0 is OK
+  AND status_code = 2 -- OTLP StatusCode: 0 = UNSET, 1 = OK, 2 = ERROR
   AND toDateTime(start_time_us / 1000000) BETWEEN '2023-10-26 00:00:00' AND '2023-10-26 23:59:59'
 ORDER BY start_time_us DESC
 LIMIT 100;
@@ -425,7 +396,7 @@ ClickHouse efficiently queries map keys and values.
         "Tail-based sampling guarantees that all spans of a trace are always collected, whereas head-based sampling might drop critical spans mid-trace."
       ],
       "correctAnswer": 2,
-      "explanation": "Head-based sampling (e.g., probabilistic sampling at the SDK) decides whether to sample a trace at its initiation, before any spans are sent. This is resource-efficient as fewer spans are processed and transported. However, it cannot make decisions based on the trace's outcome (e.g., an error occurring later in the trace). Tail-based sampling,, collects all spans for a trace up to a certain point (decision_wait) in the Collector before making a sampling decision. This allows for intelligent policies like 'always keep error traces' or 'sample traces exceeding a certain latency,' providing richer context but at the cost of higher resource utilization (memory, CPU) in the Collector and increased network traffic to the Collector, as more data is temporarily buffered and processed before being potentially dropped."
+      "explanation": "Head-based sampling (e.g., probabilistic sampling at the SDK) decides whether to sample a trace at its initiation, before any spans are sent. This is resource-efficient as fewer spans are processed and transported. However, it cannot make decisions based on the trace's outcome (e.g., an error occurring later in the trace). Tail-based sampling collects all spans for a trace up to a certain point (decision_wait) in the Collector before making a sampling decision. This allows for intelligent policies like 'always keep error traces' or 'sample traces exceeding a certain latency,' providing richer context but at the cost of higher resource utilization (memory, CPU) in the Collector and increased network traffic to the Collector, as more data is temporarily buffered and processed before being potentially dropped."
     },
     {
       "question": "The OpenTelemetry Collector configuration includes a `memory_limiter` processor. In a production environment handling petabyte-scale trace data, what is the most critical reason for implementing this processor, especially when combined with a `tail_sampling` processor?",
@@ -444,17 +415,17 @@ ClickHouse efficiently queries map keys and values.
 
 ## You Might Also Like
 
+- [OpenTelemetry Collector & eBPF in Kubernetes Production](/en/blog/opentelemetry-collector-ebpf-kubernetes-production)
+- [Prometheus, Grafana & OpenTelemetry: Production LGTM Observability Stack](/en/blog/prometheus-grafana-opentelemetry-lgtm-stack)
+- [ClickHouse Materialized Views & ReplacingMergeTree: Sub-Second Real-Time Analytics](/en/blog/clickhouse-materialized-views-realtime-analytics)
 - [ClickHouse vs Snowflake in 2026: Real-Time Analytics, Query Latency & 80% Cost Reduction](/en/blog/clickhouse-vs-snowflake-cost-and-performance-2026)
-- [Serverless Analytics Warehouse with BigQuery & Cloud Run: From GA4 Streams to Automated SEO Alerts](/en/blog/bigquery-analytics-warehouse-pipeline)
-- [BigQuery + Cloud Run: Building a Production Serverless Data Ingestion Pipeline](/en/blog/bigquery-and-cloud-run-production-data-pipeline)
-- [Cloud Run vs GKE in 2026: Cost Analysis, Concurrency & Architecture Trade-offs](/en/blog/cloud-run-vs-kubernetes-cost-architecture-2026)
 
 
 ## Frequently Asked Questions
 
 ### Q1: How do I ensure 100% of error traces are captured without overwhelming storage?
 
-A1: Implement tail-based sampling in the OpenTelemetry Collector. Configure a `status_code` policy to always sample traces with `ERROR` or `UNSET` statuses. For all other traces, apply a probabilistic sampling policy (e.g., 5% retention). This ensures critical error data is never dropped while significantly reducing the volume of healthy traces.
+A1: Implement tail-based sampling in the OpenTelemetry Collector behind a trace-ID-aware load balancer. Configure a `status_code` policy with `status_codes: [ERROR]` (never `UNSET`, since healthy spans default to `UNSET`) and pair it with a probabilistic sampling policy (e.g., 5% retention) for healthy traces. This ensures critical error data is retained while drastically cutting storage volume.
 
 ### Q2: What's the impact of `LowCardinality(String)` on performance and storage?
 

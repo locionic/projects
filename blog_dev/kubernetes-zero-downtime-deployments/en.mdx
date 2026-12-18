@@ -1,6 +1,7 @@
 ---
 title: 'Kubernetes Zero-Downtime Deployments: Pod Disruption Budgets, PreStop Hooks, and Graceful Shutdown'
 date: '2026-09-23'
+lastUpdated: '2026-12-19'
 summary: Achieve true zero-downtime deployments on Kubernetes. Configure Pod Disruption Budgets, terminationGracePeriodSeconds, preStop hooks, and ingress connection draining.
 tags:
 - kubernetes
@@ -86,12 +87,13 @@ Most modern web frameworks have plugins or middleware for this. Here’s a conce
 ```python:main.py
 import asyncio
 import signal
-import sys
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 app = FastAPI()
 SHUTDOWN_SIGNAL_RECEIVED = False
+server: uvicorn.Server | None = None
 
 @app.get("/")
 async def root():
@@ -102,39 +104,30 @@ async def root():
 @app.get("/healthz")
 async def healthz():
     if SHUTDOWN_SIGNAL_RECEIVED:
-        # Once shutdown starts, we are no longer "healthy"
-        # but readiness probes should have already failed.
-        # This is for any direct health checks.
-        return {"status": "shutting down"}, 503
+        # Once shutdown starts, return 503 for readiness / direct health checks
+        return JSONResponse(status_code=503, content={"status": "shutting down"})
     return {"status": "ok"}
 
-async def graceful_shutdown(signal, loop):
+def handle_shutdown(sig: signal.Signals):
     global SHUTDOWN_SIGNAL_RECEIVED
-    print(f"Received shutdown signal: {signal.name}")
+    print(f"Received shutdown signal: {sig.name}")
     SHUTDOWN_SIGNAL_RECEIVED = True
+    # Tell uvicorn to stop accepting new connections and drain in-flight requests
+    if server is not None:
+        server.should_exit = True
 
-    # This is a simplified example. In a real app, you would:
-    # 1. Stop accepting new connections (uvicorn does this automatically on SIGTERM)
-    # 2. Wait for existing requests to finish. Frameworks often have a way to track this.
-    # 3. Clean up resources (DB connections, etc.)
-    
-    # Uvicorn's server has a 'server.shutdown()' method we could call,
-    # but for simplicity, we'll rely on its default SIGTERM handling
-    # which is already quite graceful. The key is what *else* you do here.
-    
-    print("Application is shutting down gracefully...")
-    # The web server itself will handle the rest.
-
-if __name__ == "__main__":
-    loop = asyncio.get_event_loop()
+async def main():
+    global server
+    loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(graceful_shutdown(s, loop)))
+        loop.add_signal_handler(sig, handle_shutdown, sig)
 
-    # Run the server. Uvicorn will handle the actual server shutdown process
-    # when it receives SIGTERM.
     config = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info")
     server = uvicorn.Server(config)
-    loop.run_until_complete(server.serve())
+    await server.serve()
+
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
 While crucial, graceful shutdown *alone* is not enough. If traffic is still being sent to the pod, graceful shutdown logic cannot prevent the initial "connection refused" error for new requests. It only helps with requests that have already been accepted.
@@ -198,7 +191,7 @@ This setting defines the maximum time a pod is given to shut down. The clock sta
 
 `terminationGracePeriodSeconds` > (`preStop` sleep duration) + (application shutdown time)
 
-If the sum of these activities exceeds `terminationGraceperiodSeconds`, the `kubelet` loses patience and sends a `SIGKILL` signal, which forcefully terminates the process without any chance for cleanup.
+If the sum of these activities exceeds `terminationGracePeriodSeconds`, the `kubelet` loses patience and sends a `SIGKILL` signal, which forcefully terminates the process without any chance for cleanup.
 
 Let's refine our deployment manifest:
 
@@ -279,7 +272,7 @@ Modern ingress controllers solve this with a feature called **connection drainin
 
 *   **Configuration:** This is specific to your Ingress controller:
     *   **NGINX Ingress:** You can leverage the pod's `preStop` hook. The controller is smart enough to start draining when the pod enters the `Terminating` state. The NGINX configuration `proxy_read_timeout` and `proxy_send_timeout` will dictate how long existing connections are held open.
-    *   **AWS Load Balancer Controller:** You configure the `deregistration_delay_timeout_seconds` setting on the Target Group, which is managed via annotations on your Service or Ingress object (e.g., `alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=60`).
+    *   **AWS Load Balancer Controller:** You configure the `deregistration_delay.timeout_seconds` setting on the Target Group, which is managed via annotations on your Service or Ingress object (e.g., `alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=60`).
     *   **GKE Ingress:** Backend Services in Google Cloud have a "Connection draining timeout" setting that you can configure. GKE Ingress automatically manages this when pods are terminated.
 
 The `preStop` sleep provides a buffer for these external systems to react, but for maximum reliability, you should explicitly configure connection draining on your load balancing tier.
@@ -304,9 +297,9 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      # Can create 1 extra pod above desired count
+      # Rounds up to 2 extra pods above desired count (25% of 5 = 1.25)
       maxSurge: "25%"
-      # Can take down 1 pod at a time
+      # Rounds down to 1 unavailable pod at a time (25% of 5 = 1.25)
       maxUnavailable: "25%"
   template:
     metadata:
@@ -373,10 +366,32 @@ spec:
 
 ## Interactive FAQ
 
+<FAQ title="Frequently Asked Questions">
+  <Question>Why do I need a `preStop` sleep hook? Isn't graceful shutdown in my app enough?</Question>
+  <Answer>
+    Graceful shutdown in your application is necessary but not sufficient. It only handles requests that have *already been accepted*. The core problem is the race condition where new traffic is routed to your pod *after* it begins shutting down but *before* its IP is removed from every routing table (`kube-proxy`, Ingress) in the cluster. A `preStop` sleep hook pauses the shutdown sequence, creating a critical buffer that lets the Kubernetes control plane and ingress controllers stop sending traffic to the pod before `SIGTERM` arrives.
+  </Answer>
+
+  <Question>My legacy application cannot be modified to handle SIGTERM. What are my options?</Question>
+  <Answer>
+    While updating the application is ideal, a `preStop` hook still dramatically improves reliability. Configure a `preStop` sleep hook (for example, `20s`) so traffic drains first, and set `terminationGracePeriodSeconds` slightly higher (for example, `25`). When the pod terminates, it waits 20 seconds while draining traffic, receives `SIGTERM` (which it ignores), and is sent `SIGKILL` 5 seconds later. In-flight requests may still drop, but you prevent the burst of `connection refused` errors for new requests.
+  </Answer>
+
+  <Question>Does a Pod Disruption Budget (PDB) protect me during a rolling update?</Question>
+  <Answer>
+    No. A PDB protects against **voluntary disruptions** initiated by cluster administrators or controllers, such as `kubectl drain`. Rolling updates are governed directly by the Deployment's `strategy.rollingUpdate.maxUnavailable` and `maxSurge` fields. Both mechanisms are complementary and protect against different failure modes.
+  </Answer>
+
+  <Question>What is a good value for the `preStop` sleep duration: 5 seconds or 30 seconds?</Question>
+  <Answer>
+    There is no single magic number; it depends on cluster size, network latency, ingress controller propagation speed, and cloud control plane performance. A safe starting point for a typical cloud cluster is **10 to 20 seconds** (5 seconds may suffice on small local clusters like `minikube`). Start conservatively (e.g., 20s), confirm zero dropped connections during deployments, and tune downward while monitoring error metrics closely.
+  </Answer>
+</FAQ>
+
 
 ## You Might Also Like
 
-- [The future of System Design with micro-frontends](/en/blog/micro-frontends-system-design)
+- [Kubernetes Gateway API in Production: Migrating from Ingress-Nginx with Envoy](/en/blog/kubernetes-gateway-api-vs-ingress-nginx-migration)
 - [Advanced GitHub Actions: Reusable Workflows](/en/blog/advanced-github-actions-reusable-workflows)
 - [How I Set Up CI/CD with GitHub Actions](/en/blog/how-to-set-up-cicd-with-github-actions)
 - [GitHub Actions Self-Hosted Runner Security: Isolation, ARC & OIDC Hardening (2026)](/en/blog/github-actions-self-hosted-runner-security)
@@ -395,7 +410,7 @@ spec:
         "The `Deployment` controller scales down the old ReplicaSet too quickly, before the new ReplicaSet has enough healthy pods to handle the traffic load."
       ],
       "correctAnswer": 2,
-      "explanation": "The core of the problem lies in the race between [EndpointSlice controller removing the IP] and [kubelet sending SIGTERM]. The propagation of endpoint removal across the entire cluster... is not instantaneous. If your application container receives SIGTERM and immediately exits, there is a window of time where kube-proxy on some nodes may still consider the pod a valid endpoint. New connections will be sent to a pod that is no longer listening, resulting in `connection refused` errors."
+      "explanation": "The core of the problem lies in the race between the EndpointSlice controller removing the terminating pod's IP and the kubelet sending SIGTERM. Propagating endpoint removal across the cluster is not instantaneous. If your application container receives SIGTERM and immediately exits, kube-proxy on some nodes may still consider the pod a valid endpoint, routing new connections to a closed socket and causing `connection refused` errors."
     },
     {
       "question": "To mitigate the race condition discussed above and achieve true zero-downtime deployments, which of the following strategies is most directly aimed at ensuring `kube-proxy` has updated its rules before the application stops processing requests?",
@@ -406,7 +421,7 @@ spec:
         "Configuring a `readinessProbe` with a long `initialDelaySeconds` to prevent new pods from receiving traffic too soon."
       ],
       "correctAnswer": 1,
-      "explanation": "The `preStop` hook is crucial. While not explicitly detailed in the provided snippet, the problem is that `kube-proxy` might still route traffic to a pod that has received `SIGTERM` and is shutting down. A `preStop` hook allows the pod to perform actions *before* `SIGTERM` is sent. By introducing a delay in the `preStop` hook, the application can continue serving existing connections while `kube-proxy` instances across the cluster have time to update their routing tables and stop sending new connections to the terminating pod. Only after this delay (and potentially connection draining) should the application receive `SIGTERM` and begin its final shutdown."
+      "explanation": "A `preStop` hook runs *before* `SIGTERM` is sent to the container. By introducing a short delay in the `preStop` hook, the application keeps serving traffic while `kube-proxy` instances across the cluster update their routing tables and stop sending new connections to the terminating pod. Only after this delay does the application receive `SIGTERM` and begin its graceful shutdown."
     }
   ]
 } />

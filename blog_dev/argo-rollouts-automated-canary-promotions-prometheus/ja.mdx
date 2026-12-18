@@ -2,7 +2,7 @@
 title: "Argo RolloutsとPrometheus：自動化されたプログレッシブデリバリーと分析テンプレート"
 images: ['/static/images/argo-rollouts-automated-canary-promotions-prometheus.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["kubernetes", "devops", "ci-cd", "cloud", "observability"]
 category: Tech
 draft: false
@@ -44,35 +44,10 @@ Kubernetesクラスター（v1.22+）に以下がインストールされてい�
 
 ここでは、デモンストレーション目的でエラーを返すように設定できるシンプルなNGINXアプリケーションを使用します。
 
-まず、アプリケーションの`Deployment`と`Service`を定義します。Argo Rolloutsが`Deployment`のライフサイクルを管理するため、Argo Rolloutsが`Rollout`リソースに変換する標準の`Deployment`マニフェストを定義します。
+まず、安定版とカナリア版のトラフィック分割用に2つの`Service`リソースを定義します。Argo Rolloutsは標準の`Deployment`を置き換える`Rollout`リソース（または`workloadRef`で`replicas: 0`の`Deployment`を参照する構成）を通じてPodを直接管理し、各Serviceのセレクターに`rollouts-pod-template-hash`を動的に付与します。
 
 ```yaml
-# app.yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: canary-app
-  labels:
-    app: canary-app
-spec:
-  replicas: 3
-  selector:
-    matchLabels:
-      app: canary-app
-  template:
-    metadata:
-      labels:
-        app: canary-app
-    spec:
-      containers:
-      - name: nginx
-        image: nginx:1.23.3 # Initial stable version
-        ports:
-        - containerPort: 80
-        env:
-        - name: ERROR_RATE
-          value: "0" # Simulate no errors initially
----
+# services.yaml
 apiVersion: v1
 kind: Service
 metadata:
@@ -98,24 +73,24 @@ spec:
     targetPort: 80
 ```
 
-これらを適用します: `kubectl apply -f app.yaml`
+これらを適用します: `kubectl apply -f services.yaml`
 
-次に、Gateway APIを設定してトラフィックを管理します。`Gateway`と、最初はすべてのトラフィックを安定版サービスに向ける`HTTPRoute`を作成します。
+次に、Gateway API（`v1` GA）を設定してトラフィックを管理します。`Gateway`と、`backendRefs`に`canary-app-stable`と`canary-app-canary`の両方を記載した`HTTPRoute`を作成し、初期状態では100%を安定版へ向けます。
 
 ```yaml
 # gateway-api.yaml
-apiVersion: gateway.networking.k8s.io/v1beta1
+apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: my-gateway
 spec:
-  gatewayClassName: envoy # Replace with your GatewayClass name
+  gatewayClassName: eg # Replace with your GatewayClass name
   listeners:
   - name: http
     protocol: HTTP
     port: 80
 ---
-apiVersion: gateway.networking.k8s.io/v1beta1
+apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: canary-app-route
@@ -129,13 +104,16 @@ spec:
     - name: canary-app-stable
       port: 80
       weight: 100
+    - name: canary-app-canary
+      port: 80
+      weight: 0
 ```
 
 これらを適用します: `kubectl apply -f gateway-api.yaml`
 
 ## Argo Rolloutsの設定
 
-次に、`Rollout`リソースを定義します。これは`Deployment`を置き換え、カナリア戦略についてArgo Rolloutsに指示します。
+次に、`Rollout`リソースを定義します。Argo RolloutsとGateway APIの連携には、公式トラフィックルータープラグイン`argoproj-labs/gatewayAPI`（`argo-rollouts-config` ConfigMapで設定）を使用します。最後のステップが完了すると、Argo Rolloutsは自動的にカナリア版を安定版にプロモートします。
 
 ```yaml
 # rollout.yaml
@@ -155,7 +133,7 @@ spec:
     spec:
       containers:
       - name: nginx
-        image: nginx:1.23.3 # Initial stable version
+        image: nginx:1.27 # Initial stable version
         ports:
         - containerPort: 80
         env:
@@ -166,13 +144,10 @@ spec:
       canaryService: canary-app-canary
       stableService: canary-app-stable
       trafficRouting:
-        gatewayAPI:
-          httpRoute: canary-app-route
-          # The controllerName is crucial for Argo Rollouts to find the correct Gateway API controller.
-          # This typically matches the 'controllerName' field in your GatewayClass.
-          # For Envoy Gateway, it might be "gateway.envoyproxy.io/gatewayclass-controller" or similar.
-          # Consult your GatewayClass definition.
-          controllerName: "gateway.envoyproxy.io/gatewayclass-controller" # Adjust as per your Gateway API setup
+        plugins:
+          argoproj-labs/gatewayAPI:
+            httpRoute: canary-app-route
+            namespace: default
       steps:
       - setWeight: 10 # Send 10% traffic to canary
       - pause: {} # Manual pause for initial observation
@@ -198,8 +173,6 @@ spec:
           args:
           - name: service
             value: "canary-app-canary"
-      - promote: {} # Promote canary to stable
-      - pause: { duration: 30s } # Final pause before full promotion
 ```
 
 これを適用します: `kubectl apply -f rollout.yaml`
@@ -225,16 +198,12 @@ spec:
   - name: error-rate
     interval: 30s # How often to run the query
     failureLimit: 1 # Fail if this many checks fail
-    successCondition: "result[0] < 0.01" # Error rate < 1%
-    # Prometheus query for 5xx errors over the last 5 minutes
-    # We use `sum(rate(...))` to get the rate of errors and total requests.
-    # The `service` label is passed as an argument to target the correct service.
-    # `{{args.service}}` is how arguments are referenced in AnalysisTemplates.
-    # This query calculates the percentage of 5xx errors.
+    successCondition: "len(result) == 0 || result[0] < 0.01" # Error rate < 1%
+    # `or vector(0)` ensures zero 5xx responses return 0 instead of an empty vector/NaN.
     prometheus:
       address: http://prometheus-kube-prometheus-stack.monitoring:9090 # Adjust Prometheus service address
       query: |
-        sum(rate(http_requests_total{service="{{args.service}}", status_code=~"5.."}[5m]))
+        (sum(rate(http_requests_total{service="{{args.service}}", status_code=~"5.."}[5m])) or vector(0))
         /
         sum(rate(http_requests_total{service="{{args.service}}", status_code!~"4.."}[5m]))
   - name: p99-latency
@@ -263,31 +232,25 @@ GATEWAY_IP=$(kubectl get svc -n envoy-gateway-system envoy-gateway -o jsonpath='
 while true; do curl -s -H "Host: canary.example.com" http://$GATEWAY_IP/ > /dev/null; sleep 0.1; done
 ```
 
-次に、`Rollout`を新しいイメージに更新します。環境変数に基づいて500エラーを返すカスタムNGINXイメージを使用します。
+次に、`Rollout`を新しいイメージに更新します。公式NGINXイメージのテンプレート機構（起動時に`envsubst`が処理する`/etc/nginx/templates/`）と標準の`split_clients`ディレクティブを組み合わせ、`ERROR_RATE`に応じた500エラーを発生させます。
 
 ```dockerfile
 # Dockerfile for error-injecting NGINX
-FROM nginx:1.23.3
-COPY default.conf /etc/nginx/conf.d/default.conf
-# default.conf will check for ERROR_RATE env var and return 500 for a percentage of requests
+FROM nginx:1.27
+COPY default.conf.template /etc/nginx/templates/default.conf.template
 ```
 
-`default.conf`:
+`default.conf.template`:
 ```nginx
+split_clients "${remote_addr}${msec}" $inject_error {
+    ${ERROR_RATE}% 1;
+    *              0;
+}
+
 server {
     listen 80;
     location / {
-        set $error_rate $env_ERROR_RATE;
-        if ($error_rate = "") {
-            set $error_rate "0";
-        }
-
-        # Generate a random number between 0 and 99
-        set $random_num "";
-        perl_set $random_num 'int(rand(100))';
-
-        # If random_num is less than ERROR_RATE, return 500
-        if ($random_num < $error_rate) {
+        if ($inject_error = 1) {
             return 500 "Internal Server Error\n";
         }
 
@@ -296,28 +259,27 @@ server {
 }
 ```
 
-このイメージをビルドしてプッシュします（例: `myregistry/nginx-error:1.24.0`）。
+このイメージをビルドしてプッシュします（例: `myregistry/nginx-error:1.27-err`）。
 
-次に、`Rollout`を更新してこの新しいイメージを使用し、`ERROR_RATE`を`20`（20%のエラー）に設定します。
+次に、`kubectl patch`で`Rollout`のイメージを更新し、`ERROR_RATE`を`20`（20%のエラー）に設定します（`selector`や`strategy`を省略した部分マニフェストを`kubectl apply`するとスキーマ検証に失敗します）。
 
-```yaml
-# rollout-update.yaml (partial update)
-apiVersion: argoproj.io/v1alpha1
-kind: Rollout
-metadata:
-  name: canary-app
-spec:
-  template:
-    spec:
-      containers:
-      - name: nginx
-        image: myregistry/nginx-error:1.24.0 # New image with potential errors
-        env:
-        - name: ERROR_RATE
-          value: "20" # Introduce 20% errors
+```bash
+kubectl patch rollout canary-app --type=strategic -p '{
+  "spec": {
+    "template": {
+      "spec": {
+        "containers": [
+          {
+            "name": "nginx",
+            "image": "myregistry/nginx-error:1.27-err",
+            "env": [{"name": "ERROR_RATE", "value": "20"}]
+          }
+        ]
+      }
+    }
+  }
+}'
 ```
-
-この更新を適用します: `kubectl apply -f rollout-update.yaml --field-manager=kubectl-client-side-apply`
 
 ロールアウトステータスを監視します: `kubectl argo rollouts get rollout canary-app`。
 Argo Rolloutsは新しいカナリアをデプロイし、トラフィックの10%をシフトし、その後`analysis`ステップが開始されます。Prometheusはカナリアからメトリクスをスクレイピングします。`AnalysisTemplate`の`error-rate`メトリクスは20%のエラー率を検出し、これは`result[0] < 0.01`に違反します。Argo Rolloutsは自動的にロールアウトを中止し、安定版バージョンにロールバックします。
@@ -350,57 +312,43 @@ Strategy:        Canary
 apiVersion: v1
 kind: Secret
 metadata:
-  name: argo-rollouts-slack-webhook
+  name: argo-rollouts-notification-secret
+  namespace: argo-rollouts
 stringData:
-  url: "https://example.com/api/slack-webhook-placeholder" # Replace with your Slack webhook URL
+  slack-webhook-url: "https://hooks.slack.com/services/<WORKSPACE_ID>/<CHANNEL_ID>/<WEBHOOK_TOKEN>" # Replace with your Slack Incoming Webhook URL
 ```
 
 これを適用します: `kubectl apply -f slack-secret.yaml`
 
-次に、Argo Rolloutsがこのウェブフックを通知に使用するように設定します。これは通常、Argo CD Notificationsを使用している場合は`argocd-notifications-cm` ConfigMapを介して行われ、カスタム通知コントローラーを使用している場合は`Rollout`スペック内で直接行われます。ここでは、ウェブフックを消費できる基本的な通知設定を想定します。
-
-より堅牢なソリューションには、`Rollout`イベントのアラートを送信するように設定できるArgo CD Notificationsが含まれます。
+次に、`argo-rollouts`名前空間の`argo-rollouts-notification-configmap`でArgo Rollouts組み込みの通知エンジンを設定します。`service.slack`はSlack Bot OAuthトークン（`xoxb-...`）を要求するため、Incoming Webhook URLを使う場合は`service.webhook.<name>`を使用します。
 
 ```yaml
-# Example of Argo CD Notifications ConfigMap entry (if using Argo CD)
+# argo-rollouts-notification-configmap.yaml
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: argocd-notifications-cm
-  namespace: argocd # Or your Argo CD namespace
+  name: argo-rollouts-notification-configmap
+  namespace: argo-rollouts
 data:
-  service.slack: |
-    token: $argo-rollouts-slack-webhook:url # Reference the secret
-  template.rollout-status: |
-    message: |
-      Rollout {{.app.metadata.name}} status: {{.rollout.status.phase}}
-      {{if .rollout.status.message}}Message: {{.rollout.status.message}}{{end}}
-      {{if .rollout.status.canary.currentStepIndex}}Current Step: {{.rollout.status.canary.currentStepIndex}}/{{len .rollout.spec.strategy.canary.steps}}{{end}}
-      {{if .rollout.status.canary.trafficRouting.gatewayAPI.currentWeight}}Traffic Weight: {{.rollout.status.canary.trafficRouting.gatewayAPI.currentWeight}}%{{end}}
-    slack:
-      attachments:
-      - title: Rollout Details
-        title_link: {{.context.argocdUrl}}/applications/{{.app.metadata.name}}
-        color: "{{if eq .rollout.status.phase "Succeeded"}}#00FF00{{else if eq .rollout.status.phase "Failed"}}#FF0000{{else}}#FFFF00{{end}}"
-        fields:
-        - title: Application
-          value: {{.app.metadata.name}}
-          short: true
-        - title: Namespace
-          value: {{.app.metadata.namespace}}
-          short: true
-        - title: Status
-          value: {{.rollout.status.phase}}
-          short: true
-        - title: Revision
-          value: {{.rollout.status.currentRevision}}
-          short: true
-  trigger.on-rollout-status-change: |
-    - when: rollout.status.phase != rollout.status.previousPhase
-      send: [rollout-status]
+  service.webhook.slack-webhook: |
+    url: $slack-webhook-url
+    headers:
+    - name: Content-Type
+      value: application/json
+  template.rollout-aborted: |
+    webhook:
+      slack-webhook:
+        method: POST
+        body: |
+          {
+            "text": "Rollout {{.rollout.metadata.name}} ({{.rollout.metadata.namespace}}) aborted: {{.rollout.status.message}}"
+          }
+  trigger.on-rollout-aborted: |
+    - send: [rollout-aborted]
+      when: rollout.status.abort == true
 ```
 
-この`ConfigMap`はArgo CDの名前空間に適用されます。次に、`Rollout`マニフェストに通知を有効にするアノテーションを追加します。
+最後に、`Rollout`マニフェストに通知用のアノテーションを追加します。
 
 ```yaml
 # rollout.yaml (with notification annotations)
@@ -409,8 +357,7 @@ kind: Rollout
 metadata:
   name: canary-app
   annotations:
-    notifications.argoproj.io/subscribe.on-rollout-status-change.slack: "true"
-    # Or specify a channel: notifications.argoproj.io/subscribe.on-rollout-status-change.slack: "#my-channel"
+    notifications.argoproj.io/subscribe.on-rollout-aborted.slack-webhook: ""
 spec:
   # ... rest of your rollout spec
 ```
@@ -442,7 +389,7 @@ spec:
         *   `GatewayClass`と`Gateway`が正しく設定されており、コントローラーが実行されていることを確認してください。
         *   Gateway APIの更新に関連するエラーがないか、Argo Rolloutsのログ（`kubectl logs -f -n argo-rollouts deploy/argo-rollouts`）を確認してください。
         *   `HTTPRoute`リソースを直接検査し（`kubectl get httproute canary-app-route -o yaml`）、Argo Rolloutsがその`backendRefs`ウェイトを変更しようとしているかどうかを確認してください。
-        *   `Rollout`の`trafficRouting.gatewayAPI`セクションにある`controllerName`が、`GatewayClass`で定義されている`controllerName`と正確に一致していることを確認してください。これはよくある設定ミスです。
+        *   `argo-rollouts-config`に`argoproj-labs/gatewayAPI`プラグインが正しく設定されており、Argo RolloutsのServiceAccountに`HTTPRoute`更新用のRBAC権限が付与されていることを確認してください。
 
 3.  **AnalysisTemplateクエリの失敗**:
     *   **落とし穴**: メトリクスが存在するにもかかわらず、分析の実行が「no data」または「query error」で失敗する。
@@ -481,7 +428,7 @@ spec:
         "`canary-app-stable`の`selector`は古いバージョンのラベルをターゲットにし、`canary-app-canary`は最初から新しいバージョンのラベルをターゲットにする必要があります。"
       ],
       "correctAnswer": 1,
-      "explanation": "Argo Rolloutsが`Deployment`のライフサイクルを管理し、標準の`Deployment`を`Rollout`リソースに変換すると述べています。Argo Rolloutsは、ロールアウトの進行に合わせて、安定版サービスとカナリア版サービスのセレクターを動的に更新し、適切なレプリカセット（古いバージョンと新しいバージョン）を指すようにします。したがって、最初は両方のサービスが一般的なアプリケーションラベルを選択し、Argo Rolloutsがトラフィックを正しく誘導するための動的な更新を処理します。異なる`containerPort`値をターゲットにすることは、この設定では不要であり、誤りです。サービスの`type`は外部アクセス要件に依存し、ロールアウトメカニズムに直接依存しません。古いバージョン/新しいバージョンのセレクターを事前に定義すると、Argo Rolloutsの動的な管理がバイパスされてしまいます。"
+      "explanation": "Argo Rolloutsは標準のKubernetes DeploymentコントローラーをRolloutリソースで置き換えます。ロールアウトの進行に合わせて、安定版とカナリア版のServiceセレクターに`rollouts-pod-template-hash`を動的に付与し、新旧のReplicaSetへ正確にトラフィックを振り分けます。"
     },
     {
       "question": "SLIのためにPrometheusを継続的にクエリするために`AnalysisTemplates`を使用する際、トラフィック量の多い本番システムにおいて、これらのPrometheusクエリの頻度と複雑さに関して考慮すべき潜在的なエッジケースまたはトレードオフは何ですか？",
@@ -501,7 +448,7 @@ spec:
 ## よくある質問
 
 1.  **Envoy Gateway以外のイングレスコントローラーをGateway APIで使用できますか？**
-    はい。Gateway APIの利点はその抽象化にあります。イングレスコントローラーがGateway API仕様を実装している限り（例: NGINX Gateway Fabric、Contour、Istio）、Argo Rolloutsはそれと統合できます。`Rollout`の`controllerName`が`GatewayClass`と一致していることを確認するだけです。
+    はい。Gateway APIの利点はその抽象化にあります。イングレスコントローラーがGateway API `v1`仕様を実装している限り（例: Envoy Gateway、NGINX Gateway Fabric、Cilium、Istio）、Argo Rolloutsの`argoproj-labs/gatewayAPI`プラグインは同じ方法で`HTTPRoute`のウェイトを更新できます。
 
 2.  **カナリアデプロイメントでデータベーススキーマのマイグレーションをどのように処理しますか？**
     データベーススキーマのマイグレーションはカナリアデプロイメントでは複雑です。一般的なアプローチは、マイグレーションを後方互換性のあるものにし、古いアプリケーションバージョンと新しいアプリケーションバージョンの両方が同じデータベーススキーマに対して同時に実行できるようにすることです。これには、多くの場合、2段階のマイグレーションが含まれます。

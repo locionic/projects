@@ -2,7 +2,7 @@
 title: 'Linux cgroups v2 in Kubernetes: PSI Pressure Stall Information, Memory Throttling & OOM Shields'
 images: ['/static/images/linux-cgroups-v2-memory-throttling-oom-killer.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["linux", "kubernetes", "devops", "systems", "performance"]
 category: Tech
 draft: false
@@ -31,7 +31,7 @@ Cgroups v2 introduces a unified hierarchy. All controllers are attached to a sin
 | Process Membership | Multiple cgroups (one per controller) | Single cgroup |
 | Controller Attachment | Any cgroup | Leaf nodes only (with exceptions) |
 | Delegation | Complex, error-prone | Simplified, explicit |
-| Resource Files | Inconsistent naming | Standardized naming (`cgroup.<controller>.<metric>`) |
+| Resource Files | Inconsistent naming | Standardized naming (`<controller>.<metric>`, e.g., `memory.max`; core files use `cgroup.*`) |
 | Memory Accounting | Less precise | More granular, `memory.stat` |
 | PSI | Not available | Integrated |
 
@@ -76,14 +76,14 @@ spec:
         memory: "512Mi"
 ```
 
-Assuming a cgroup v2 enabled system and `kubelet` configured to use cgroups v2, the container runtime (e.g., containerd) will create a cgroup for this pod. The `memory.max` for the container's cgroup will be set to 512Mi. The `memory.high` value is typically derived from the `memory.request` or a percentage of `memory.max`, depending on the container runtime's configuration. For containerd, `memory.high` is often set to `memory.max` by default unless explicitly configured otherwise or if `memory.request` is specified.
+Assuming a cgroup v2 enabled system and `kubelet` configured to use cgroups v2, the container runtime (e.g., containerd) will create a cgroup for this pod. The `memory.max` for the container's cgroup will be set to 512Mi. By default in Kubernetes/containerd, `memory.high` is left as `max` (unlimited) unless a feature like `MemoryQoS` (which derives `memory.high` from `memory.request` and `memory.limit` via a throttling factor) is explicitly enabled.
 
 Let's manually inspect cgroup v2 settings for a running container.
 
 ```bash
 # Find the cgroup path for a container (e.g., from a pod named 'memory-intensive-app')
 # First, get the container ID
-CONTAINER_ID=$(kubectl get pod memory-intensive-app -o jsonpath='{.status.containerStatuses[0].containerID}' | cut -d'/' -f2)
+CONTAINER_ID=$(kubectl get pod memory-intensive-app -o jsonpath='{.status.containerStatuses[0].containerID}' | cut -d'/' -f3)
 
 # Assuming containerd, the cgroup path is typically under /sys/fs/cgroup/system.slice/containerd.service/
 # and then a path derived from the container ID.
@@ -171,29 +171,28 @@ These reservations ensure that the sum of pod requests does not exceed the alloc
 #### Example `systemd-oomd` Configuration (`/etc/systemd/oomd.conf`)
 
 ```ini
+# /etc/systemd/oomd.conf
 [OOM]
-# Enable oomd
-Enable=true
+# Swap usage threshold across the system
+SwapUsedLimit=90%
 
-# Global memory pressure thresholds
-# If memory.pressure.some reaches 20% for 30s, consider action
-MemoryPressureDurationSec=30s
-MemoryPressureThreshold=20%
+# Default memory pressure threshold (applied to units with ManagedOOMMemoryPressure=kill)
+DefaultMemoryPressureLimit=60%
 
-# Action to take when pressure is detected
-# Can be 'kill', 'warn', 'none'
-DefaultMemoryPressureAction=kill
-
-# Protect system services from being killed by oomd
-# This is crucial for Kubernetes nodes
-ProtectSystem=true
-
-# Protect specific cgroups (e.g., kubelet)
-# This is typically handled by ProtectSystem=true if kubelet is a systemd service
-# or by configuring specific cgroup paths.
-# Example: Protect the cgroup for kubelet.service
-# CGroup=/system.slice/kubelet.service
+# How long memory pressure must remain above the limit before action is taken
+DefaultMemoryPressureDurationSec=30s
 ```
+
+Monitoring and protection of specific cgroups are configured in their systemd unit files (or drop-in overrides), not in `oomd.conf`:
+
+```ini
+# Example: protect critical Kubernetes services from systemd-oomd
+# /etc/systemd/system/kubelet.service.d/10-oomd.conf
+[Service]
+ManagedOOMPreference=omit
+```
+
+To opt a slice of user workloads *into* `systemd-oomd` management, set `ManagedOOMMemoryPressure=kill` (and optionally `ManagedOOMMemoryPressureLimit=50%`) on that slice.
 
 For Kubernetes, `systemd-oomd` can be configured to protect the cgroups of `kubelet.service`, `containerd.service`, and other critical components. This ensures that even under severe memory pressure from user workloads, the control plane and node infrastructure remain stable.
 
@@ -213,7 +212,7 @@ For Kubernetes, `systemd-oomd` can be configured to protect the cgroups of `kube
     *   **Cause**: The host OS is running cgroups v1, but `kubelet` is configured for v2, or vice-versa. Or, the kernel is v2 but `kubelet` is configured for `cgroupfs` driver instead of `systemd`.
     *   **Fix**: Ensure the host OS is running cgroups v2 (kernel 5.x+). Configure `kubelet` to use the `systemd` cgroup driver, which is recommended for cgroups v2.
         ```yaml
-        # /etc/kubernetes/kubelet.conf (or similar kubelet config file)
+        # /var/lib/kubelet/config.yaml (KubeletConfiguration file)
         apiVersion: kubelet.config.k8s.io/v1beta1
         kind: KubeletConfiguration
         cgroupDriver: systemd
@@ -228,7 +227,7 @@ For Kubernetes, `systemd-oomd` can be configured to protect the cgroups of `kube
 3.  **`systemd-oomd` Killing Unexpected Processes**:
     *   **Symptom**: Critical application processes are killed by `systemd-oomd` instead of user workloads.
     *   **Cause**: `systemd-oomd` configuration is too aggressive or doesn't properly exclude critical cgroups.
-    *   **Fix**: Review `oomd.conf`. Ensure `ProtectSystem=true` is set. If specific critical applications are running as user services, ensure their cgroups are explicitly protected or that `oomd`'s policies prioritize killing less critical workloads. Use `oomctl` to inspect `systemd-oomd`'s state and decisions.
+    *   **Fix**: Review `oomd.conf` and unit drop-ins. Ensure critical system services (`kubelet.service`, `containerd.service`) set `ManagedOOMPreference=omit` so `systemd-oomd` does not target them. Use `oomctl` to inspect `systemd-oomd`'s state and decisions.
 
 4.  **Misinterpreting PSI Metrics**:
     *   **Symptom**: Alerts fire on PSI metrics, but no actual performance degradation is observed.
@@ -238,7 +237,7 @@ For Kubernetes, `systemd-oomd` can be configured to protect the cgroups of `kube
 5.  **Kernel OOM Killer Still Active**:
     *   **Symptom**: Despite `systemd-oomd` being enabled, the kernel OOM killer still intervenes.
     *   **Cause**: `systemd-oomd`'s thresholds are not aggressive enough, or the memory pressure escalates too quickly for `oomd` to react. The kernel OOM killer is the ultimate fallback.
-    *   **Fix**: Adjust `systemd-oomd`'s `MemoryPressureThreshold` and `MemoryPressureDurationSec` to be more proactive. Ensure `oomd` is monitoring the correct cgroups. Investigate the root cause of the rapid memory pressure.
+    *   **Fix**: Adjust `systemd-oomd`'s `DefaultMemoryPressureLimit` and `DefaultMemoryPressureDurationSec` to be more proactive. Ensure `oomd` is monitoring the correct cgroups. Investigate the root cause of the rapid memory pressure.
 
 
 ## Test Your Knowledge

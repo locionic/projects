@@ -2,7 +2,7 @@
 title: 'ClickHouse Materialized Views & ReplacingMergeTree: Sub-Second Real-Time Analytics'
 images: ['/static/images/clickhouse-materialized-views-realtime-analytics.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["clickhouse", "database", "analytics", "backend", "performance"]
 category: Tech
 draft: false
@@ -25,7 +25,16 @@ The core problem addressed is the need for real-time, aggregated metrics from an
 2.  **Deduplication Layer**: A `ReplacingMergeTree` table to ensure event idempotency, handling late-arriving or replayed events.
 3.  **Materialized View for Aggregation**: An `AggregatingMergeTree` table, populated by a Materialized View, to pre-compute aggregates. This table stores stateful aggregates, significantly reducing query time.
 
-This layered approach provides both data integrity and query performance.
+This layered approach provides both data integrity and query performance, provided you respect one crucial ClickHouse rule: incremental Materialized Views are insert triggers on incoming blocks, not post-merge views over `ReplacingMergeTree`.
+
+```mermaid
+flowchart LR
+    A["Event Stream / Kafka"] --> B["events_raw<br/>(ReplacingMergeTree)"]
+    A --> C["events_clean / Insert Block"]
+    C -->|"INSERT Trigger"| D["mv_events_agg<br/>(Materialized View)"]
+    D --> E["events_agg_mv<br/>(AggregatingMergeTree)"]
+    B -->|"Periodic Refresh / FINAL"| F["Deduplicated Exact Mart<br/>(Refreshable MV)"]
+```
 
 ## Raw Event Ingestion with `ReplacingMergeTree`
 
@@ -67,14 +76,14 @@ SELECT event_id, user_id, value, _version FROM events_raw ORDER BY event_id;
 ```
 
 Output:
-```
-┌─event_id─────────────────────────────┬─user_id─┬─value─┬─_version─┐
-│ a0000000-0000-0000-0000-000000000001 │ user1   │   1.2 │        2 │
-│ a0000000-0000-0000-0000-000000000002 │ user1   │   0.5 │        1 │
-│ a0000000-0000-0000-0000-000000000003 │ user2   │   1.0 │        1 │
-└──────────────────────────────────────┴─────────┴───────┴──────────┘
-```
-Notice `event_id` `a0000000-0000-0000-0000-000000000001` now has `value` 1.2 and `_version` 2, demonstrating the deduplication.
+
+| event_id | user_id | value | _version |
+| :--- | :--- | ---: | ---: |
+| `a0000000-0000-0000-0000-000000000001` | `user1` | `1.2` | `2` |
+| `a0000000-0000-0000-0000-000000000002` | `user1` | `0.5` | `1` |
+| `a0000000-0000-0000-0000-000000000003` | `user2` | `1.0` | `1` |
+
+Notice `event_id` `a0000000-0000-0000-0000-000000000001` now has `value` 1.2 and `_version` 2, demonstrating deduplication on identical `(event_id, event_time)` sorting keys. Note that `OPTIMIZE TABLE ... FINAL` is shown here only to demonstrate merge behavior; in production, avoid calling it on hot tables and rely on background merges or `SELECT ... FINAL` / `argMax` queries.
 
 ## Materialized Views for Real-Time Aggregation
 
@@ -90,21 +99,20 @@ Define the aggregated table:
 CREATE TABLE IF NOT EXISTS events_agg_mv (
     event_date Date,
     event_type LowCardinality(String),
-    user_id String,
     total_value AggregateFunction(sum, Float64),
     unique_users AggregateFunction(uniqHLL12, String),
     event_count AggregateFunction(count)
 ) ENGINE = AggregatingMergeTree()
-ORDER BY (event_date, event_type, user_id);
+ORDER BY (event_date, event_type);
 ```
 
 -   `AggregateFunction(sum, Float64)`: This special data type stores the intermediate state of the `sum` aggregate function.
--   `uniqHLL12`: A highly efficient approximate distinct count algorithm, suitable for high-cardinality data.
--   `ORDER BY (event_date, event_type, user_id)`: Defines the aggregation key. All rows with the same key will be merged, and their aggregate states combined.
+-   `uniqHLL12`: A highly efficient approximate distinct count algorithm, suitable for high-cardinality user counts.
+-   `ORDER BY (event_date, event_type)`: Defines the aggregation key. Notice we omit `user_id` from `ORDER BY` and `GROUP BY` so `uniqHLL12State(user_id)` actually measures distinct users per `(event_date, event_type)` rather than trivially returning `1`.
 
 ### Creating the Materialized View
 
-Now, create the Materialized View that populates `events_agg_mv` from `events_raw`.
+Now, create the Materialized View that populates `events_agg_mv` from `events_raw`. Remember that a Materialized View only processes rows inserted **after** the view is created (existing rows require a separate `INSERT INTO events_agg_mv SELECT ...` backfill).
 
 ```sql
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_events_agg
@@ -112,24 +120,24 @@ TO events_agg_mv
 AS SELECT
     toDate(event_time) AS event_date,
     event_type,
-    user_id,
     sumState(value) AS total_value,
     uniqHLL12State(user_id) AS unique_users,
     countState() AS event_count
 FROM events_raw
-GROUP BY event_date, event_type, user_id;
+GROUP BY event_date, event_type;
 ```
 
 -   `TO events_agg_mv`: Specifies the target table.
 -   `sumState(value)`, `uniqHLL12State(user_id)`, `countState()`: These are the "state" versions of aggregate functions. They return the intermediate state of the aggregation, which `AggregatingMergeTree` stores.
 
-Let's insert more data into `events_raw` and observe the Materialized View's effect.
+Let's insert new unique events into `events_raw` (after creating the view) and observe the Materialized View's effect.
 
 ```sql
 INSERT INTO events_raw (event_id, user_id, event_type, event_time, value, _version) VALUES
 ('a0000000-0000-0000-0000-000000000004', 'user1', 'page_view', '2023-10-26 10:00:15.000', 1.0, 1),
-('a0000000-0000-0000-0000-000000000005', 'user2', 'click', '2023-10-26 10:00:20.000', 0.8, 1),
-('a0000000-0000-0000-0000-000000000006', 'user1', 'page_view', '2023-10-27 11:00:00.000', 1.0, 1);
+('a0000000-0000-0000-0000-000000000005', 'user2', 'page_view', '2023-10-26 10:00:20.000', 0.8, 1),
+('a0000000-0000-0000-0000-000000000006', 'user1', 'click',     '2023-10-26 10:00:25.000', 0.5, 1),
+('a0000000-0000-0000-0000-000000000007', 'user1', 'page_view', '2023-10-27 11:00:00.000', 1.0, 1);
 ```
 
 Query the aggregated table. Note the use of `*Merge` functions to finalize the aggregates.
@@ -138,27 +146,23 @@ Query the aggregated table. Note the use of `*Merge` functions to finalize the a
 SELECT
     event_date,
     event_type,
-    user_id,
     sumMerge(total_value) AS final_total_value,
     uniqHLL12Merge(unique_users) AS final_unique_users,
     countMerge(event_count) AS final_event_count
 FROM events_agg_mv
-GROUP BY event_date, event_type, user_id
-ORDER BY event_date, event_type, user_id;
+GROUP BY event_date, event_type
+ORDER BY event_date, event_type;
 ```
 
-Output:
-```
-┌─event_date─┬─event_type─┬─user_id─┬─final_total_value─┬─final_unique_users─┬─final_event_count─┐
-│ 2023-10-26 │ click      │ user1   │               0.5 │                  1 │                 1 │
-│ 2023-10-26 │ click      │ user2   │               0.8 │                  1 │                 1 │
-│ 2023-10-26 │ page_view  │ user1   │               2.2 │                  1 │                 2 │
-│ 2023-10-26 │ page_view  │ user2   │               1.0 │                  1 │                 1 │
-│ 2023-10-27 │ page_view  │ user1   │               1.0 │                  1 │                 1 │
-└────────────┴────────────┴─────────┴───────────────────┴────────────────────┴───────────────────┘
-```
+Output (for the rows inserted after creating `mv_events_agg`):
 
-The aggregates are correctly updated in real-time. The `ReplacingMergeTree` on `events_raw` ensures that if an event is re-sent with a higher version, the Materialized View will process the updated event, and the `AggregatingMergeTree` will correctly reflect the change upon subsequent merges.
+| event_date | event_type | final_total_value | final_unique_users | final_event_count |
+| :--- | :--- | ---: | ---: | ---: |
+| `2023-10-26` | `click` | `0.5` | `1` | `1` |
+| `2023-10-26` | `page_view` | `1.8` | `2` | `2` |
+| `2023-10-27` | `page_view` | `1.0` | `1` | `1` |
+
+> **Critical Production Trap (ReplacingMergeTree + Incremental MV):** An incremental Materialized View fires on every `INSERT` block into `events_raw` **before** `ReplacingMergeTree` merges ever run. If an event is re-sent with `_version = 2`, a `sumState` / `countState` Materialized View will **double-count** both versions. When you need exact deduplicated sums or counts over mutable/replayed streams, either deduplicate upstream before insertion, use `argMaxState` / `CollapsingMergeTree` deltas, or compute the rollup periodically with a **Refreshable Materialized View** (ClickHouse 24.x+) querying `events_raw FINAL`.
 
 ### Comparison: Normal View vs. Materialized View
 
@@ -178,7 +182,7 @@ Achieving sub-50ms latency requires careful consideration of table design, query
 2.  **`PRIMARY KEY`**: For `AggregatingMergeTree`, the `PRIMARY KEY` is typically a prefix of the `ORDER BY` key. It helps prune data parts quickly.
 3.  **`LowCardinality` Data Type**: Use `LowCardinality(String)` for columns with a limited number of distinct values (e.g., `event_type`). This significantly reduces storage and improves query performance due to dictionary encoding.
 4.  **`DateTime64` vs `DateTime`**: `DateTime64` offers millisecond precision, which is often necessary for event streams. Ensure your `toDate()` or `toStartOfHour()` functions align with your desired aggregation granularity.
-5.  **`FINAL` Keyword**: When querying `AggregatingMergeTree` or `ReplacingMergeTree`, `SELECT ... FROM table FINAL` ensures all merges are completed and you get the fully aggregated/deduplicated result. However, `FINAL` can be slow as it forces merges. For real-time dashboards, you might tolerate slightly stale data and omit `FINAL`, relying on background merges. For critical reports, `FINAL` is necessary.
+5.  **`FINAL` Keyword**: When querying `ReplacingMergeTree`, `SELECT ... FROM table FINAL` performs merge-on-read in memory so you see deduplicated rows without waiting for background disk merges (note: for `AggregatingMergeTree`, calling `*Merge()` with `GROUP BY` already merges unmerged states without needing `FINAL`). Because `FINAL` adds CPU and memory overhead at query time, omit it where minor staleness is acceptable or partition/order your table to keep merge scopes small.
 6.  **`index_granularity`**: This setting (default 8192) determines how many rows are in a data block for indexing. Adjusting it can impact performance, but the default is often suitable.
 7.  **Hardware**: Sufficient RAM, fast NVMe SSDs, and CPU cores is critical for ClickHouse performance.
 8.  **Distributed Tables**: For very large datasets, use `Distributed` tables on top of `AggregatingMergeTree` to scale horizontally.
@@ -192,7 +196,7 @@ Achieving sub-50ms latency requires careful consideration of table design, query
         *   Simplify the MV `SELECT` query.
         *   Ensure `events_raw` has appropriate `ORDER BY` and `PRIMARY KEY` for efficient MV processing.
         *   Scale ClickHouse resources (CPU, RAM, IO).
-        *   Consider using an asynchronous Materialized View (by omitting `TO target_table` and letting the MV create its own `.` table, then creating a separate `AggregatingMergeTree` table and inserting into it from the `.` table via a separate process or another MV). This decouples ingestion from aggregation but adds complexity. For most cases, synchronous MVs are preferred for simplicity and real-time guarantees.
+        *   Decouple heavy aggregations from hot ingestion paths using `async_insert`, a `Kafka` engine queue, or **Refreshable Materialized Views** (available in ClickHouse 24.x+), which run on a schedule instead of blocking every incoming `INSERT`. (Note: omitting `TO target_table` simply creates an implicit `.inner_id.*` table and is still synchronous on `INSERT`.)
 
 2.  **`ReplacingMergeTree` Not Deduplicating**:
     *   **Symptom**: Duplicate `event_id`s persist even after `OPTIMIZE TABLE FINAL`.
@@ -245,16 +249,15 @@ ALTER TABLE events_agg_mv MODIFY TTL event_date + INTERVAL 365 DAY;
       "explanation": "The core problem `ReplacingMergeTree` solves in this context is deduplication. `MergeTree` is an append-only engine and would store all incoming events, including duplicates, leading to inflated storage and, more critically, incorrect analytical results if not handled downstream. `ReplacingMergeTree`, especially with a `_version` column, ensures that for identical `ORDER BY` keys, only the most recent (highest version) record is retained during merges, providing idempotent ingestion crucial for out-of-order or replayed events. Other options are incorrect: `MergeTree` can have comparable write latency, supports `ORDER BY`, supports `DateTime64`, and partitioning is a separate concept applicable to both."
     },
     {
-      "question": "In the provided ClickHouse architecture, the `ReplacingMergeTree` engine is configured with `ORDER BY (event_id, event_time)` and `PRIMARY KEY (event_id)`. If an event with `event_id='X'` and `event_time='T1'` arrives, followed by another event with `event_id='X'` and `event_time='T2'` (where T2 > T1) but both have the same `_version` value, what will be the state of the `events_raw` table after a `FINAL OPTIMIZE` operation, assuming no other events for 'X'?",
+      "question": "In the provided `events_raw` table, `ReplacingMergeTree(_version)` is configured with `ORDER BY (event_id, event_time)` and `PRIMARY KEY (event_id)`. If an event with `event_id='X'` and `event_time='T1'` arrives, followed by another event with `event_id='X'` and `event_time='T2'` (where T2 > T1) with the same `_version`, what happens after `OPTIMIZE TABLE events_raw FINAL`?",
       "options": [
-        "Both events will be retained, as `ReplacingMergeTree` only deduplicates based on `PRIMARY KEY`.",
-        "Only the event with `event_time='T1'` will be retained because it arrived first.",
-        "Only the event with `event_time='T2'` will be retained because it has a later `event_time`.",
-        "One of the events will be arbitrarily chosen and retained, as the `_version` column is identical and `ReplacingMergeTree`'s tie-breaking rule for identical `ORDER BY` keys is undefined without a version difference.",
-        "Both events will be retained because `ReplacingMergeTree` requires a different `_version` to trigger replacement, even if `ORDER BY` keys differ."
+        "Only the event with `event_time='T1'` is retained because it arrived first.",
+        "Only the event with `event_time='T2'` is retained because it has a later `event_time`.",
+        "Both events are retained, because `ReplacingMergeTree` deduplicates strictly on the full `ORDER BY` key `(event_id, event_time)`, and `(X, T1)` differs from `(X, T2)`.",
+        "One event is chosen randomly because `_version` values are equal."
       ],
-      "correctAnswer": 3,
-      "explanation": "The `ReplacingMergeTree` engine uses the `ORDER BY` key to identify 'duplicate' rows. When `_version` is specified, it retains the row with the maximum `_version` for a given `ORDER BY` key. If `_version` is omitted or identical for rows with the same `ORDER BY` key, `ReplacingMergeTree` retains the last row by insertion order (which is typically the one with the maximum value for the last column in the `ORDER BY` key if it's not a version column, or simply the last one encountered during merge). In this specific case, the `ORDER BY` key is `(event_id, event_time)`. Since `event_id` is the same, the engine will compare `event_time`. As `T2 > T1`, the event with `event_time='T2'` will be considered 'later' in the sort order and thus retained, effectively replacing the `T1` event, even with identical `_version` values. The `_version` column is primarily for when the entire `ORDER BY` key is identical but you want to pick a specific version."
+      "correctAnswer": 2,
+      "explanation": "`ReplacingMergeTree` deduplicates rows that share the exact same sorting key (`ORDER BY` tuple), NOT just the `PRIMARY KEY` prefix. Because `ORDER BY` is `(event_id, event_time)`, `(X, T1)` and `(X, T2)` are treated as two distinct keys and both rows are kept. If you want `event_id` alone to uniquely identify a row across timestamp updates, `ORDER BY` must be `(event_id)` (or you must keep `event_time` identical across versions)."
     }
   ]
 } />
@@ -271,7 +274,7 @@ ALTER TABLE events_agg_mv MODIFY TTL event_date + INTERVAL 365 DAY;
 ## Frequently Asked Questions
 
 1.  **Can I modify a Materialized View after creation?**
-    No, Materialized Views cannot be directly modified. You must `DROP` and `CREATE` them again. This is why it's crucial to design your MV carefully. If the target table schema changes, you must also drop and recreate the MV.
+    Modern ClickHouse versions support `ALTER TABLE mv MODIFY QUERY SELECT ...` for updating a Materialized View's query without dropping it (provided the target table schema matches). However, if you need to backfill historical rows or fundamentally change the target schema, creating a new target table + view and swapping atomically is still the safest zero-downtime pattern.
 
 2.  **What happens if data is deleted from the source table of a Materialized View?**
     Materialized Views only react to `INSERT` operations. `DELETE` or `UPDATE` operations on the source table will *not* automatically propagate to the Materialized View's target table. If you need to handle deletions, you'd typically implement a "soft delete" mechanism (e.g., an `is_deleted` flag) and filter it in your queries, or use a more complex `CollapsingMergeTree` or `VersionedCollapsingMergeTree` setup.

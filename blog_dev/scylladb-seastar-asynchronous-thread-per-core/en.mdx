@@ -2,7 +2,7 @@
 title: 'ScyllaDB & Seastar Architecture: Thread-per-Core Execution, Shared-Nothing C++ & P99 Latency'
 images: ['/static/images/scylladb-seastar-asynchronous-thread-per-core.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["database", "scylladb", "cassandra", "c++", "performance"]
 category: Tech
 draft: false
@@ -49,6 +49,8 @@ This cooperative multitasking within a single thread-per-core avoids the overhea
 
 ```cpp
 // Example: Seastar asynchronous I/O
+#include <algorithm>
+#include <iostream>
 #include <seastar/core/app-template.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/file.hh>
@@ -57,16 +59,18 @@ This cooperative multitasking within a single thread-per-core avoids the overhea
 
 // Function to write data asynchronously to a file
 seastar::future<> write_to_file(const seastar::sstring& filename, const seastar::sstring& data) {
-    // Open the file asynchronously. O_CREAT | O_TRUNC | O_WRONLY are standard flags.
-    // 0644 is file permissions.
-    return seastar::open_file_dma(filename, seastar::open_flags::rw_create | seastar::open_flags::truncate).then([data](seastar::file f) {
-        // Allocate a DMA-aligned buffer for efficient I/O
-        auto buffer = seastar::temporary_buffer<char>::aligned(4096, data.size());
+    // Open the file asynchronously with write, create, and truncate flags.
+    return seastar::open_file_dma(filename, seastar::open_flags::wo | seastar::open_flags::create | seastar::open_flags::truncate).then([filename, data](seastar::file f) {
+        // Allocate a DMA-aligned buffer (both pointer and size must be aligned for O_DIRECT)
+        const size_t align = f.disk_write_dma_alignment();
+        const size_t aligned_size = (data.size() + align - 1) & ~(align - 1);
+        auto buffer = seastar::temporary_buffer<char>::aligned(align, aligned_size);
+        std::fill(buffer.begin(), buffer.end(), '\0');
         std::copy(data.begin(), data.end(), buffer.begin());
 
-        // Write the buffer to the file asynchronously
-        return f.dma_write(buffer.get(), 0, buffer.size()).then([f = std::move(f), buffer = std::move(buffer)] (size_t bytes_written) {
-            std::cout << "Wrote " << bytes_written << " bytes to " << f.get_path() << std::endl;
+        // Write the buffer to the file asynchronously (offset, buffer, length)
+        return f.dma_write(0, buffer.get(), buffer.size()).then([filename, f = std::move(f), buffer = std::move(buffer)](size_t bytes_written) mutable {
+            std::cout << "Wrote " << bytes_written << " bytes to " << filename << std::endl;
             // Close the file asynchronously
             return f.close();
         });
@@ -80,15 +84,17 @@ seastar::future<> write_to_file(const seastar::sstring& filename, const seastar:
 // Function to read data asynchronously from a file
 seastar::future<seastar::sstring> read_from_file(const seastar::sstring& filename) {
     return seastar::open_file_dma(filename, seastar::open_flags::ro).then([filename](seastar::file f) {
-        // Get file size to allocate buffer
+        // Get file size to allocate a DMA-aligned buffer
         return f.size().then([f = std::move(f), filename](uint64_t size) mutable {
-            auto buffer = seastar::temporary_buffer<char>::aligned(4096, size);
-            // Read into the buffer asynchronously
-            return f.dma_read(buffer.get(), 0, size).then([f = std::move(f), buffer = std::move(buffer)](size_t bytes_read) mutable {
-                std::cout << "Read " << bytes_read << " bytes from " << f.get_path() << std::endl;
+            const size_t align = f.disk_read_dma_alignment();
+            const size_t aligned_size = (size + align - 1) & ~(align - 1);
+            auto buffer = seastar::temporary_buffer<char>::aligned(align, aligned_size);
+            // Read into the buffer asynchronously (offset, buffer, length)
+            return f.dma_read(0, buffer.get(), aligned_size).then([f = std::move(f), filename, buffer = std::move(buffer)](size_t bytes_read) mutable {
+                std::cout << "Read " << bytes_read << " bytes from " << filename << std::endl;
                 // Close the file asynchronously
-                return f.close().then([buffer = std::move(buffer)]() mutable {
-                    return seastar::sstring(buffer.begin(), buffer.size());
+                return f.close().then([buffer = std::move(buffer), bytes_read]() mutable {
+                    return seastar::sstring(buffer.get(), bytes_read);
                 });
             });
         });
@@ -146,6 +152,8 @@ Each Seastar core maintains its own `io_uring` submission and completion queues.
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <cerrno>
+#include <cstring>
 #include <iostream>
 #include <vector>
 #include <string>
@@ -285,9 +293,9 @@ ScyllaDB's architectural choices directly contribute to its ability to sustain p
     *   **Fix:** Ensure `isolcpus` or `cpuset` kernel parameters are correctly configured in `/etc/default/grub` (or equivalent) to isolate cores for ScyllaDB. Use `tuned-adm profile scylla` on RHEL/CentOS or manually configure `irqbalance` to avoid routing interrupts to ScyllaDB cores. Verify with `lscpu -e` and `taskset -cp <pid>`.
 
 2.  **NUMA Misalignment:**
-    *   **Symptom:** High `numa_hit` and `numa_miss` metrics in `numastat -m`, or `perf` showing significant remote memory accesses.
+    *   **Symptom:** High `numa_miss` or `numa_foreign` metrics in `numastat -m` (note: high `numa_hit` is healthy), or `perf` showing significant remote memory accesses.
     *   **Cause:** ScyllaDB processes are not correctly bound to their respective NUMA nodes, or memory is being allocated from a remote node.
-    *   **Fix:** ScyllaDB typically handles NUMA binding automatically. Ensure `numactl` is installed. Check ScyllaDB logs for NUMA-related warnings. Verify `scylla.yaml` `smp` and `memory` settings are appropriate for your hardware. For example, if you have two NUMA nodes, `smp` should be half your total cores, and memory should be half your total RAM.
+    *   **Fix:** ScyllaDB typically handles NUMA binding automatically. Ensure `numactl` is installed. Check ScyllaDB logs for NUMA-related warnings. Verify `--smp` and `--memory` settings (configured in `/etc/scylla.d/cpuset.conf` or systemd overrides / `scylla_setup`) match your total dedicated cores and allocated RAM across the host rather than per NUMA node.
 
 3.  **Insufficient `io_uring` / AIO Resources:**
     *   **Symptom:** I/O queue depth warnings in logs, high disk I/O latency despite fast storage, `iostat` showing high `await` times.
@@ -337,9 +345,9 @@ ScyllaDB's architectural choices directly contribute to its ability to sustain p
 
 ## You Might Also Like
 
-- [Migrating from Node.js to Bun 1.2 in Production: Full-Stack HTTP, SQLite & Package Performance](/en/blog/bun-1-2-production-migration-guide)
-- [Turso & libSQL: Distributed SQLite with Embedded Replicas for Low-Latency Backends](/en/blog/turso-libsql-distributed-sqlite-edge-replicas)
-- [Database Seeding Strategies with Prisma and TypeScript](/en/blog/prisma-seed-typescript-strategies)
+- [ScyllaDB vs Apache Cassandra in 2026: P99 Latency, C++ Seastar & TCO Benchmarks](/en/blog/scylladb-vs-cassandra-latency-benchmarks)
+- [Kafka vs Redpanda in 2026: Thread-per-Core Architecture, Zero-Disk Cache & P99 Latency Benchmarks](/en/blog/redpanda-vs-kafka-event-streaming-2026)
+- [Migrating from Redis to Valkey 8 in Production: Zero-Downtime Replication & Latency Benchmarks](/en/blog/valkey-vs-redis-7-migration-benchmarks)
 - [Modern Database Sharding Strategies for Hyper-Growth](/en/blog/db-sharding)
 
 
@@ -352,7 +360,7 @@ ScyllaDB's architectural choices directly contribute to its ability to sustain p
     ScyllaDB employs a "shared-nothing, thread-per-core" model. Each CPU core runs a dedicated Seastar thread with its own local memory, network, and I/O queues. Concurrency within a core is managed via cooperative multitasking using futures and continuations. Inter-core communication occurs via explicit message passing, avoiding shared memory contention and locks.
 
 3.  **What is `io_uring` and why is it important for ScyllaDB's performance?**
-    `io_uring` is a modern Linux kernel interface for asynchronous I/O. It allows ScyllaDB to submit and complete I/O requests directly from user-space without system calls or context switches for each operation. This significantly reduces I/O overhead, improves throughput, and lowers latency compared to traditional kernel-buffered I/O or older AIO interfaces.
+    `io_uring` is a modern Linux kernel interface for asynchronous I/O. It allows ScyllaDB to submit and complete I/O requests through shared ring buffers between user-space and the kernel, amortizing system call overhead (or avoiding per-operation syscalls altogether in `SQPOLL` mode) and reducing context switches. This significantly improves throughput and lowers latency compared to traditional kernel-buffered I/O or older AIO interfaces.
 
 4.  **How does ScyllaDB ensure data locality and NUMA awareness?**
     ScyllaDB's Seastar engine is designed to be NUMA-aware. It partitions its memory pools and I/O queues such that each Seastar thread (pinned to a CPU core) allocates and accesses memory primarily from its local NUMA node. This minimizes slower cross-NUMA node memory access, which is crucial for consistent high performance on multi-socket servers.

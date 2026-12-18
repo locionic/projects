@@ -1,7 +1,7 @@
 ---
 title: 'PostgreSQL Index Bloat & VACUUM Tuning (2026): Detect, Fix & Automate with pg_repack'
 date: '2026-09-23'
-lastUpdated: '2026-12-08'
+lastUpdated: '2026-12-19'
 summary: 'Fix PostgreSQL index bloat and table bloat without downtime: canonical bloat detection SQL, autovacuum tuning formulas, pg_repack online compaction, and MVCC visibility maps.'
 tags:
 - postgresql
@@ -61,153 +61,120 @@ You can't fix what you can't measure. Generic monitoring tools won't pinpoint bl
 This query is designed to be run by a superuser or a role with sufficient privileges to inspect table statistics.
 
 ```sql
--- Detects table and index bloat.
--- Works on PostgreSQL 9.5+
--- Note: The accuracy of this query depends on the freshness of table statistics.
--- Run ANALYZE on your tables before trusting this output for the first time.
+-- Estimates table and B-tree index bloat using planner statistics.
+-- Works on PostgreSQL 12+ (requires recent ANALYZE for accuracy).
+-- For exact physical page measurements, use the pgstattuple extension.
 
 WITH constants AS (
   SELECT
     current_setting('block_size')::numeric AS bs,
-    23 AS hdr,
-    4 AS ma
+    24 AS tuple_hdr,
+    8 AS maxalign,
+    4 AS item_id_bytes,
+    24 AS page_hdr
 ),
-tables AS (
+table_estimates AS (
   SELECT
-    ns.nspname AS schema_name,
-    tbl.relname AS table_name,
-    hdr,
-    ma,
-    bs,
-    tbl.reltuples,
-    tbl.relpages,
-    (
-      (tbl.reltuples * (
-        -- Average row width, accounting for overhead
-        AVG(stat.stanullfrac) * (
-          -- Average width of nullable columns
-          SELECT SUM(stynsp) FROM pg_type typ JOIN pg_attribute attr ON typ.oid = attr.atttypid WHERE attr.attrelid = tbl.oid AND NOT attr.attnotnull AND attr.attnum > 0
-        ) + (1 - AVG(stat.stanullfrac)) * (
-          -- Average width of non-nullable columns
-          SELECT SUM(stynsp) FROM pg_type typ JOIN pg_attribute attr ON typ.oid = attr.atttypid WHERE attr.attrelid = tbl.oid AND attr.attnotnull AND attr.attnum > 0
-        )
-      ) + ma - (
-        -- Null bitmap overhead
-        CASE WHEN tbl.reltuples > 0 THEN ((COUNT(DISTINCT stat.staattnum) + 7) / 8) ELSE 0 END
-      ))
-      -- Add tuple header overhead
-      + hdr
-    ) AS avg_row_width
-  FROM
-    pg_class tbl
-  JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-  JOIN pg_attribute attr ON attr.attrelid = tbl.oid
-  JOIN pg_statistic stat ON stat.starelid = tbl.oid AND stat.staattnum = attr.attnum
-  WHERE
-    tbl.relkind = 'r' -- only tables
-    AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND tbl.reltuples > 0
-  GROUP BY
-    ns.nspname, tbl.relname, hdr, ma, bs, tbl.reltuples, tbl.relpages
+    n.nspname AS schema_name,
+    c.relname AS table_name,
+    c.reltuples::numeric AS live_tuples,
+    c.relpages::numeric AS actual_pages,
+    k.bs,
+    k.page_hdr,
+    k.item_id_bytes,
+    k.tuple_hdr + COALESCE(SUM(s.avg_width * (1 - s.null_frac)), 0) AS est_row_width,
+    GREATEST(
+      COALESCE(
+        NULLIF(substring(array_to_string(c.reloptions, ' ') FROM 'fillfactor=([0-9]+)'), '')::numeric,
+        100
+      ),
+      10
+    ) AS fillfactor
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+  CROSS JOIN constants k
+  WHERE c.relkind = 'r'
+    AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+    AND c.relpages > 10
+    AND c.reltuples > 0
+  GROUP BY n.nspname, c.relname, c.reltuples, c.relpages, c.reloptions,
+           k.bs, k.page_hdr, k.item_id_bytes, k.tuple_hdr
 ),
 table_bloat AS (
   SELECT
+    'table' AS object_type,
     schema_name,
-    table_name,
-    reltuples AS live_tuples,
-    relpages AS page_count,
-    bs,
-    -- Estimated pages needed for live data
-    CEIL((reltuples * avg_row_width) / (bs - hdr)) AS estimated_pages,
-    relpages AS actual_pages,
-    -- Actual size
-    pg_size_pretty(relpages * bs) AS actual_size
-  FROM
-    tables
+    table_name AS object_name,
+    actual_pages,
+    CEIL(
+      live_tuples * (est_row_width + item_id_bytes)
+      / NULLIF((bs - page_hdr) * (fillfactor / 100.0), 0)
+    ) AS est_pages,
+    bs
+  FROM table_estimates
 ),
-table_bloat_summary AS (
+index_estimates AS (
   SELECT
-    schema_name,
-    table_name,
-    live_tuples,
-    -- Bloat in pages and bytes
-    (actual_pages - estimated_pages) AS bloat_pages,
-    pg_size_pretty((actual_pages - estimated_pages) * bs) AS bloat_size,
-    -- Bloat percentage
-    ROUND(100 * (actual_pages - estimated_pages) / actual_pages, 2) AS bloat_percentage
-  FROM
-    table_bloat
-  WHERE
-    -- Filter for significant bloat
-    (actual_pages - estimated_pages) > 0
+    n.nspname AS schema_name,
+    idx.relname AS index_name,
+    idx.reltuples::numeric AS index_tuples,
+    idx.relpages::numeric AS actual_pages,
+    k.bs,
+    k.page_hdr,
+    COALESCE(SUM(s.avg_width * (1 - s.null_frac)), 8) AS est_key_width,
+    GREATEST(
+      COALESCE(
+        NULLIF(substring(array_to_string(idx.reloptions, ' ') FROM 'fillfactor=([0-9]+)'), '')::numeric,
+        90
+      ),
+      10
+    ) AS fillfactor
+  FROM pg_index i
+  JOIN pg_class idx ON idx.oid = i.indexrelid
+  JOIN pg_class tbl ON tbl.oid = i.indrelid
+  JOIN pg_namespace n ON n.oid = tbl.relnamespace
+  JOIN pg_am am ON am.oid = idx.relam AND am.amname = 'btree'
+  LEFT JOIN LATERAL unnest(i.indkey::int2[]) AS kcol(attnum) ON kcol.attnum > 0
+  LEFT JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = kcol.attnum
+  LEFT JOIN pg_stats s ON s.schemaname = n.nspname
+                      AND s.tablename = tbl.relname
+                      AND s.attname = a.attname
+  CROSS JOIN constants k
+  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+    AND idx.relpages > 10
+    AND idx.reltuples > 0
+  GROUP BY n.nspname, idx.relname, idx.reltuples, idx.relpages, idx.reloptions,
+           k.bs, k.page_hdr
 ),
 index_bloat AS (
   SELECT
-    ns.nspname AS schema_name,
-    tbl.relname AS table_name,
-    idx.relname AS index_name,
-    idx.reltuples,
-    idx.relpages,
-    -- Estimated index size
-    ROUND((idx.reltuples * (
-      -- Average index entry size
-      SELECT
-        -- Index header + item identifier + data
-        16 + AVG(pg_column_size(indexdatacolumns))
-      FROM
-        pg_index i
-      JOIN pg_stats s ON s.tablename = tbl.relname
-      AND s.attname = ANY(string_to_array(i.indkey::text, ' ')::text[])
-      WHERE i.indexrelid = idx.oid
-    )) / current_setting('block_size')::numeric, 1) AS estimated_pages,
-    idx.relpages AS actual_pages,
-    pg_size_pretty(idx.relpages * current_setting('block_size')::numeric) AS actual_size
-  FROM
-    pg_class idx
-  JOIN pg_index i ON i.indexrelid = idx.oid
-  JOIN pg_class tbl ON tbl.oid = i.indrelid
-  JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-  WHERE
-    idx.relkind = 'i' -- only indexes
-    AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND idx.reltuples > 0
-),
-index_bloat_summary AS (
-  SELECT
+    'index' AS object_type,
     schema_name,
-    table_name,
-    index_name,
-    reltuples,
-    (actual_pages - estimated_pages) AS bloat_pages,
-    pg_size_pretty((actual_pages - estimated_pages) * current_setting('block_size')::numeric) AS bloat_size,
-    ROUND(100 * (actual_pages - estimated_pages) / actual_pages, 2) AS bloat_percentage
-  FROM
-    index_bloat
-  WHERE
-    (actual_pages - estimated_pages) > 10 -- Filter for significant bloat
+    index_name AS object_name,
+    actual_pages,
+    CEIL(
+      index_tuples * (est_key_width + 12)
+      / NULLIF((bs - page_hdr) * (fillfactor / 100.0), 0)
+    ) AS est_pages,
+    bs
+  FROM index_estimates
+),
+combined AS (
+  SELECT * FROM table_bloat
+  UNION ALL
+  SELECT * FROM index_bloat
 )
--- Combine and present the results
 SELECT
-  'table' AS object_type,
+  object_type,
   schema_name,
-  table_name AS object_name,
-  bloat_percentage,
-  bloat_size
-FROM
-  table_bloat_summary
-WHERE bloat_percentage > 20.0
-UNION ALL
-SELECT
-  'index' AS object_type,
-  schema_name,
-  index_name AS object_name,
-  bloat_percentage,
-  bloat_size
-FROM
-  index_bloat_summary
-WHERE bloat_percentage > 30.0
-ORDER BY
-  bloat_size DESC;
+  object_name,
+  ROUND(100.0 * GREATEST(actual_pages - est_pages, 0) / NULLIF(actual_pages, 0), 2) AS bloat_percentage,
+  pg_size_pretty(GREATEST(actual_pages - est_pages, 0) * bs) AS bloat_size
+FROM combined
+WHERE (object_type = 'table' AND actual_pages > est_pages * 1.25)
+   OR (object_type = 'index' AND actual_pages > est_pages * 1.43)
+ORDER BY GREATEST(actual_pages - est_pages, 0) * bs DESC;
 ```
 
 **Interpreting the Output:**
@@ -268,7 +235,7 @@ ALTER TABLE public.event_logs SET (
 -- faster by reducing its sleep time between operations.
 -- This table will now be vacuumed more often and more quickly.
 ALTER TABLE public.event_logs SET (
-  autovacuum_vacuum_cost_delay = '10ms' -- Default is 20ms on some versions
+  autovacuum_vacuum_cost_delay = '1ms' -- Default is 2ms since PostgreSQL 12 (was 20ms in older releases)
 );
 ```
 
@@ -332,11 +299,13 @@ Then, from a terminal on the database server or any machine with network access 
 
 ```bash
 # Example: Repack the 'event_logs' table in the 'mydb' database
-# -k, --no-order: Skips clustering by primary key. Faster, but you lose physical ordering.
-# -j 4: Use 4 parallel jobs for index creation (if supported).
-# --wait-timeout=60: Wait up to 60 seconds to acquire the final lock. Abort if a long-running query blocks it.
+# -k, --no-superuser-check: Skip client-side superuser check (useful on managed Postgres).
+# -n, --no-order: Skip clustering by primary key. Faster, online equivalent of VACUUM FULL.
+# -j 4: Use 4 parallel jobs for index rebuilds (full-table repacks only).
+# --wait-timeout=60: Wait up to 60s for the final lock before canceling blockers.
+# --no-kill-backend: Skip the table instead of canceling blocking queries on timeout.
 
-pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeout=60 --table public.event_logs
+pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -n -j 4 --wait-timeout=60 --no-kill-backend --table public.event_logs
 ```
 
 **Prerequisites:**
@@ -350,14 +319,11 @@ A final piece of the puzzle is the Visibility Map (VM). This is a compact bitmap
 
 When `VACUUM` runs, it updates the VM. This has a huge performance implication for a specific type of query: **index-only scans**.
 
-If you query a column that is fully contained within an index (e.g., `SELECT user_id FROM event_logs WHERE processed_at > NOW() - '1 day'`), and the VM confirms that all the tuples on the pages pointed to by the index are all-visible, Postgres can answer the query by reading the index alone. It never has to visit the main table heap. This is extremely fast.
+If you query a column that is fully contained within an index (e.g., `SELECT user_id FROM event_logs WHERE processed_at > NOW() - INTERVAL '1 day'`), and the VM confirms that all the tuples on the pages pointed to by the index are all-visible, Postgres can answer the query by reading the index alone. It never has to visit the main table heap. This is extremely fast.
 
 If the VM is out of date due to infrequent vacuuming, Postgres can't be sure about tuple visibility. It is forced to perform an **index scan followed by a heap fetch** for every single row to check its `xmin`/`xmax` values. This completely negates the benefit of an index-only scan and is a common source of mysterious query slowness.
 
 Aggressive autovacuum tuning isn't just about reclaiming space; it's about keeping the Visibility Map fresh to enable the query planner's most powerful optimizations.
-
-## Interactive FAQ
-
 
 ## You Might Also Like
 
@@ -380,7 +346,7 @@ Aggressive autovacuum tuning isn't just about reclaiming space; it's about keepi
         "A high volume of `INSERT` operations causing rapid table growth."
       ],
       "correctAnswer": 2,
-      "explanation": "Steadily increasing disk usage, far outpacing your actual data ingestion rate and 'I/O time is climbing relentlessly' despite 'reasonable plan' from `EXPLAIN ANALYZE` are classic symptoms of 'table and index bloat' caused by 'dead tuples' from MVCC. While other options can cause performance issues, only bloat directly explains the combination of increasing disk usage without corresponding live data growth and increased I/O time despite good query plans. Insufficient `shared_buffers` would cause more disk reads but not necessarily explain the disk growth. Unoptimized queries would show up in `EXPLAIN ANALYZE` as bad plans. High `INSERT` volume would increase disk usage, but it would correspond to actual data ingestion, not 'far outpace' it."
+      "explanation": "Steadily increasing disk usage that outpaces actual data ingestion combined with climbing I/O time despite reasonable `EXPLAIN ANALYZE` plans are classic symptoms of table and index bloat caused by dead tuples under MVCC. Insufficient `shared_buffers` increases disk reads but does not explain steady disk growth. Unoptimized queries would appear as poor plans in `EXPLAIN ANALYZE`, and high `INSERT` volume would grow disk usage proportionally to live data."
     },
     {
       "question": "You've identified significant bloat in a critical production table. Your team is considering options for remediation. Which of the following approaches, while effective at reclaiming space, carries the highest risk of application downtime or performance degradation during its execution in a high-traffic environment?",
@@ -391,7 +357,7 @@ Aggressive autovacuum tuning isn't just about reclaiming space; it's about keepi
         "Implementing a custom script to periodically `DELETE` old, unused data from the table."
       ],
       "correctAnswer": 2,
-      "explanation": "`VACUUM FULL` as a way to reclaim space. While not explicitly detailed in the provided snippet, `VACUUM FULL` rewrites the entire table, acquiring an `ACCESS EXCLUSIVE` lock. This lock prevents all other operations (reads and writes) on the table for the duration of the operation, leading to significant application downtime, especially on large tables. Aggressively tuning `autovacuum` is a mitigation strategy and generally runs in the background with minimal locking. `pg_repack` is specifically highlighted as a 'zero-downtime compaction' tool. Deleting old data reduces the amount of live data, which can help with bloat over time, but the `DELETE` operation itself doesn't cause the same level of blocking as `VACUUM FULL` for the entire table rewrite."
+      "explanation": "`VACUUM FULL` rewrites the entire table while holding an `ACCESS EXCLUSIVE` lock, blocking all reads and writes for the full duration of the operation. On large, high-traffic production tables this causes severe downtime. Tuning `autovacuum` runs in the background with minimal locking, `pg_repack` rebuilds tables and indexes online with only a brief swap lock, and deleting old rows does not lock the entire table for a full rewrite."
     }
   ]
 } />
@@ -405,7 +371,7 @@ Database bloat is not a matter of "if," but "when." For any system with a dynami
 1.  **Monitor:** Use the bloat detection query provided here. Schedule it to run weekly and pipe the results into your monitoring system to alert on tables exceeding bloat thresholds (e.g., 25%).
 2.  **Tune Proactively:** Identify your top 10-20 high-write tables using `pg_stat_user_tables`. Apply aggressive, per-table autovacuum settings immediately. Don't wait for bloat to become a problem.
 3.  **Remediate Safely:** When you find a table that is already significantly bloated, schedule a `pg_repack` operation during a low-traffic period. The downtime is minimal, but it's still best practice to execute major operations with care.
-4.  **Educate:** Ensure your team understands the impact of long-running transactions. Implement connection pooler settings like `idle_in_transaction_session_timeout` in PgBouncer to automatically terminate transactions that are idle but still open.
+4.  **Educate:** Ensure your team understands the impact of long-running transactions. Configure PostgreSQL's `idle_in_transaction_session_timeout` (and `idle_transaction_timeout` in PgBouncer if you pool connections) to automatically terminate transactions that are idle but still open.
 
 By mastering this cycle of detection, prevention, and remediation, you move from being a reactive firefighter to a strategic database engineer, ensuring your PostgreSQL infrastructure remains fast, efficient, and reliable at scale.
 

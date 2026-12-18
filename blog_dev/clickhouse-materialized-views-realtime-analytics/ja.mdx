@@ -2,7 +2,7 @@
 title: "ClickHouseのMaterializedViewとReplacingMergeTree：サブ秒リアルタイム分析"
 images: ['/static/images/clickhouse-materialized-views-realtime-analytics.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["clickhouse", "database", "analytics", "backend", "performance"]
 category: Tech
 draft: false
@@ -25,7 +25,16 @@ ClickHouseはリアルタイム分析ワークロードに優れています。�
 2.  **重複排除レイヤー**: 遅れて到着したイベントや再実行されたイベントを処理し、イベントの冪等性を保証する`ReplacingMergeTree`テーブル。
 3.  **集計用マテリアライズドビュー**: マテリアライズドビューによってデータが投入される`AggregatingMergeTree`テーブルで、集計を事前に計算します。このテーブルはステートフルな集計を保存し、クエリ時間を大幅に短縮します。
 
-この階層化されたアプローチは、データの整合性とクエリパフォーマンスの両方を提供します。
+この階層化されたアプローチは、ClickHouseの重要な原則を守ることでデータの整合性とクエリパフォーマンスの両方を提供します。インクリメンタルなマテリアライズドビューは挿入ブロックに対するトリガーであり、`ReplacingMergeTree`のマージ結果を参照するビューではない点に注意してください。
+
+```mermaid
+flowchart LR
+    A["イベントストリーム / Kafka"] --> B["events_raw<br/>(ReplacingMergeTree)"]
+    A --> C["重複排除済み挿入ブロック"]
+    C -->|"INSERTトリガー"| D["mv_events_agg<br/>(Materialized View)"]
+    D --> E["events_agg_mv<br/>(AggregatingMergeTree)"]
+    B -->|"定期リフレッシュ / FINAL"| F["正確な重複排除済みマート<br/>(Refreshable MV)"]
+```
 
 ## `ReplacingMergeTree`による生イベントの取り込み
 
@@ -67,14 +76,14 @@ SELECT event_id, user_id, value, _version FROM events_raw ORDER BY event_id;
 ```
 
 出力：
-```
-┌─event_id─────────────────────────────┬─user_id─┬─value─┬─_version─┐
-│ a0000000-0000-0000-0000-000000000001 │ user1   │   1.2 │        2 │
-│ a0000000-0000-0000-0000-000000000002 │ user1   │   0.5 │        1 │
-│ a0000000-0000-0000-0000-000000000003 │ user2   │   1.0 │        1 │
-└──────────────────────────────────────┴─────────┴───────┴──────────┘
-```
-`event_id` `a0000000-0000-0000-0000-000000000001`が`value` 1.2と`_version` 2になったことに注目してください。これは重複排除を示しています。
+
+| event_id | user_id | value | _version |
+| :--- | :--- | ---: | ---: |
+| `a0000000-0000-0000-0000-000000000001` | `user1` | `1.2` | `2` |
+| `a0000000-0000-0000-0000-000000000002` | `user1` | `0.5` | `1` |
+| `a0000000-0000-0000-0000-000000000003` | `user2` | `1.0` | `1` |
+
+`event_id` `a0000000-0000-0000-0000-000000000001`が`value` 1.2と`_version` 2になったことに注目してください。これは同一の`(event_id, event_time)`ソートキーでの重複排除を示しています。なお、`OPTIMIZE TABLE ... FINAL`はここでは動作デモのために使用していますが、本番の高負荷テーブルでは実行を避け、バックグラウンドマージや`SELECT ... FINAL` / `argMax`を利用してください。
 
 ## リアルタイム集計のためのマテリアライズドビュー
 
@@ -90,21 +99,20 @@ ClickHouseのマテリアライズドビューは、従来のRDBMSのような�
 CREATE TABLE IF NOT EXISTS events_agg_mv (
     event_date Date,
     event_type LowCardinality(String),
-    user_id String,
     total_value AggregateFunction(sum, Float64),
     unique_users AggregateFunction(uniqHLL12, String),
     event_count AggregateFunction(count)
 ) ENGINE = AggregatingMergeTree()
-ORDER BY (event_date, event_type, user_id);
+ORDER BY (event_date, event_type);
 ```
 
 -   `AggregateFunction(sum, Float64)`: この特殊なデータ型は、`sum`集計関数の中間状態を保存します。
--   `uniqHLL12`: カーディナリティの高いデータに適した、非常に効率的な近似個別カウントアルゴリズムです。
--   `ORDER BY (event_date, event_type, user_id)`: 集計キーを定義します。同じキーを持つすべての行がマージされ、その集計状態が結合されます。
+-   `uniqHLL12`: カーディナリティの高いユーザー数に適した、非常に効率的な近似個別カウントアルゴリズムです。
+-   `ORDER BY (event_date, event_type)`: 集計キーを定義します。`uniqHLL12State(user_id)`が常に`1`になるのではなく、`(event_date, event_type)`ごとのユニークユーザー数を正しく計測できるように、`user_id`は`ORDER BY`と`GROUP BY`から外しています。
 
 ### マテリアライズドビューの作成
 
-次に、`events_raw`から`events_agg_mv`にデータを投入するマテリアライズドビューを作成します。
+次に、`events_raw`から`events_agg_mv`にデータを投入するマテリアライズドビューを作成します。マテリアライズドビューは**作成後に挿入された行**のみを処理する点に注意してください（既存行には別途`INSERT INTO events_agg_mv SELECT ...`でバックフィルが必要です）。
 
 ```sql
 CREATE MATERIALIZED VIEW IF NOT EXISTS mv_events_agg
@@ -112,24 +120,24 @@ TO events_agg_mv
 AS SELECT
     toDate(event_time) AS event_date,
     event_type,
-    user_id,
     sumState(value) AS total_value,
     uniqHLL12State(user_id) AS unique_users,
     countState() AS event_count
 FROM events_raw
-GROUP BY event_date, event_type, user_id;
+GROUP BY event_date, event_type;
 ```
 
 -   `TO events_agg_mv`: ターゲットテーブルを指定します。
 -   `sumState(value)`, `uniqHLL12State(user_id)`, `countState()`: これらは集計関数の「状態」バージョンです。集計の中間状態を返し、`AggregatingMergeTree`がそれを保存します。
 
-`events_raw`にさらにデータを挿入し、マテリアライズドビューの効果を観察してみましょう。
+ビュー作成後に新しいイベントを`events_raw`へ挿入し、マテリアライズドビューの効果を確認しましょう。
 
 ```sql
 INSERT INTO events_raw (event_id, user_id, event_type, event_time, value, _version) VALUES
 ('a0000000-0000-0000-0000-000000000004', 'user1', 'page_view', '2023-10-26 10:00:15.000', 1.0, 1),
-('a0000000-0000-0000-0000-000000000005', 'user2', 'click', '2023-10-26 10:00:20.000', 0.8, 1),
-('a0000000-0000-0000-0000-000000000006', 'user1', 'page_view', '2023-10-27 11:00:00.000', 1.0, 1);
+('a0000000-0000-0000-0000-000000000005', 'user2', 'page_view', '2023-10-26 10:00:20.000', 0.8, 1),
+('a0000000-0000-0000-0000-000000000006', 'user1', 'click',     '2023-10-26 10:00:25.000', 0.5, 1),
+('a0000000-0000-0000-0000-000000000007', 'user1', 'page_view', '2023-10-27 11:00:00.000', 1.0, 1);
 ```
 
 集計テーブルをクエリします。集計を確定するために`*Merge`関数を使用していることに注目してください。
@@ -138,27 +146,23 @@ INSERT INTO events_raw (event_id, user_id, event_type, event_time, value, _versi
 SELECT
     event_date,
     event_type,
-    user_id,
     sumMerge(total_value) AS final_total_value,
     uniqHLL12Merge(unique_users) AS final_unique_users,
     countMerge(event_count) AS final_event_count
 FROM events_agg_mv
-GROUP BY event_date, event_type, user_id
-ORDER BY event_date, event_type, user_id;
+GROUP BY event_date, event_type
+ORDER BY event_date, event_type;
 ```
 
-出力：
-```
-┌─event_date─┬─event_type─┬─user_id─┬─final_total_value─┬─final_unique_users─┬─final_event_count─┐
-│ 2023-10-26 │ click      │ user1   │               0.5 │                  1 │                 1 │
-│ 2023-10-26 │ click      │ user2   │               0.8 │                  1 │                 1 │
-│ 2023-10-26 │ page_view  │ user1   │               2.2 │                  1 │                 2 │
-│ 2023-10-26 │ page_view  │ user2   │               1.0 │                  1 │                 1 │
-│ 2023-10-27 │ page_view  │ user1   │               1.0 │                  1 │                 1 │
-└────────────┴────────────┴─────────┴───────────────────┴────────────────────┴───────────────────┘
-```
+出力（`mv_events_agg`作成後に挿入された行）：
 
-集計はリアルタイムで正しく更新されます。`ReplacingMergeTree` on `events_raw`は、イベントがより高いバージョンで再送信された場合、マテリアライズドビューが更新されたイベントを処理し、その後のマージで`AggregatingMergeTree`が変更を正しく反映することを保証します。
+| event_date | event_type | final_total_value | final_unique_users | final_event_count |
+| :--- | :--- | ---: | ---: | ---: |
+| `2023-10-26` | `click` | `0.5` | `1` | `1` |
+| `2023-10-26` | `page_view` | `1.8` | `2` | `2` |
+| `2023-10-27` | `page_view` | `1.0` | `1` | `1` |
+
+> **本番環境での重要な落とし穴（ReplacingMergeTree + インクリメンタルMV）:** インクリメンタルなマテリアライズドビューは、`ReplacingMergeTree`のマージが実行される**前**に、すべての`INSERT`ブロックに対して発火します。同じイベントが`_version = 2`で再送信された場合、`sumState` / `countState`を使うマテリアライズドビューは両方のバージョンを**二重計上**してしまいます。再送や更新を含むストリームで正確な合計・件数が必要な場合は、挿入前に上流で重複排除するか、`argMaxState` / `CollapsingMergeTree`を使うか、ClickHouse 24.x以降の**Refreshable Materialized View**で`events_raw FINAL`を定期集計してください。
 
 ### 比較：通常ビュー vs. マテリアライズドビュー
 
@@ -178,7 +182,7 @@ ORDER BY event_date, event_type, user_id;
 2.  **`PRIMARY KEY`**: `AggregatingMergeTree`の場合、`PRIMARY KEY`は通常、`ORDER BY`キーのプレフィックスです。これにより、データパーツを迅速にプルーニングできます。
 3.  **`LowCardinality`データ型**: 識別可能な値の数が限られている列（例：`event_type`）には`LowCardinality(String)`を使用します。これにより、ストレージが大幅に削減され、辞書エンコーディングによりクエリパフォーマンスが向上します。
 4.  **`DateTime64` vs `DateTime`**: `DateTime64`はミリ秒単位の精度を提供し、イベントストリームにはしばしば必要です。`toDate()`または`toStartOfHour()`関数が目的の集計粒度と一致していることを確認してください。
-5.  **`FINAL`キーワード**: `AggregatingMergeTree`または`ReplacingMergeTree`をクエリする場合、`SELECT ... FROM table FINAL`はすべてのマージが完了し、完全に集計/重複排除された結果が得られることを保証します。ただし、`FINAL`はマージを強制するため遅くなる可能性があります。リアルタイムダッシュボードの場合、わずかに古いデータを許容し、`FINAL`を省略してバックグラウンドマージに頼ることもできます。重要なレポートの場合、`FINAL`が必要です。
+5.  **`FINAL`キーワード**: `ReplacingMergeTree`をクエリする際、`SELECT ... FROM table FINAL`はバックグラウンドのディスクマージを待たずにクエリ実行時のメモリ上でマージ（merge-on-read）を行い、重複排除済みの結果を返します（なお、`AggregatingMergeTree`では`*Merge()`と`GROUP BY`を使うだけで未マージの状態も結合されるため、通常`FINAL`は不要です）。`FINAL`はクエリ時のCPU・メモリ負荷を増やすため、厳密な重複排除が必要な箇所に限定し、適切なパーティショニングを併用してください。
 6.  **`index_granularity`**: この設定（デフォルト8192）は、インデックス作成用のデータブロック内の行数を決定します。調整することでパフォーマンスに影響を与える可能性がありますが、デフォルトで十分な場合が多いです。
 7.  **ハードウェア**: ClickHouseのパフォーマンスには、十分なRAM、高速NVMe SSD、CPUコアが不可欠です。
 8.  **分散テーブル**: 非常に大規模なデータセットの場合、`AggregatingMergeTree`の上に`Distributed`テーブルを使用して水平にスケーリングします。
@@ -192,7 +196,7 @@ ORDER BY event_date, event_type, user_id;
         *   MV `SELECT`クエリを簡素化します。
         *   効率的なMV処理のために、`events_raw`に適切な`ORDER BY`と`PRIMARY KEY`があることを確認します。
         *   ClickHouseのリソース（CPU、RAM、IO）をスケールアップします。
-        *   非同期マテリアライズドビューの使用を検討します（`TO target_table`を省略し、MVに独自の`.`テーブルを作成させ、その後別のプロセスまたは別のMVを介して`.`テーブルから`AggregatingMergeTree`テーブルに挿入します）。これにより、取り込みと集計が分離されますが、複雑さが増します。ほとんどの場合、同期MVはシンプルさとリアルタイム保証のために推奨されます。
+        *   重い集計をホットな取り込みパスから分離するには、`async_insert`、`Kafka`エンジンキュー、またはClickHouse 24.x以降の**Refreshable Materialized View**（毎回の`INSERT`をブロックせず定期実行）を使用します。（注: `TO target_table`を省略しても暗黙の`.inner_id.*`テーブルが作成されるだけで、`INSERT`時は依然として同期実行されます。）
 
 2.  **`ReplacingMergeTree`が重複排除しない**:
     *   **症状**: `OPTIMIZE TABLE FINAL`後も重複する`event_id`が残る。
@@ -253,16 +257,15 @@ ALTER TABLE events_agg_mv MODIFY TTL event_date + INTERVAL 365 DAY;
       "explanation": "この文脈で`ReplacingMergeTree`が解決する核となる問題は重複排除です。`MergeTree`は追記専用のエンジンであり、重複を含むすべての受信イベントを保存するため、ストレージの肥大化、そしてより重要なことに、ダウンストリームで処理されない場合、不正確な分析結果につながります。`ReplacingMergeTree`は、特に`_version`カラムを使用することで、同一の`ORDER BY`キーに対して、マージ中に最新の（最も高いバージョン）レコードのみが保持されることを保証し、順不同またはリプレイされたイベントにとって不可欠な冪等な取り込みを提供します。他の選択肢は不正確です。`MergeTree`は同等の書き込みレイテンシを持つことができ、`ORDER BY`をサポートし、`DateTime64`をサポートし、パーティション分割は両方に適用可能な別の概念です。"
     },
     {
-      "question": "提供されたClickHouseアーキテクチャでは、`ReplacingMergeTree`エンジンが`ORDER BY (event_id, event_time)`と`PRIMARY KEY (event_id)`で構成されています。`event_id='X'`と`event_time='T1'`を持つイベントが到着し、続いて`event_id='X'`と`event_time='T2'`（T2 > T1）を持つ別のイベントが到着したが、両方とも同じ`_version`値を持つ場合、'X'に対する他のイベントがないと仮定して、`FINAL OPTIMIZE`操作後の`events_raw`テーブルの状態はどうなりますか？",
+      "question": "`events_raw`テーブルでは、`ReplacingMergeTree(_version)`が`ORDER BY (event_id, event_time)`と`PRIMARY KEY (event_id)`で構成されています。`event_id='X'`、`event_time='T1'`のイベントが到着し、続いて同じ`_version`で`event_id='X'`、`event_time='T2'`（T2 > T1）のイベントが到着した場合、`OPTIMIZE TABLE events_raw FINAL`の後にどうなりますか？",
       "options": [
-        "`ReplacingMergeTree`は`PRIMARY KEY`に基づいてのみ重複排除を行うため、両方のイベントが保持される。",
         "最初に到着したため、`event_time='T1'`を持つイベントのみが保持される。",
         "`event_time`が後であるため、`event_time='T2'`を持つイベントのみが保持される。",
-        "`_version`カラムが同一であり、`ReplacingMergeTree`の同一`ORDER BY`キーに対するタイブレークルールがバージョン差がないと未定義であるため、いずれかのイベントが任意に選択され保持される。",
-        "`ReplacingMergeTree`は、`ORDER BY`キーが異なる場合でも、置換をトリガーするために異なる`_version`を必要とするため、両方のイベントが保持される。"
+        "`ReplacingMergeTree`は`PRIMARY KEY`だけでなく完全な`ORDER BY`キー`(event_id, event_time)`で重複排除するため、`(X, T1)`と`(X, T2)`は別キーとみなされ、両方のイベントが保持される。",
+        "`_version`が同じため、いずれか1件がランダムに選ばれる。"
       ],
-      "correctAnswer": 3,
-      "explanation": "`ReplacingMergeTree`エンジンは、`ORDER BY`キーを使用して「重複」行を識別します。`_version`が指定されている場合、特定の`ORDER BY`キーに対して最大の`_version`を持つ行が保持されます。`_version`が省略されているか、同じ`ORDER BY`キーを持つ行で同一である場合、`ReplacingMergeTree`は挿入順序で最後の行を保持します（これは通常、`ORDER BY`キーの最後のカラムがバージョンカラムでない場合に最大値を持つ行、またはマージ中に最後に遭遇した行です）。この特定のケースでは、`ORDER BY`キーは`(event_id, event_time)`です。`event_id`が同じであるため、エンジンは`event_time`を比較します。`T2 > T1`であるため、`event_time='T2'`を持つイベントがソート順で「後」と見なされ、したがって保持され、`T1`イベントを効果的に置き換えます。これは`_version`値が同一であっても同様です。`_version`カラムは、`ORDER BY`キー全体が同一であるものの、特定のバージョンを選択したい場合に主に使用されます。"
+      "correctAnswer": 2,
+      "explanation": "`ReplacingMergeTree`は`PRIMARY KEY`プレフィックスではなく、ソートキー（`ORDER BY`タプル全体）が完全一致する行のみを重複として排除します。`ORDER BY`が`(event_id, event_time)`の場合、`(X, T1)`と`(X, T2)`は異なるキーと扱われ、両方とも保持されます。タイムスタンプが変わっても`event_id`単位で重複排除したい場合は、`ORDER BY`を`(event_id)`にする必要があります。"
     }
   ]
 } />
@@ -271,7 +274,7 @@ ALTER TABLE events_agg_mv MODIFY TTL event_date + INTERVAL 365 DAY;
 ## よくある質問
 
 1.  **マテリアライズドビューは作成後に変更できますか？**
-    いいえ、マテリアライズドビューは直接変更できません。`DROP`して再度`CREATE`する必要があります。そのため、MVを慎重に設計することが重要です。ターゲットテーブルのスキーマが変更された場合も、MVを削除して再作成する必要があります。
+    近年のClickHouseでは、ターゲットテーブルのスキーマが一致していれば`ALTER TABLE mv MODIFY QUERY SELECT ...`でクエリ定義を直接変更できます。ただし、履歴データのバックフィルやターゲットスキーマの大幅な変更が必要な場合は、新しいターゲットテーブルとMVを作成してアトミックに切り替える方法が依然として最も安全です。
 
 2.  **マテリアライズドビューのソーステーブルからデータが削除された場合、どうなりますか？**
     マテリアライズドビューは`INSERT`操作にのみ反応します。ソーステーブルでの`DELETE`または`UPDATE`操作は、マテリアライズドビューのターゲットテーブルに自動的に伝播*しません*。削除を処理する必要がある場合は、通常、「ソフト削除」メカニズム（例：`is_deleted`フラグ）を実装してクエリでフィルタリングするか、より複雑な`CollapsingMergeTree`または`VersionedCollapsingMergeTree`設定を使用します。

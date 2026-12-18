@@ -2,7 +2,7 @@
 title: 'High-Throughput Linux I/O in Rust: io_uring, Tokio & Zero-Copy Networking'
 images: ['/static/images/rust-tokio-io-uring-high-throughput-networking.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["rust", "linux", "systems", "performance", "networking"]
 category: Tech
 draft: false
@@ -53,83 +53,68 @@ Add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tokio-uring = { version = "0.6", features = ["net", "fs"] }
-bytes = "1.4"
+tokio-uring = "0.5"
 log = "0.4"
 env_logger = "0.10"
 ```
 
-The `net` feature enables `TcpStream`, `UdpSocket`, etc., while `fs` enables file I/O.
+Networking (`tokio_uring::net`) and file I/O (`tokio_uring::fs`) primitives are enabled by default in `tokio-uring` 0.5 without extra feature flags.
 
 ### Basic `tokio-uring` TCP Echo Server
 
-This example demonstrates a simple TCP echo server using `tokio-uring`. Note the `tokio_uring::start()` macro, which initializes the `io_uring` runtime.
+This example demonstrates a simple TCP echo server using `tokio-uring`. Note the `tokio_uring::start()` function, which initializes the single-threaded `io_uring` runtime.
 
 ```rust
 use tokio_uring::net::{TcpListener, TcpStream};
-use tokio_uring::buf::IoBuf;
-use bytes::{BytesMut, BufMut};
 use log::{info, error};
 
 const BUFFER_SIZE: usize = 4096;
 
-#[tokio_uring::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-    let addr = "127.0.0.1:8080";
-    let listener = TcpListener::bind(addr).await?;
-    info!("Listening on {}", addr);
+    tokio_uring::start(async {
+        let addr = "127.0.0.1:8080".parse()?;
+        let listener = TcpListener::bind(addr)?;
+        info!("Listening on {}", addr);
 
-    loop {
-        match listener.accept().await {
-            Ok((socket, peer_addr)) => {
-                info!("Accepted connection from {}", peer_addr);
-                tokio_uring::spawn(async move {
-                    if let Err(e) = handle_connection(socket).await {
-                        error!("Error handling connection from {}: {}", peer_addr, e);
-                    }
-                });
-            }
-            Err(e) => {
-                error!("Error accepting connection: {}", e);
+        loop {
+            match listener.accept().await {
+                Ok((socket, peer_addr)) => {
+                    info!("Accepted connection from {}", peer_addr);
+                    tokio_uring::spawn(async move {
+                        if let Err(e) = handle_connection(socket).await {
+                            error!("Error handling connection from {}: {}", peer_addr, e);
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("Error accepting connection: {}", e);
+                }
             }
         }
-    }
+    })
 }
 
-async fn handle_connection(mut socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
-    let mut buf = BytesMut::with_capacity(BUFFER_SIZE);
+async fn handle_connection(socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = vec![0u8; BUFFER_SIZE];
     loop {
-        // Prepare a buffer for receiving data.
-        // `bytes::BytesMut` implements `IoBuf`, making it suitable for `tokio-uring`.
-        let (res, filled_buf) = socket.recv(buf.split_off(0).limit(BUFFER_SIZE)).await;
+        // Ownership of `buf` moves into the kernel and is returned on completion.
+        let (res, read_buf) = socket.read(buf).await;
         let bytes_read = res?;
 
         if bytes_read == 0 {
             info!("Client disconnected.");
-            break; // Client disconnected
-        }
-
-        // Advance the buffer to reflect the bytes read.
-        // `filled_buf` is the original buffer, but its `IoBuf` trait implementation
-        // ensures it's correctly sliced for the `recv` operation.
-        // We need to manually advance the `BytesMut` to reflect the data.
-        buf.unsplit(filled_buf);
-        buf.advance_mut(bytes_read);
-
-        info!("Received {} bytes: {:?}", bytes_read, &buf[..bytes_read]);
-
-        // Send the received data back.
-        // `send` takes an `IoBuf` and returns the buffer back after completion.
-        let (res, _) = socket.send(buf.split_to(bytes_read)).await;
-        let bytes_written = res?;
-
-        info!("Sent {} bytes.", bytes_written);
-
-        if bytes_written == 0 {
-            info!("Failed to send data, client likely disconnected.");
             break;
         }
+
+        info!("Received {} bytes: {:?}", bytes_read, &read_buf[..bytes_read]);
+
+        let (res, slice) = socket.write_all(read_buf.slice(..bytes_read)).await;
+        res?;
+        info!("Sent {} bytes.", bytes_read);
+
+        // Reclaim the full backing buffer for the next read iteration.
+        buf = slice.into_inner();
     }
     Ok(())
 }
@@ -139,7 +124,7 @@ To test this, you can use `netcat`: `nc 127.0.0.1 8080`. Type some text and pres
 
 ## Zero-Copy Networking with `MSG_ZEROCOPY`
 
-The true power of `io_uring` for networking lies in its ability to perform zero-copy operations. This is achieved using the `IORING_OP_SENDMSG` operation with the `MSG_ZEROCOPY` flag. When this flag is set, the kernel maps the user-space buffer directly into its own memory space for transmission, avoiding the traditional `copy_from_user` syscall. The application is notified via a `CQE` when the buffer is safe to reuse (i.e., the data has been transmitted or queued for transmission).
+The true power of `io_uring` for networking lies in its ability to perform zero-copy operations. This is achieved using `IORING_OP_SEND_ZC` (Linux 6.0+), which maps the user-space buffer directly for transmission instead of copying it into kernel memory. Unlike regular operations, it emits two CQEs: one for the send result and a second notification CQE (`IORING_CQE_F_NOTIF`) confirming that the buffer is safe to reuse.
 
 `tokio-uring` exposes this functionality through its `send_zc` method on `TcpStream`.
 
@@ -149,45 +134,42 @@ This example demonstrates a server that receives data and then sends a fixed res
 
 ```rust
 use tokio_uring::net::{TcpListener, TcpStream};
-use tokio_uring::buf::IoBuf;
-use bytes::{BytesMut, BufMut};
 use log::{info, error};
-use std::sync::Arc;
 
 const BUFFER_SIZE: usize = 4096;
-const RESPONSE_DATA: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nHello, World!";
+const RESPONSE_DATA: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHello, World!";
 
-#[tokio_uring::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-    let addr = "127.0.0.1:8080";
-    let listener = TcpListener::bind(addr).await?;
-    info!("Listening on {}", addr);
+    tokio_uring::start(async {
+        let addr = "127.0.0.1:8080".parse()?;
+        let listener = TcpListener::bind(addr)?;
+        info!("Listening on {}", addr);
 
-    loop {
-        match listener.accept().await {
-            Ok((socket, peer_addr)) => {
-                info!("Accepted connection from {}", peer_addr);
-                tokio_uring::spawn(async move {
-                    if let Err(e) = handle_zero_copy_connection(socket).await {
-                        error!("Error handling zero-copy connection from {}: {}", peer_addr, e);
-                    }
-                });
-            }
-            Err(e) => {
-                error!("Error accepting connection: {}", e);
+        loop {
+            match listener.accept().await {
+                Ok((socket, peer_addr)) => {
+                    info!("Accepted connection from {}", peer_addr);
+                    tokio_uring::spawn(async move {
+                        if let Err(e) = handle_zero_copy_connection(socket).await {
+                            error!("Error handling zero-copy connection from {}: {}", peer_addr, e);
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("Error accepting connection: {}", e);
+                }
             }
         }
-    }
+    })
 }
 
-async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
-    let mut recv_buf = BytesMut::with_capacity(BUFFER_SIZE);
-    let send_buf = Arc::new(BytesMut::from(RESPONSE_DATA)); // Use Arc for shared buffer for zero-copy send
+async fn handle_zero_copy_connection(socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let mut recv_buf = vec![0u8; BUFFER_SIZE];
+    let mut send_buf = RESPONSE_DATA.to_vec();
 
     loop {
-        // Receive data (standard copy, as MSG_ZEROCOPY is for send)
-        let (res, filled_buf) = socket.recv(recv_buf.split_off(0).limit(BUFFER_SIZE)).await;
+        let (res, read_buf) = socket.read(recv_buf).await;
         let bytes_read = res?;
 
         if bytes_read == 0 {
@@ -195,16 +177,12 @@ async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dy
             break;
         }
 
-        recv_buf.unsplit(filled_buf);
-        recv_buf.advance_mut(bytes_read);
-
         info!("Received {} bytes from client.", bytes_read);
 
-        // Perform zero-copy send
-        // `send_zc` returns a future that completes when the kernel is done with the buffer.
-        // The buffer is returned, allowing reuse.
-        let (res, returned_buf) = socket.send_zc(send_buf.clone().slice(..)).await;
+        // `send_zc` returns only after the kernel emits the buffer-reuse notification CQE.
+        let (res, returned_buf) = socket.send_zc(send_buf).await;
         let bytes_written = res?;
+        send_buf = returned_buf;
 
         info!("Zero-copy sent {} bytes.", bytes_written);
 
@@ -213,8 +191,7 @@ async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dy
             break;
         }
 
-        // Clear the receive buffer for the next read
-        recv_buf.clear();
+        recv_buf = read_buf;
     }
     Ok(())
 }
@@ -225,7 +202,7 @@ To test this, you can use `curl`: `curl http://127.0.0.1:8080`. You should recei
 ### Important Considerations for Zero-Copy
 
 *   **Buffer Lifetime**: The buffer passed to `send_zc` must remain valid and unchanged until the `send_zc` future completes. `tokio-uring` handles this by returning the buffer, ensuring it's not dropped prematurely. For shared, static data, `Arc<BytesMut>` or `Arc<[u8]>` is suitable.
-*   **Kernel Support**: `MSG_ZEROCOPY` requires Linux kernel 5.2 or newer.
+*   **Kernel Support**: `IORING_OP_SEND_ZC` (`send_zc`) requires Linux kernel 6.0 or newer (traditional `sendmsg` with `MSG_ZEROCOPY` dates back to 4.14).
 *   **Error Handling**: If `MSG_ZEROCOPY` fails (e.g., due to insufficient kernel memory or older kernel), `send_zc` will return an error. A fallback to standard `send` might be necessary in production environments.
 *   **Buffer Registration**: For maximum performance, especially with repeated sends of the same data, consider registering buffers with `io_uring` using `IORING_REGISTER_BUFFERS`. `tokio-uring` provides `tokio_uring::buf::BoundedBuf` and `tokio_uring::buf::FixedBuf` for this.
 
@@ -281,8 +258,8 @@ With `io_uring` and zero-copy, for a server sending frequent, identical messages
     *   **Fix**: Increase `ulimit -n` for the user running the application. For systemd services, set `LimitNOFILE` in the service unit file.
 3.  **`MSG_ZEROCOPY` Failures**:
     *   **Symptom**: `send_zc` returns `EOPNOTSUPP` or other errors.
-    *   **Cause**: Kernel version < 5.2, or specific network driver limitations.
-    *   **Fix**: Upgrade kernel. Implement a fallback to `TcpStream::send` if `send_zc` fails.
+    *   **Cause**: Kernel version < 6.0 (for `IORING_OP_SEND_ZC`), or specific network driver limitations.
+    *   **Fix**: Upgrade kernel. Implement a fallback to `TcpStream::write` if `send_zc` fails.
 4.  **Buffer Management Issues with Zero-Copy**:
     *   **Symptom**: Data corruption, use-after-free errors, or unexpected behavior.
     *   **Cause**: Reusing or modifying a buffer before `send_zc` completes and returns it.
@@ -338,15 +315,15 @@ With `io_uring` and zero-copy, for a server sending frequent, identical messages
 ## Frequently Asked Questions
 
 1.  **Can I use `tokio-uring` with existing `tokio` code?**
-    Yes, `tokio-uring` provides a `tokio`-compatible runtime. You can use `tokio_uring::spawn` to run `io_uring`-backed futures alongside regular `tokio::spawn` futures, though it's generally recommended to keep `io_uring` specific I/O on the `tokio-uring` runtime for optimal performance.
+    Yes, `tokio-uring` wraps a single-threaded (`current_thread`) `tokio` runtime. You can run regular `tokio` timers, channels, and compatible libraries inside `tokio_uring::start`, and use `tokio_uring::spawn` to spawn `!Send` `io_uring`-backed futures on that thread.
 2.  **What are the main benefits of `io_uring` over `epoll` for networking?**
     The primary benefits are reduced syscall overhead through batching, and the ability to perform zero-copy data transfers between user space and the kernel. This leads to lower CPU utilization, higher throughput, and lower latency, especially for high-volume I/O operations.
 3.  **Is `io_uring` always faster than `epoll`?**
     Not always. For low-concurrency, low-throughput applications, the overhead of setting up `io_uring` might outweigh its benefits. `io_uring` shines in scenarios with high concurrency, high I/O volume, or when zero-copy is critical. It also requires a modern Linux kernel.
 4.  **How does `tokio-uring` handle buffer management for zero-copy?**
-    `tokio-uring`'s `send_zc` method takes an `IoBuf` (like `BytesMut` or `Arc<[u8]>`) and returns it once the kernel has finished with the buffer. This ensures the buffer's lifetime is correctly managed, preventing use-after-free issues. For static data, `Arc` is used to share ownership.
-5.  **What are the kernel requirements for `io_uring` and `MSG_ZEROCOPY`?**
-    `io_uring` requires Linux kernel 5.1 or newer. `MSG_ZEROCOPY` specifically requires Linux kernel 5.2 or newer. For production, kernel 5.10 (LTS) or a recent 6.x kernel is recommended for stability and feature completeness.
+    `tokio-uring`'s `send_zc` method takes an `IoBuf` (like `Vec<u8>`, `Bytes`, or `Arc<[u8]>`) and returns it once the kernel emits the notification CQE confirming it is safe to reuse. This ensures the buffer's lifetime is correctly managed, preventing use-after-free issues.
+5.  **What are the kernel requirements for `io_uring` and `send_zc`?**
+    `io_uring` requires Linux kernel 5.1 or newer. `IORING_OP_SEND_ZC` (`send_zc`) requires Linux kernel 6.0 or newer. For production, a recent 6.x LTS kernel is recommended for stability and feature completeness.
 
 ## Key Takeaways & Best Practices
 `io_uring` represents a significant advancement in Linux asynchronous I/O, offering unparalleled performance for high-throughput applications. Rust, with its strong type system and performance characteristics, is an ideal language to leverage `io_uring`'s capabilities. The `tokio-uring` crate provides a robust and ergonomic way to integrate `io_uring` into `tokio`-based applications, enabling developers to build highly efficient network services with features like zero-copy data transfer. While the learning curve for `io_uring` can be steeper than traditional `epoll`, the performance gains for demanding workloads are substantial and warrant the investment.

@@ -2,7 +2,7 @@
 title: 'Distributed Locking in Distributed Systems: Redlock, PostgreSQL Advisory Locks & etcd Leases'
 images: ['/static/images/distributed-locking-patterns-redis-postgres-etcd.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["distributed-systems", "redis", "postgresql", "backend", "architecture"]
 category: Tech
 draft: false
@@ -95,10 +95,10 @@ class RedlockClient {
 
       const acquirePromises = this.redisClients.map(async (client) => {
         try {
-          // SET key value NX PX ttlMs
+          // SET key value PX ttlMs NX
+          // PX: Set the specified expire time in milliseconds.
           // NX: Only set if the key does not already exist.
-          // PX: Set the specified expire time, in milliseconds.
-          const result = await client.set(lockKey, value, 'NX', 'PX', ttlMs);
+          const result = await client.set(lockKey, value, 'PX', ttlMs, 'NX');
           return result === 'OK';
         } catch (error) {
           console.error(`Redis client error during acquire: ${error}`);
@@ -110,7 +110,8 @@ class RedlockClient {
       acquiredCount = results.filter(Boolean).length;
 
       const elapsedTime = Date.now() - startTime;
-      const isValid = elapsedTime < ttlMs;
+      const clockDriftMs = Math.ceil(ttlMs * 0.01) + 2;
+      const isValid = elapsedTime + clockDriftMs < ttlMs;
 
       if (acquiredCount >= this.quorum && isValid) {
         console.log(`Lock '${lockKey}' acquired by '${value}' on ${acquiredCount} instances.`);
@@ -249,20 +250,19 @@ class PgAdvisoryLock {
         const res = await client.query('SELECT pg_try_advisory_xact_lock($1)', [lockId]);
         lockAcquired = res.rows[0].pg_try_advisory_xact_lock;
       } else {
-        // Blocking attempt with timeout
-        // pg_advisory_xact_lock will block until acquired or connection reset.
-        // We simulate a timeout by running it in a separate promise and racing.
-        const acquirePromise = client.query('SELECT pg_advisory_xact_lock($1)', [lockId]);
-        const timeoutPromise = new Promise<void>(resolve => setTimeout(() => resolve(), timeoutMs));
-
-        await Promise.race([acquirePromise, timeoutPromise]);
-        // If acquirePromise resolved, lockAcquired is true. If timeoutPromise resolved first, it's false.
-        // This is a simplification; a more robust solution might involve a separate connection for the timeout check.
-        // For pg_advisory_xact_lock, it either succeeds or blocks indefinitely.
-        // pg_try_advisory_xact_lock is generally preferred for non-blocking or explicit retry logic.
-        // For a true blocking with timeout, one might need a loop with pg_try_advisory_xact_lock.
-        const res = await client.query('SELECT pg_try_advisory_xact_lock($1)', [lockId]); // Re-check after potential block
-        lockAcquired = res.rows[0].pg_try_advisory_xact_lock;
+        // Blocking attempt with a server-side lock_timeout (avoids client-side Promise.race leaks)
+        await client.query("SELECT set_config('lock_timeout', $1, true)", [`${timeoutMs}ms`]);
+        try {
+          await client.query('SELECT pg_advisory_xact_lock($1)', [lockId]);
+          lockAcquired = true;
+        } catch (err: any) {
+          if (err?.code === '55P03') {
+            // 55P03 = lock_not_available (timed out waiting for lock)
+            lockAcquired = false;
+          } else {
+            throw err;
+          }
+        }
       }
 
       if (lockAcquired) {
@@ -305,12 +305,12 @@ class PgAdvisoryLock {
 
   /**
    * Acquires a session-level advisory lock.
-   * The lock persists until explicitly released or the session ends.
-   * @returns true if lock is acquired, false otherwise.
+   * The lock persists until explicitly released on the SAME connection or the session ends.
+   * @returns The PoolClient holding the lock if acquired, otherwise null.
    */
-  public async acquireSessionLock(options: AdvisoryLockOptions): Promise<boolean> {
+  public async acquireSessionLock(options: AdvisoryLockOptions): Promise<PoolClient | null> {
     const { lockId, timeoutMs = 0 } = options;
-    const client = await this.pool.connect(); // New client for session lock
+    const client = await this.pool.connect();
 
     try {
       let lockAcquired = false;
@@ -318,9 +318,6 @@ class PgAdvisoryLock {
         const res = await client.query('SELECT pg_try_advisory_lock($1)', [lockId]);
         lockAcquired = res.rows[0].pg_try_advisory_lock;
       } else {
-        // For session locks, pg_advisory_lock blocks.
-        // A timeout would require a separate mechanism or loop with pg_try_advisory_lock.
-        // For simplicity, we'll use pg_try_advisory_lock with retries for timeout simulation.
         const startTime = Date.now();
         while (Date.now() - startTime < timeoutMs) {
           const res = await client.query('SELECT pg_try_advisory_lock($1)', [lockId]);
@@ -328,20 +325,17 @@ class PgAdvisoryLock {
             lockAcquired = true;
             break;
           }
-          await new Promise(resolve => setTimeout(resolve, 50)); // Small delay before retry
+          await new Promise(resolve => setTimeout(resolve, 50));
         }
       }
 
       if (lockAcquired) {
         console.log(`Session lock ${lockId} acquired.`);
-        // Store the client if you need to explicitly release it later
-        // For this example, we'll just return true and assume the caller manages the client.
-        // In a real app, you'd likely keep a map of lockId -> client.
-        return true;
+        return client; // Caller MUST pass this exact client to releaseSessionLock
       } else {
-        client.release(); // Release client if lock not acquired
+        client.release();
         console.warn(`Failed to acquire session lock ${lockId}.`);
-        return false;
+        return null;
       }
     } catch (error) {
       client.release();
@@ -399,31 +393,28 @@ async function runPgAdvisoryLockExample() {
   console.log('\n--- Session-level lock ---');
   let sessionClient: PoolClient | null = null;
   try {
-    sessionClient = await pgLock.pool.connect(); // Get a client for the session lock
-    const acquired = await pgLock.acquireSessionLock({ lockId: lockId + 1, timeoutMs: 100 }); // Use a different lock ID
+    sessionClient = await pgLock.acquireSessionLock({ lockId: lockId + 1, timeoutMs: 100 });
 
-    if (acquired) {
+    if (sessionClient) {
       console.log('Client 1 acquired session lock. Performing operations...');
-      // Simulate work
       await new Promise(resolve => setTimeout(resolve, 1500));
 
-      // Attempt to acquire the same session lock from another client (should fail)
+      // Attempt to acquire the same session lock on another connection (should fail)
       console.log('Client 2 attempting to acquire the same session lock...');
-      const client2 = await pgLock.pool.connect();
-      const acquired2 = await pgLock.acquireSessionLock({ lockId: lockId + 1, timeoutMs: 100 });
-      if (!acquired2) {
+      const client2 = await pgLock.acquireSessionLock({ lockId: lockId + 1, timeoutMs: 100 });
+      if (!client2) {
         console.log('Client 2 correctly failed to acquire the session lock.');
+      } else {
+        await pgLock.releaseSessionLock(lockId + 1, client2);
       }
-      client2.release(); // Release client2 connection
 
       await pgLock.releaseSessionLock(lockId + 1, sessionClient);
     } else {
       console.log('Client 1 failed to acquire session lock.');
-      if (sessionClient) sessionClient.release();
     }
   } catch (error) {
     console.error('Session example error:', error);
-    if (sessionClient) sessionClient.release();
+    if (sessionClient) await pgLock.releaseSessionLock(lockId + 1, sessionClient);
   }
 
   await pgLock.disconnect();
@@ -453,13 +444,19 @@ An etcd lease is a time-to-live (TTL) mechanism associated with keys. When a key
 etcd also provides **revision numbers** which can serve as natural fencing tokens. When a key is created, it gets a revision number. Subsequent modifications or deletions increment this revision. A client can acquire a lock, get its revision, and then pass this revision to the shared resource. The resource can then verify that the operation is being performed by the current lock holder by checking the revision.
 
 ```typescript
-import { Etcd3, IOptions } from 'etcd3';
+import { Etcd3, IOptions, Lease } from 'etcd3';
 
 interface EtcdLockOptions {
   lockKey: string;
   ttlSeconds: number; // Lease time-to-live in seconds
   retryDelayMs?: number;
   maxRetries?: number;
+}
+
+interface EtcdLockHandle {
+  lease: Lease;
+  leaseId: string;
+  fencingToken: bigint; // Monotonic etcd revision
 }
 
 class EtcdDistributedLock {
@@ -470,63 +467,46 @@ class EtcdDistributedLock {
   }
 
   /**
-   * Acquires a distributed lock using etcd leases and compare-and-swap.
-   * Returns the lease ID and the revision number (fencing token) if successful.
+   * Acquires a distributed lock using etcd leases and an atomic compare-and-swap transaction.
+   * Returns the active Lease handle and etcd revision (fencing token) if successful.
    */
-  public async acquireLock(options: EtcdLockOptions): Promise<{ leaseId: string; revision: number } | null> {
+  public async acquireLock(options: EtcdLockOptions): Promise<EtcdLockHandle | null> {
     const { lockKey, ttlSeconds, retryDelayMs = 100, maxRetries = 10 } = options;
-    const clientValue = Math.random().toString(36).substring(2, 15); // Unique client identifier
+    const clientValue = Math.random().toString(36).substring(2, 15);
 
     let retries = 0;
     while (retries < maxRetries) {
+      let lease: Lease | null = null;
       try {
-        // 1. Create a lease
-        const lease = this.etcd.lease(ttlSeconds);
-        const leaseId = lease.id;
+        // 1. Grant a lease (auto-starts keep-alive in etcd3)
+        lease = this.etcd.lease(ttlSeconds);
+        const leaseId = await lease.grant();
 
-        // 2. Attempt to acquire the lock using a transaction (compare-and-swap)
-        // Ensure the key does not exist, then create it with our value and lease.
-        const transactionResult = await this.etcd.txn()
-          .if(this.etcd.op(lockKey).not.exists())
-          .then(this.etcd.op(lockKey).put(clientValue).withLease(leaseId))
+        // 2. Atomic CAS: succeed only if CreateRevision == 0 (key does not exist)
+        const txnResult = await this.etcd
+          .if(lockKey, 'Create', '==', 0)
+          .then(this.etcd.put(lockKey).value(clientValue).lease(leaseId))
           .commit();
 
-        if (transactionResult.succeeded) {
-          // Lock acquired. Start keep-alive.
-          lease.on('lost', () => {
-            console.error(`Lease ${leaseId} for lock ${lockKey} lost!`);
-            // In a real application, this would trigger recovery or error handling.
-          });
-          lease.on('expired', () => {
-            console.warn(`Lease ${leaseId} for lock ${lockKey} expired!`);
-          });
-          lease.on('keepalive established', () => {
-            // console.log(`Keep-alive established for lease ${leaseId}`);
-          });
-          lease.on('keepalive error', (err) => {
-            console.error(`Keep-alive error for lease ${leaseId}: ${err}`);
+        if (txnResult.succeeded) {
+          lease.on('lost', (err) => {
+            console.error(`Lease ${leaseId} for lock ${lockKey} lost:`, err);
           });
 
-          // Get the revision number for fencing
-          const getResult = await this.etcd.get(lockKey).string();
-          if (getResult) {
-            const revision = getResult.modRevision;
-            console.log(`Lock '${lockKey}' acquired by client '${clientValue}' with lease ${leaseId}, revision ${revision}`);
-            return { leaseId, revision };
-          } else {
-            // This should ideally not happen if transaction succeeded, but defensive check.
-            console.error(`Failed to get revision for lock ${lockKey} after acquiring.`);
-            await this.releaseLock(lockKey, leaseId); // Clean up
-            return null;
-          }
+          // Use the Raft commit revision from the transaction response as a monotonic fencing token
+          const fencingToken = BigInt(txnResult.header.revision);
+          console.log(`Lock '${lockKey}' acquired with lease ${leaseId}, fencing token ${fencingToken}`);
+          return { lease, leaseId, fencingToken };
         } else {
-          // Lock already held by another client
           console.warn(`Lock '${lockKey}' already held. Retrying...`);
-          await lease.revoke(); // Revoke our unused lease
+          await lease.revoke();
           retries++;
           await new Promise(resolve => setTimeout(resolve, retryDelayMs));
         }
       } catch (error) {
+        if (lease) {
+          await lease.revoke().catch(() => {});
+        }
         console.error(`Error acquiring lock '${lockKey}': ${error}`);
         retries++;
         await new Promise(resolve => setTimeout(resolve, retryDelayMs));
@@ -538,91 +518,46 @@ class EtcdDistributedLock {
   }
 
   /**
-   * Releases a distributed lock by revoking its lease.
-   * This will automatically delete the associated key.
+   * Releases a distributed lock by revoking its lease, atomically deleting attached keys.
    */
-  public async releaseLock(lockKey: string, leaseId: string): Promise<void> {
+  public async releaseLock(lockKey: string, handle: EtcdLockHandle): Promise<void> {
     try {
-      // Revoking the lease automatically deletes all keys associated with it.
-      await this.etcd.lease.revoke(leaseId);
-      console.log(`Lock '${lockKey}' with lease ${leaseId} released.`);
+      await handle.lease.revoke();
+      console.log(`Lock '${lockKey}' with lease ${handle.leaseId} released.`);
     } catch (error) {
-      console.error(`Error releasing lock '${lockKey}' with lease ${leaseId}: ${error}`);
-    }
-  }
-
-  /**
-   * Verifies the fencing token (revision) for an operation.
-   * The resource being protected should call this before performing an operation.
-   */
-  public async verifyFencingToken(lockKey: string, expectedRevision: number): Promise<boolean> {
-    try {
-      const getResult = await this.etcd.get(lockKey).string();
-      if (!getResult) {
-        console.warn(`Fencing check failed: Lock key '${lockKey}' does not exist.`);
-        return false;
-      }
-      if (getResult.modRevision !== expectedRevision) {
-        console.warn(`Fencing check failed: Expected revision ${expectedRevision}, got ${getResult.modRevision}.`);
-        return false;
-      }
-      return true;
-    } catch (error) {
-      console.error(`Error during fencing token verification for '${lockKey}': ${error}`);
-      return false;
+      console.error(`Error releasing lock '${lockKey}' with lease ${handle.leaseId}: ${error}`);
     }
   }
 
   public async disconnect(): Promise<void> {
-    await this.etcd.close();
+    this.etcd.close();
   }
 }
 
 // Example Usage (requires running etcd)
 async function runEtcdLockExample() {
-  const etcdHosts = ['localhost:2379']; // Or an array of hosts for a cluster
-  const etcdLock = new EtcdDistributedLock(etcdHosts);
-
+  const etcdLock = new EtcdDistributedLock(['localhost:2379']);
   const lockKey = '/app/resource/processor_lock';
-  const ttlSeconds = 5; // Lease expires in 5 seconds if not kept alive
 
-  console.log('Attempting to acquire lock 1...');
-  const lockInfo1 = await etcdLock.acquireLock({ lockKey, ttlSeconds });
-
-  if (lockInfo1) {
-    console.log(`Client 1 acquired lock with lease ${lockInfo1.leaseId}, revision ${lockInfo1.revision}.`);
-    // Simulate critical operation with fencing check
-    const isFenced = await etcdLock.verifyFencingToken(lockKey, lockInfo1.revision);
-    if (isFenced) {
-      console.log('Fencing token verified. Performing critical operation...');
-      await new Promise(resolve => setTimeout(resolve, 3000)); // Simulate work
-      console.log('Client 1 finished critical operation. Releasing lock...');
-      await etcdLock.releaseLock(lockKey, lockInfo1.leaseId);
-    } else {
-      console.error('Fencing check failed for client 1. Aborting operation.');
-      await etcdLock.releaseLock(lockKey, lockInfo1.leaseId); // Ensure release
+  const handle = await etcdLock.acquireLock({ lockKey, ttlSeconds: 5 });
+  if (handle) {
+    try {
+      // IMPORTANT: Pass handle.fencingToken to the downstream storage system so IT enforces
+      // monotonicity atomically (e.g., UPDATE accounts SET ..., last_token = $1 WHERE last_token < $1).
+      // Checking the token on the client side before writing still leaves a TOCTOU race if the client pauses.
+      console.log(`Running guarded write with fencing token ${handle.fencingToken}...`);
+      await new Promise(resolve => setTimeout(resolve, 1000));
+    } finally {
+      await etcdLock.releaseLock(lockKey, handle);
     }
-  } else {
-    console.log('Client 1 failed to acquire lock.');
-  }
-
-  console.log('\nAttempting to acquire lock 2 (should succeed after lock 1 is released)...');
-  const lockInfo2 = await etcdLock.acquireLock({ lockKey, ttlSeconds });
-
-  if (lockInfo2) {
-    console.log(`Client 2 acquired lock with lease ${lockInfo2.leaseId}, revision ${lockInfo2.revision}.`);
-    await new Promise(resolve => setTimeout(resolve, 1000));
-    await etcdLock.releaseLock(lockKey, lockInfo2.leaseId);
-  } else {
-    console.log('Client 2 failed to acquire lock.');
   }
 
   await etcdLock.disconnect();
 }
 
-// To run this, you'd need an etcd instance running, e.g.:
-// docker run -p 2379:2379 -p 2380:2380 --name etcd-single -d quay.io/coreos/etcd:latest etcd -advertise-client-urls http://0.0.0.0:2379 -listen-client-urls http://0.0.0.0:2379
-// Then: node your_script.js
+// Local etcd via Docker:
+// docker run -p 2379:2379 --name etcd-single -d quay.io/coreos/etcd:v3.5.17 \
+//   etcd --advertise-client-urls http://0.0.0.0:2379 --listen-client-urls http://0.0.0.0:2379
 // runEtcdLockExample();
 ```
 
@@ -701,7 +636,7 @@ async function runEtcdLockExample() {
 - [Advanced Redis Caching Patterns for High Traffic APIs](/en/blog/redis-caching-patterns)
 - [Migrating from Redis to Valkey 8 in Production: Zero-Downtime Replication & Latency Benchmarks](/en/blog/valkey-vs-redis-7-migration-benchmarks)
 - [Redis Memory Optimization: Internals, Data Structure Encoding, and Memory Profiling](/en/blog/redis-memory-optimization-internals)
-- [Columnar Data in 2026: Apache Arrow Memory Layout, Parquet Storage & DuckDB Vectorization](/en/blog/parquet-vs-arrow-vs-duckdb-columnar-formats)
+- [Temporal Workflow Orchestration: Durable Execution for Distributed Systems](/en/blog/temporal-workflow-orchestration-distributed-systems)
 
 
 ## Frequently Asked Questions

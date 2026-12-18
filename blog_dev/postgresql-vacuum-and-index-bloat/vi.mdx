@@ -1,6 +1,7 @@
 ---
 title: 'PostgreSQL Vacuum & Bloat Index: Phát hiện, Giảm thiểu và Tinh chỉnh Tự động'
 date: '2026-09-23'
+lastUpdated: '2026-12-19'
 summary: Chẩn đoán và loại bỏ tình trạng phình (bloat) bảng và index trong PostgreSQL. Nắm vững các công thức tinh chỉnh autovacuum, nén dữ liệu không downtime với pg_repack, và cơ chế visibility map của MVCC.
 tags:
 - postgresql
@@ -62,153 +63,120 @@ Bạn không thể sửa những gì bạn không thể đo lường. Các công
 Câu truy vấn này được thiết kế để chạy bởi một superuser hoặc một role có đủ quyền hạn để kiểm tra số liệu thống kê của bảng.
 
 ```sql
--- Detects table and index bloat.
--- Works on PostgreSQL 9.5+
--- Note: The accuracy of this query depends on the freshness of table statistics.
--- Run ANALYZE on your tables before trusting this output for the first time.
+-- Ước tính bloat của bảng và B-tree index từ số liệu thống kê của planner.
+-- Hoạt động trên PostgreSQL 12+ (cần chạy ANALYZE gần đây để có độ chính xác tốt).
+-- Để đo chính xác theo trang vật lý, hãy dùng extension pgstattuple.
 
 WITH constants AS (
   SELECT
     current_setting('block_size')::numeric AS bs,
-    23 AS hdr,
-    4 AS ma
+    24 AS tuple_hdr,
+    8 AS maxalign,
+    4 AS item_id_bytes,
+    24 AS page_hdr
 ),
-tables AS (
+table_estimates AS (
   SELECT
-    ns.nspname AS schema_name,
-    tbl.relname AS table_name,
-    hdr,
-    ma,
-    bs,
-    tbl.reltuples,
-    tbl.relpages,
-    (
-      (tbl.reltuples * (
-        -- Average row width, accounting for overhead
-        AVG(stat.stanullfrac) * (
-          -- Average width of nullable columns
-          SELECT SUM(stynsp) FROM pg_type typ JOIN pg_attribute attr ON typ.oid = attr.atttypid WHERE attr.attrelid = tbl.oid AND NOT attr.attnotnull AND attr.attnum > 0
-        ) + (1 - AVG(stat.stanullfrac)) * (
-          -- Average width of non-nullable columns
-          SELECT SUM(stynsp) FROM pg_type typ JOIN pg_attribute attr ON typ.oid = attr.atttypid WHERE attr.attrelid = tbl.oid AND attr.attnotnull AND attr.attnum > 0
-        )
-      ) + ma - (
-        -- Null bitmap overhead
-        CASE WHEN tbl.reltuples > 0 THEN ((COUNT(DISTINCT stat.staattnum) + 7) / 8) ELSE 0 END
-      ))
-      -- Add tuple header overhead
-      + hdr
-    ) AS avg_row_width
-  FROM
-    pg_class tbl
-  JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-  JOIN pg_attribute attr ON attr.attrelid = tbl.oid
-  JOIN pg_statistic stat ON stat.starelid = tbl.oid AND stat.staattnum = attr.attnum
-  WHERE
-    tbl.relkind = 'r' -- only tables
-    AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND tbl.reltuples > 0
-  GROUP BY
-    ns.nspname, tbl.relname, hdr, ma, bs, tbl.reltuples, tbl.relpages
+    n.nspname AS schema_name,
+    c.relname AS table_name,
+    c.reltuples::numeric AS live_tuples,
+    c.relpages::numeric AS actual_pages,
+    k.bs,
+    k.page_hdr,
+    k.item_id_bytes,
+    k.tuple_hdr + COALESCE(SUM(s.avg_width * (1 - s.null_frac)), 0) AS est_row_width,
+    GREATEST(
+      COALESCE(
+        NULLIF(substring(array_to_string(c.reloptions, ' ') FROM 'fillfactor=([0-9]+)'), '')::numeric,
+        100
+      ),
+      10
+    ) AS fillfactor
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  LEFT JOIN pg_stats s ON s.schemaname = n.nspname AND s.tablename = c.relname
+  CROSS JOIN constants k
+  WHERE c.relkind = 'r'
+    AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+    AND c.relpages > 10
+    AND c.reltuples > 0
+  GROUP BY n.nspname, c.relname, c.reltuples, c.relpages, c.reloptions,
+           k.bs, k.page_hdr, k.item_id_bytes, k.tuple_hdr
 ),
 table_bloat AS (
   SELECT
+    'table' AS object_type,
     schema_name,
-    table_name,
-    reltuples AS live_tuples,
-    relpages AS page_count,
-    bs,
-    -- Estimated pages needed for live data
-    CEIL((reltuples * avg_row_width) / (bs - hdr)) AS estimated_pages,
-    relpages AS actual_pages,
-    -- Actual size
-    pg_size_pretty(relpages * bs) AS actual_size
-  FROM
-    tables
+    table_name AS object_name,
+    actual_pages,
+    CEIL(
+      live_tuples * (est_row_width + item_id_bytes)
+      / NULLIF((bs - page_hdr) * (fillfactor / 100.0), 0)
+    ) AS est_pages,
+    bs
+  FROM table_estimates
 ),
-table_bloat_summary AS (
+index_estimates AS (
   SELECT
-    schema_name,
-    table_name,
-    live_tuples,
-    -- Bloat in pages and bytes
-    (actual_pages - estimated_pages) AS bloat_pages,
-    pg_size_pretty((actual_pages - estimated_pages) * bs) AS bloat_size,
-    -- Bloat percentage
-    ROUND(100 * (actual_pages - estimated_pages) / actual_pages, 2) AS bloat_percentage
-  FROM
-    table_bloat
-  WHERE
-    -- Filter for significant bloat
-    (actual_pages - estimated_pages) > 0
+    n.nspname AS schema_name,
+    idx.relname AS index_name,
+    idx.reltuples::numeric AS index_tuples,
+    idx.relpages::numeric AS actual_pages,
+    k.bs,
+    k.page_hdr,
+    COALESCE(SUM(s.avg_width * (1 - s.null_frac)), 8) AS est_key_width,
+    GREATEST(
+      COALESCE(
+        NULLIF(substring(array_to_string(idx.reloptions, ' ') FROM 'fillfactor=([0-9]+)'), '')::numeric,
+        90
+      ),
+      10
+    ) AS fillfactor
+  FROM pg_index i
+  JOIN pg_class idx ON idx.oid = i.indexrelid
+  JOIN pg_class tbl ON tbl.oid = i.indrelid
+  JOIN pg_namespace n ON n.oid = tbl.relnamespace
+  JOIN pg_am am ON am.oid = idx.relam AND am.amname = 'btree'
+  LEFT JOIN LATERAL unnest(i.indkey::int2[]) AS kcol(attnum) ON kcol.attnum > 0
+  LEFT JOIN pg_attribute a ON a.attrelid = tbl.oid AND a.attnum = kcol.attnum
+  LEFT JOIN pg_stats s ON s.schemaname = n.nspname
+                      AND s.tablename = tbl.relname
+                      AND s.attname = a.attname
+  CROSS JOIN constants k
+  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+    AND idx.relpages > 10
+    AND idx.reltuples > 0
+  GROUP BY n.nspname, idx.relname, idx.reltuples, idx.relpages, idx.reloptions,
+           k.bs, k.page_hdr
 ),
 index_bloat AS (
   SELECT
-    ns.nspname AS schema_name,
-    tbl.relname AS table_name,
-    idx.relname AS index_name,
-    idx.reltuples,
-    idx.relpages,
-    -- Estimated index size
-    ROUND((idx.reltuples * (
-      -- Average index entry size
-      SELECT
-        -- Index header + item identifier + data
-        16 + AVG(pg_column_size(indexdatacolumns))
-      FROM
-        pg_index i
-      JOIN pg_stats s ON s.tablename = tbl.relname
-      AND s.attname = ANY(string_to_array(i.indkey::text, ' ')::text[])
-      WHERE i.indexrelid = idx.oid
-    )) / current_setting('block_size')::numeric, 1) AS estimated_pages,
-    idx.relpages AS actual_pages,
-    pg_size_pretty(idx.relpages * current_setting('block_size')::numeric) AS actual_size
-  FROM
-    pg_class idx
-  JOIN pg_index i ON i.indexrelid = idx.oid
-  JOIN pg_class tbl ON tbl.oid = i.indrelid
-  JOIN pg_namespace ns ON ns.oid = tbl.relnamespace
-  WHERE
-    idx.relkind = 'i' -- only indexes
-    AND ns.nspname NOT IN ('pg_catalog', 'information_schema')
-    AND idx.reltuples > 0
-),
-index_bloat_summary AS (
-  SELECT
+    'index' AS object_type,
     schema_name,
-    table_name,
-    index_name,
-    reltuples,
-    (actual_pages - estimated_pages) AS bloat_pages,
-    pg_size_pretty((actual_pages - estimated_pages) * current_setting('block_size')::numeric) AS bloat_size,
-    ROUND(100 * (actual_pages - estimated_pages) / actual_pages, 2) AS bloat_percentage
-  FROM
-    index_bloat
-  WHERE
-    (actual_pages - estimated_pages) > 10 -- Filter for significant bloat
+    index_name AS object_name,
+    actual_pages,
+    CEIL(
+      index_tuples * (est_key_width + 12)
+      / NULLIF((bs - page_hdr) * (fillfactor / 100.0), 0)
+    ) AS est_pages,
+    bs
+  FROM index_estimates
+),
+combined AS (
+  SELECT * FROM table_bloat
+  UNION ALL
+  SELECT * FROM index_bloat
 )
--- Combine and present the results
 SELECT
-  'table' AS object_type,
+  object_type,
   schema_name,
-  table_name AS object_name,
-  bloat_percentage,
-  bloat_size
-FROM
-  table_bloat_summary
-WHERE bloat_percentage > 20.0
-UNION ALL
-SELECT
-  'index' AS object_type,
-  schema_name,
-  index_name AS object_name,
-  bloat_percentage,
-  bloat_size
-FROM
-  index_bloat_summary
-WHERE bloat_percentage > 30.0
-ORDER BY
-  bloat_size DESC;
+  object_name,
+  ROUND(100.0 * GREATEST(actual_pages - est_pages, 0) / NULLIF(actual_pages, 0), 2) AS bloat_percentage,
+  pg_size_pretty(GREATEST(actual_pages - est_pages, 0) * bs) AS bloat_size
+FROM combined
+WHERE (object_type = 'table' AND actual_pages > est_pages * 1.25)
+   OR (object_type = 'index' AND actual_pages > est_pages * 1.43)
+ORDER BY GREATEST(actual_pages - est_pages, 0) * bs DESC;
 ```
 
 **Diễn giải kết quả:**
@@ -269,7 +237,7 @@ ALTER TABLE public.event_logs SET (
 -- faster by reducing its sleep time between operations.
 -- This table will now be vacuumed more often and more quickly.
 ALTER TABLE public.event_logs SET (
-  autovacuum_vacuum_cost_delay = '10ms' -- Default is 20ms on some versions
+  autovacuum_vacuum_cost_delay = '1ms' -- Mặc định là 2ms từ PostgreSQL 12 (trước đó là 20ms)
 );
 ```
 
@@ -333,11 +301,13 @@ Sau đó, từ một terminal trên máy chủ cơ sở dữ liệu hoặc bất
 
 ```bash
 # Ví dụ: Repack bảng 'event_logs' trong cơ sở dữ liệu 'mydb'
-# -k, --no-order: Bỏ qua việc sắp xếp theo khóa chính. Nhanh hơn, nhưng bạn mất trật tự vật lý.
-# -j 4: Sử dụng 4 job song song để tạo index (nếu được hỗ trợ).
-# --wait-timeout=60: Chờ tối đa 60 giây để có được khóa cuối cùng. Hủy bỏ nếu một truy vấn chạy dài chặn nó.
+# -k, --no-superuser-check: Bỏ qua kiểm tra quyền superuser ở phía client (hữu ích trên Postgres managed).
+# -n, --no-order: Bỏ qua việc sắp xếp theo khóa chính. Nhanh hơn, tương đương VACUUM FULL trực tuyến.
+# -j 4: Sử dụng 4 job song song để tạo lại index (chỉ khi repack toàn bộ bảng).
+# --wait-timeout=60: Chờ tối đa 60 giây để có khóa cuối cùng trước khi hủy truy vấn chặn.
+# --no-kill-backend: Bỏ qua bảng thay vì hủy các truy vấn đang chặn khi hết timeout.
 
-pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -j 4 --wait-timeout=60 --table public.event_logs
+pg_repack -d mydb -h myhost.db.example.com -U db_admin_user -k -n -j 4 --wait-timeout=60 --no-kill-backend --table public.event_logs
 ```
 
 **Điều kiện tiên quyết:**
@@ -351,7 +321,7 @@ Một mảnh ghép cuối cùng của câu đố là Visibility Map (VM). Đây 
 
 Khi `VACUUM` chạy, nó sẽ cập nhật VM. Điều này có ý nghĩa hiệu năng rất lớn đối với một loại truy vấn cụ thể: **index-only scans** (quét chỉ dùng index).
 
-Nếu bạn truy vấn một cột được chứa hoàn toàn trong một index (ví dụ: `SELECT user_id FROM event_logs WHERE processed_at > NOW() - '1 day'`), và VM xác nhận rằng tất cả các tuple trên các trang mà index trỏ tới đều là all-visible, Postgres có thể trả lời truy vấn chỉ bằng cách đọc index. Nó không bao giờ phải truy cập vào heap của bảng chính. Điều này cực kỳ nhanh.
+Nếu bạn truy vấn một cột được chứa hoàn toàn trong một index (ví dụ: `SELECT user_id FROM event_logs WHERE processed_at > NOW() - INTERVAL '1 day'`), và VM xác nhận rằng tất cả các tuple trên các trang mà index trỏ tới đều là all-visible, Postgres có thể trả lời truy vấn chỉ bằng cách đọc index. Nó không bao giờ phải truy cập vào heap của bảng chính. Điều này cực kỳ nhanh.
 
 Nếu VM đã lỗi thời do việc vacuum không thường xuyên, Postgres không thể chắc chắn về khả năng hiển thị của tuple. Nó buộc phải thực hiện một **index scan sau đó là heap fetch** cho mỗi hàng để kiểm tra giá trị `xmin`/`xmax` của nó. Điều này hoàn toàn vô hiệu hóa lợi ích của một index-only scan và là một nguồn phổ biến của sự chậm chạp bí ẩn trong truy vấn.
 
@@ -379,7 +349,7 @@ Việc tinh chỉnh autovacuum một cách mạnh mẽ không chỉ để thu h�
         "Lượng lớn các thao tác `INSERT` gây ra sự tăng trưởng nhanh chóng của bảng."
       ],
       "correctAnswer": 2,
-      "explanation": "Dung lượng đĩa tăng đều đặn, vượt xa tốc độ nhập dữ liệu thực tế của bạn và 'thời gian I/O tăng không ngừng' mặc dù 'kế hoạch hợp lý' từ `EXPLAIN ANALYZE` là các triệu chứng kinh điển của 'table and index bloat' gây ra bởi 'dead tuples' từ MVCC. Mặc dù các lựa chọn khác có thể gây ra vấn đề về hiệu suất, nhưng chỉ có bloat mới giải thích trực tiếp sự kết hợp giữa việc tăng dung lượng đĩa mà không có sự tăng trưởng dữ liệu live tương ứng và tăng thời gian I/O mặc dù kế hoạch truy vấn tốt. `shared_buffers` không đủ sẽ gây ra nhiều lần đọc đĩa hơn nhưng không nhất thiết giải thích sự tăng trưởng dung lượng đĩa. Các truy vấn không được tối ưu hóa sẽ hiển thị trong `EXPLAIN ANALYZE` dưới dạng kế hoạch kém. Khối lượng `INSERT` cao sẽ làm tăng dung lượng đĩa, nhưng nó sẽ tương ứng với việc nhập dữ liệu thực tế, chứ không 'vượt xa' nó."
+      "explanation": "Dung lượng đĩa tăng đều đặn vượt xa tốc độ nhập dữ liệu thực tế cùng với thời gian I/O tăng liên tục dù kế hoạch `EXPLAIN ANALYZE` hợp lý là triệu chứng kinh điển của bloat bảng và index do dead tuples tích tụ dưới cơ chế MVCC. Thiếu `shared_buffers` làm tăng đọc đĩa nhưng không giải thích sự tăng trưởng dung lượng đĩa. Truy vấn kém sẽ lộ rõ trong kế hoạch `EXPLAIN ANALYZE`, còn lượng `INSERT` cao sẽ làm tăng dung lượng tương ứng với dữ liệu sống."
     },
     {
       "question": "Bạn đã xác định được tình trạng bloat đáng kể trong một bảng sản xuất quan trọng. Nhóm của bạn đang xem xét các lựa chọn để khắc phục. Trong số các phương pháp sau, phương pháp nào, mặc dù hiệu quả trong việc thu hồi không gian, nhưng mang rủi ro cao nhất về thời gian ngừng hoạt động của ứng dụng hoặc suy giảm hiệu suất trong quá trình thực thi trong môi trường có lưu lượng truy cập cao?",
@@ -390,7 +360,7 @@ Việc tinh chỉnh autovacuum một cách mạnh mẽ không chỉ để thu h�
         "Triển khai một script tùy chỉnh để định kỳ `DELETE` dữ liệu cũ, không sử dụng từ bảng."
       ],
       "correctAnswer": 2,
-      "explanation": "`VACUUM FULL` như một cách để thu hồi không gian. Mặc dù không được trình bày chi tiết trong đoạn trích được cung cấp, `VACUUM FULL` ghi lại toàn bộ bảng, yêu cầu một khóa `ACCESS EXCLUSIVE`. Khóa này ngăn chặn tất cả các hoạt động khác (đọc và ghi) trên bảng trong suốt thời gian hoạt động, dẫn đến thời gian ngừng hoạt động đáng kể của ứng dụng, đặc biệt đối với các bảng lớn. Điều chỉnh `autovacuum` một cách mạnh mẽ là một chiến lược giảm thiểu và thường chạy trong nền với khóa tối thiểu. `pg_repack` được đặc biệt nhấn mạnh là một công cụ 'zero-downtime compaction'. Xóa dữ liệu cũ làm giảm lượng dữ liệu live, điều này có thể giúp giảm bloat theo thời gian, nhưng bản thân thao tác `DELETE` không gây ra mức độ chặn tương tự như `VACUUM FULL` cho việc ghi lại toàn bộ bảng."
+      "explanation": "`VACUUM FULL` ghi lại toàn bộ bảng và giữ khóa `ACCESS EXCLUSIVE`, chặn toàn bộ thao tác đọc và ghi trong suốt quá trình chạy. Với các bảng production lớn và lưu lượng cao, điều này gây gián đoạn dịch vụ nghiêm trọng. Tinh chỉnh `autovacuum` chạy nền với mức khóa tối thiểu, `pg_repack` xây dựng lại bảng và index trực tuyến với thời gian khóa hoán đổi rất ngắn, và `DELETE` dữ liệu cũ không khóa toàn bộ bảng để ghi lại như `VACUUM FULL`."
     }
   ]
 } />
@@ -410,7 +380,7 @@ Việc tinh chỉnh autovacuum một cách mạnh mẽ không chỉ để thu h�
   <Answer>
     Đây là một kịch bản kinh điển và khó chịu. Có hai thủ phạm chính:
     1.  **Giao dịch chạy dài (Long-Running Transactions):** `VACUUM` không thể thu hồi một dead tuple nếu có bất kỳ giao dịch nào đang mở mà *có thể* vẫn thấy được nó. Một giao dịch chạy dài duy nhất (ví dụ: một truy vấn phân tích đã chạy trong nhiều giờ, hoặc một giao dịch nhàn rỗi từ một client hoạt động sai) có thể ghim hàng triệu dead tuple, ngăn `VACUUM` thực hiện công việc của mình. Sử dụng truy vấn `SELECT pid, datname, usename, state, backend_xid, backend_xmin, query, age(clock_timestamp(), xact_start) as xact_age FROM pg_stat_activity WHERE state != 'idle' AND backend_xmin IS NOT NULL ORDER BY xact_age DESC;` để tìm các giao dịch chạy dài.
-    2.  **Điều tiết I/O (I/O Throttling):** Worker của autovacuum được thiết kế để là một "công dân tốt" và không làm quá tải hệ thống con I/O của bạn. Nó xử lý một vài trang, sau đó ngủ trong `autovacuum_vacuum_cost_delay` (mặc định 20ms). Nếu tốc độ tạo ra dead tuple trên một bảng có lượng ghi rất cao vượt quá tốc độ mà worker bị điều tiết có thể dọn dẹp chúng, bloat sẽ tăng lên mặc dù worker chạy liên tục. Trong trường hợp này, bạn có thể cần làm cho worker hoạt động mạnh mẽ hơn bằng cách *giảm* `autovacuum_vacuum_cost_delay` (ví dụ: xuống `5ms` hoặc `10ms`) hoặc *tăng* `autovacuum_vacuum_cost_limit` (mặc định 200) trên cơ sở từng bảng. Hãy thận trọng và theo dõi tác động I/O.
+    2.  **Điều tiết I/O (I/O Throttling):** Worker của autovacuum được thiết kế để là một "công dân tốt" và không làm quá tải hệ thống con I/O của bạn. Nó xử lý một vài trang, sau đó ngủ trong `autovacuum_vacuum_cost_delay` (mặc định 2ms từ PostgreSQL 12). Nếu tốc độ tạo ra dead tuple trên một bảng có lượng ghi rất cao vượt quá tốc độ mà worker bị điều tiết có thể dọn dẹp chúng, bloat sẽ tăng lên mặc dù worker chạy liên tục. Trong trường hợp này, bạn có thể cần làm cho worker hoạt động mạnh mẽ hơn bằng cách *giảm* `autovacuum_vacuum_cost_delay` (ví dụ: xuống `1ms` hoặc `0ms`) hoặc *tăng* `autovacuum_vacuum_cost_limit` (mặc định 200) trên cơ sở từng bảng. Hãy thận trọng và theo dõi tác động I/O.
   </Answer>
   <Question>`pg_repack` xử lý khóa chính và khóa ngoại như thế nào?</Question>
   <Answer>
@@ -426,7 +396,7 @@ Tình trạng bloat cơ sở dữ liệu không phải là vấn đề "nếu", 
 1.  **Giám sát:** Sử dụng câu truy vấn phát hiện bloat được cung cấp ở đây. Lên lịch chạy hàng tuần và đưa kết quả vào hệ thống giám sát của bạn để cảnh báo về các bảng vượt ngưỡng bloat (ví dụ: 25%).
 2.  **Tinh chỉnh chủ động:** Xác định 10-20 bảng có lượng ghi cao nhất của bạn bằng cách sử dụng `pg_stat_user_tables`. Áp dụng ngay lập tức các cài đặt autovacuum mạnh mẽ, theo từng bảng. Đừng đợi bloat trở thành một vấn đề.
 3.  **Khắc phục an toàn:** Khi bạn tìm thấy một bảng đã bị bloat đáng kể, hãy lên lịch một hoạt động `pg_repack` trong thời gian lưu lượng truy cập thấp. Thời gian chết là tối thiểu, nhưng vẫn là thực hành tốt nhất để thực hiện các hoạt động lớn một cách cẩn thận.
-4.  **Đào tạo:** Đảm bảo nhóm của bạn hiểu tác động của các giao dịch chạy dài. Triển khai các cài đặt connection pooler như `idle_in_transaction_session_timeout` trong PgBouncer để tự động chấm dứt các giao dịch nhàn rỗi nhưng vẫn đang mở.
+4.  **Đào tạo:** Đảm bảo nhóm của bạn hiểu tác động của các giao dịch chạy dài. Cấu hình `idle_in_transaction_session_timeout` trên PostgreSQL (và `idle_transaction_timeout` trong PgBouncer nếu bạn dùng connection pooler) để tự động chấm dứt các giao dịch nhàn rỗi nhưng vẫn đang mở.
 
 Bằng cách nắm vững chu trình phát hiện, phòng ngừa và khắc phục này, bạn chuyển từ một người lính cứu hỏa phản ứng thành một kỹ sư cơ sở dữ liệu có chiến lược, đảm bảo cơ sở hạ tầng PostgreSQL của bạn vẫn nhanh, hiệu quả và đáng tin cậy ở quy mô lớn.
 
@@ -435,4 +405,4 @@ Bằng cách nắm vững chu trình phát hiện, phòng ngừa và khắc ph�
 *   [Tài liệu PostgreSQL: The Autovacuum Daemon](https://www.postgresql.org/docs/current/routine-vacuuming.html#AUTOVACUUM)
 *   [Tài liệu PostgreSQL: VACUUM](https://www.postgresql.org/docs/current/sql-vacuum.html)
 *   [Tài liệu chính thức của `pg_repack`](https://reorg.github.io/pg_repack/)
-*   [The Visible Internals of PostgreSQL: A Deep Dive into MVCC](https://locionic.com/blog/postgresql-mvcc-internals/) (bài viết liên quan giả tưởng - Phân tích sâu về nội tại của MVCC trong PostgreSQL)
+*   [Tối ưu hóa truy vấn PostgreSQL 17 & Kế hoạch thực thi](/vi/blog/postgresql-17-query-optimization-execution-plans)

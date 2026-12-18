@@ -1,6 +1,7 @@
 ---
 title: 'Kubernetesにおけるゼロダウンタイムデプロイメント: Pod Disruption Budget、preStopフック、グレースフルシャットダウン'
 date: '2026-09-23'
+lastUpdated: '2026-12-19'
 summary: Kubernetesで真のゼロダウンタイムデプロイメントを実現する方法。Pod Disruption Budget、terminationGracePeriodSeconds、preStopフック、Ingressのコネクションドレイニングを適切に設定します。
 tags:
 - kubernetes
@@ -88,12 +89,13 @@ sequenceDiagram
 ```python:main.py
 import asyncio
 import signal
-import sys
 import uvicorn
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 app = FastAPI()
 SHUTDOWN_SIGNAL_RECEIVED = False
+server: uvicorn.Server | None = None
 
 @app.get("/")
 async def root():
@@ -104,39 +106,30 @@ async def root():
 @app.get("/healthz")
 async def healthz():
     if SHUTDOWN_SIGNAL_RECEIVED:
-        # シャットダウンが開始されたら、もはや「healthy」ではない
-        # が、readiness probeはすでに失敗しているはず。
-        # これは直接的なヘルスチェック用。
-        return {"status": "shutting down"}, 503
+        # シャットダウンが開始されたらreadiness / 直接ヘルスチェックに503を返す
+        return JSONResponse(status_code=503, content={"status": "shutting down"})
     return {"status": "ok"}
 
-async def graceful_shutdown(signal, loop):
+def handle_shutdown(sig: signal.Signals):
     global SHUTDOWN_SIGNAL_RECEIVED
-    print(f"Received shutdown signal: {signal.name}")
+    print(f"Received shutdown signal: {sig.name}")
     SHUTDOWN_SIGNAL_RECEIVED = True
+    # uvicornに新規接続の受付停止と既存リクエストのドレインを指示する
+    if server is not None:
+        server.should_exit = True
 
-    # これは簡略化された例です。実際のアプリでは以下を行います：
-    # 1. 新しいコネクションの受付を停止する（uvicornはSIGTERMで自動的にこれを行う）
-    # 2. 既存のリクエストが終了するのを待つ。フレームワークにはこれを追跡する方法がしばしばある。
-    # 3. リソース（DB接続など）をクリーンアップする。
-    
-    # Uvicornのサーバーには 'server.shutdown()' メソッドがあるが、
-    # 簡単のため、デフォルトのSIGTERM処理に依存する。
-    # これはすでにかなりグレースフルです。重要なのは、ここで他に何をするかです。
-    
-    print("Application is shutting down gracefully...")
-    # Webサーバー自体が残りの処理を行う。
-
-if __name__ == "__main__":
-    loop = asyncio.get_event_loop()
+async def main():
+    global server
+    loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, lambda s=sig: asyncio.create_task(graceful_shutdown(s, loop)))
+        loop.add_signal_handler(sig, handle_shutdown, sig)
 
-    # サーバーを起動。UvicornはSIGTERMを受け取ると
-    # 実際のサーバーシャットダウンプロセスを処理する。
     config = uvicorn.Config(app, host="0.0.0.0", port=8000, log_level="info")
     server = uvicorn.Server(config)
-    loop.run_until_complete(server.serve())
+    await server.serve()
+
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
 グレースフルシャットダウンは不可欠ですが、それ*だけ*では十分ではありません。もしトラフィックがまだPodに送られている場合、グレースフルシャットダウンのロジックは新しいリクエストに対する最初の「connection refused」エラーを防ぐことができません。それはすでに受け付けられたリクエストにしか役立ちません。
@@ -281,7 +274,7 @@ spec:
 
 *   **設定：** これは使用しているIngressコントローラに固有です：
     *   **NGINX Ingress:** Podの`preStop`フックを活用できます。コントローラは、Podが`Terminating`状態に入るとドレイニングを開始するほど賢いです。NGINXの設定`proxy_read_timeout`と`proxy_send_timeout`が、既存のコネクションがどれだけ長く開かれているかを決定します。
-    *   **AWS Load Balancer Controller:** ServiceまたはIngressオブジェクトのアノテーション（例：`alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=60`）を介して管理されるターゲットグループの`deregistration_delay_timeout_seconds`設定を構成します。
+    *   **AWS Load Balancer Controller:** ServiceまたはIngressオブジェクトのアノテーション（例：`alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=60`）を介して管理されるターゲットグループの`deregistration_delay.timeout_seconds`設定を構成します。
     *   **GKE Ingress:** Google Cloudのバックエンドサービスには、「コネクションドレイニングのタイムアウト」設定があり、これを構成できます。GKE Ingressは、Podが終了する際にこれを自動的に管理します。
 
 `preStop`のsleepは、これらの外部システムが反応するためのバッファを提供しますが、最大の信頼性を得るためには、ロードバランシング層で明示的にコネクションドレイニングを設定すべきです。
@@ -306,9 +299,9 @@ spec:
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      # 希望する数より1つ多くPodを作成できる
+      # 切り上げで希望する数より2つ多くPodを作成できる（5の25% = 1.25）
       maxSurge: "25%"
-      # 一度に1つのPodを停止できる
+      # 切り捨てで一度に1つのPodを停止できる（5の25% = 1.25）
       maxUnavailable: "25%"
   template:
     metadata:
@@ -406,7 +399,7 @@ spec:
 
 ## こちらもおすすめ
 
-- [マイクロフロントエンドによるSystem Designの未来](/ja/blog/micro-frontends-system-design)
+- [本番環境のKubernetes Gateway API: EnvoyによるIngress-Nginxからの移行](/ja/blog/kubernetes-gateway-api-vs-ingress-nginx-migration)
 - [GitHub Actionsの高度な活用術: 再利用可能なワークフロー](/ja/blog/advanced-github-actions-reusable-workflows)
 - [GitHub ActionsでCI/CDをセットアップする方法](/ja/blog/how-to-set-up-cicd-with-github-actions)
 - [GitHubActionsセルフホストランナーのセキュリティ強化](/ja/blog/github-actions-self-hosted-runner-security)
@@ -425,7 +418,7 @@ spec:
         "`Deployment`コントローラーが、新しいReplicaSetがトラフィック負荷を処理するのに十分な健全なpodを持つ前に、古いReplicaSetを早すぎる速度でスケールダウンする。"
       ],
       "correctAnswer": 2,
-      "explanation": "問題の核心は、[EndpointSliceコントローラーがIPを削除する]ことと[kubeletがSIGTERMを送信する]ことの間のレースにあります。クラスター全体へのエンドポイント削除の伝播は瞬時ではありません。アプリケーションコンテナがSIGTERMを受信してすぐに終了した場合、一部のノードのkube-proxyがまだそのpodを有効なエンドポイントと見なす時間枠が存在します。新しい接続は、もはやリッスンしていないpodに送信され、`connection refused`エラーが発生します。」"
+      "explanation": "問題の核心は、EndpointSliceコントローラーが終了中のPodのIPを削除することと、kubeletがSIGTERMを送信することの間のレースコンディションにあります。クラスター全体へのエンドポイント削除の伝播は瞬時ではありません。アプリケーションコンテナがSIGTERMを受信してすぐに終了した場合、一部のノードのkube-proxyがまだそのPodを有効なエンドポイントと見なしてしまい、閉じたソケットに新しい接続が送られて`connection refused`エラーが発生します。"
     },
     {
       "question": "上記のレースコンディションを緩和し、真のゼロダウンタイムデプロイメントを実現するために、アプリケーションがリクエストの処理を停止する前に`kube-proxy`がルールを更新したことを保証することを最も直接的に目的とした戦略は次のうちどれですか？",
@@ -436,7 +429,7 @@ spec:
         "新しいpodが早すぎるタイミングでトラフィックを受信しないように、長い`initialDelaySeconds`を持つ`readinessProbe`を設定する。"
       ],
       "correctAnswer": 1,
-      "explanation": "`preStop`フックは重要です。提供されたスニペットには明示的に詳述されていませんが、問題は`kube-proxy`が`SIGTERM`を受信してシャットダウンしているpodにトラフィックをルーティングし続ける可能性があることです。`preStop`フックを使用すると、podは`SIGTERM`が送信される*前に*アクションを実行できます。`preStop`フックに遅延を導入することで、アプリケーションは既存の接続を提供し続けることができ、その間にクラスター全体の`kube-proxy`インスタンスはルーティングテーブルを更新し、終了中のpodへの新しい接続の送信を停止する時間を得ることができます。この遅延（および場合によっては接続のドレイン）の後でのみ、アプリケーションは`SIGTERM`を受信し、最終的なシャットダウンを開始する必要があります。"
+      "explanation": "`preStop`フックはコンテナに`SIGTERM`が送信される*前に*実行されます。`preStop`フックで短い遅延を入れることで、クラスター全体の`kube-proxy`インスタンスがルーティングテーブルを更新して終了中のPodへの新規接続を停止するまでの間、アプリケーションはトラフィックを処理し続けることができます。この遅延の後に初めて`SIGTERM`が送信され、グレースフルシャットダウンが開始されます。"
     }
   ]
 } />

@@ -2,7 +2,7 @@
 title: "Truy vết phân tán khối lượng lớn bằng OpenTelemetry, Kafka & ClickHouse"
 images: ['/static/images/distributed-tracing-opentelemetry-clickhouse.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["observability", "clickhouse", "opentelemetry", "kafka", "devops"]
 category: Tech
 draft: false
@@ -80,28 +80,19 @@ processors:
     num_traces: 100000 # Max number of traces to hold in memory for sampling
     expected_new_traces_per_sec: 10000 # Expected new traces per second
     policies:
-      [
-        {
-          name: "always-sample-errors",
-          type: status_code,
-          status_code: {
-            status_codes: [ERROR, UNSET], # Keep traces with ERROR or UNSET status
-            drop_nested_spans: false
-          }
-        },
-        {
-          name: "drop-ok-traces",
-          type: probabilistic,
-          probabilistic: {
-            sampling_percentage: 5 # Keep 5% of all other traces (e.g., 200 OK)
-          }
-        }
-      ]
+      - name: "always-sample-errors"
+        type: status_code
+        status_code:
+          status_codes: [ERROR] # Chỉ giữ các trace có span ERROR (span bình thường mặc định là UNSET)
+      - name: "sample-healthy-traces"
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5 # Giữ lại 5% các trace còn lại
 ```
 
 Cấu hình lấy mẫu dựa trên đuôi này đảm bảo rằng:
-1.  Bất kỳ trace nào chứa một span có mã trạng thái `ERROR` hoặc `UNSET` *luôn* được giữ lại. Điều này rất quan trọng để gỡ lỗi các vấn đề sản xuất.
-2.  Đối với tất cả các trace khác (thường là các phản hồi `200 OK` khỏe mạnh), chỉ 5% được giữ lại. Điều này làm giảm đáng kể khối lượng dữ liệu cho các trace không quan trọng.
+1.  Bất kỳ trace nào chứa một span có mã trạng thái `ERROR` *luôn* được giữ lại. (Không thêm `UNSET` vào đây: theo đặc tả OpenTelemetry, các span thành công mặc định mang trạng thái `UNSET`, nên giữ `UNSET` sẽ giữ gần 100% lưu lượng.)
+2.  Đối với tất cả các trace khác (thường là các phản hồi `200 OK` khỏe mạnh), chỉ 5% được giữ lại. Lưu ý khi chạy nhiều replica Collector có `tail_sampling`, bạn cần đặt tầng `loadbalancing` exporter định tuyến theo `trace_id` phía trước để toàn bộ span của cùng một trace đi về cùng một Collector.
 
 ### Cấu hình Exporter: Kafka
 
@@ -211,63 +202,45 @@ ALTER TABLE traces.spans ADD INDEX trace_id_idx trace_id TYPE bloom_filter GRANU
 
 ### Thu thập từ Kafka vào ClickHouse
 
-ClickHouse có thể trực tiếp tiêu thụ từ Kafka bằng cách sử dụng engine bảng `Kafka`. Điều này đơn giản hóa pipeline thu thập bằng cách loại bỏ nhu cầu về một ứng dụng consumer riêng biệt.
+Trong thực tế sản xuất, có hai cách sạch sẽ để đưa span từ Kafka vào ClickHouse:
+1. **Khuyến nghị cho OTLP gốc (`otlp_proto` / `otlp_json`):** Chạy một tầng OpenTelemetry Collector consumer không trạng thái dùng `kafka` receiver và `clickhouse` exporter chính thức. Vì OTLP JSON lồng các span trong mảng `resourceSpans[].scopeSpans[].spans[]`, exporter gốc của Collector tự động giải lồng, gom lô và ánh xạ schema mà không cần parse JSON phức tạp trong SQL.
+2. **ClickHouse `Kafka` Engine + Materialized View (cho JSON span đã làm phẳng):** Nếu tầng xử lý trước đó tách mỗi span thành một object JSON phẳng trên mỗi thông điệp Kafka, bạn có thể nạp trực tiếp bằng `JSONAsString` và Materialized View:
 
 ```sql
 CREATE TABLE IF NOT EXISTS traces.spans_kafka_raw
 (
-    `trace_id` String,
-    `span_id` String,
-    `parent_span_id` String,
-    `trace_state` String,
-    `service_name` String,
-    `operation_name` String,
-    `kind` String,
-    `start_time_us` UInt64,
-    `end_time_us` UInt64,
-    `duration_us` UInt64,
-    `status_code` UInt8,
-    `status_message` String,
-    `attributes` String, -- Raw JSON string for attributes
-    `resource_attributes` String, -- Raw JSON string for resource attributes
-    `events.time_unix_nano` Array(UInt64),
-    `events.name` Array(String),
-    `events.attributes` Array(String), -- Raw JSON string for event attributes
-    `links.trace_id` Array(String),
-    `links.span_id` Array(String),
-    `links.trace_state` Array(String),
-    `links.attributes` Array(String) -- Raw JSON string for link attributes
+    `message` String
 )
 ENGINE = Kafka
 SETTINGS
     kafka_broker_list = 'kafka-broker-1:9092,kafka-broker-2:9092',
-    kafka_topic_list = 'opentelemetry-traces',
+    kafka_topic_list = 'opentelemetry-spans-flat',
     kafka_group_name = 'clickhouse_otel_consumer_group',
-    kafka_format = 'JSONEachRow', -- OTLP JSON is essentially JSONEachRow
-    kafka_num_consumers = 4, -- Number of parallel consumers
-    kafka_max_block_size = 1048576, -- Max bytes per block
-    kafka_skip_broken_messages = 10; -- Skip up to 10 broken messages per block
+    kafka_format = 'JSONAsString', -- Mỗi thông điệp Kafka là một object JSON span đã làm phẳng
+    kafka_num_consumers = 4,
+    kafka_max_block_size = 1048576,
+    kafka_skip_broken_messages = 10;
 ```
 
-Sau đó, sử dụng một materialized view để chuyển đổi và chèn dữ liệu từ bảng Kafka vào bảng `spans` đã được tối ưu hóa. Điều này cho phép chuyển đổi kiểu dữ liệu (ví dụ: chuỗi JSON sang `Map`), gán giá trị mặc định và tính toán trước `duration_us`.
+Sau đó gắn một Materialized View để phân tích chuỗi `message` vào bảng `traces.spans` có kiểu dữ liệu rõ ràng:
 
 ```sql
 CREATE MATERIALIZED VIEW IF NOT EXISTS traces.spans_mv TO traces.spans AS
 SELECT
-    JSONExtractString(message, 'resource.attributes.service.name') AS service_name, -- Extract service name from resource attributes
-    JSONExtractString(message, 'span_id') AS span_id,
     JSONExtractString(message, 'trace_id') AS trace_id,
+    JSONExtractString(message, 'span_id') AS span_id,
     JSONExtractString(message, 'parent_span_id') AS parent_span_id,
     JSONExtractString(message, 'trace_state') AS trace_state,
+    JSONExtractString(message, 'service_name') AS service_name,
     JSONExtractString(message, 'name') AS operation_name,
     JSONExtractString(message, 'kind') AS kind,
-    JSONExtractUInt(message, 'start_time_unix_nano') / 1000 AS start_time_us,
-    JSONExtractUInt(message, 'end_time_unix_nano') / 1000 AS end_time_us,
-    (JSONExtractUInt(message, 'end_time_unix_nano') - JSONExtractUInt(message, 'start_time_unix_nano')) / 1000 AS duration_us,
-    JSONExtractUInt(message, 'status.code') AS status_code,
-    JSONExtractString(message, 'status.message') AS status_message,
+    intDiv(JSONExtractUInt(message, 'start_time_unix_nano'), 1000) AS start_time_us,
+    intDiv(JSONExtractUInt(message, 'end_time_unix_nano'), 1000) AS end_time_us,
+    intDiv(JSONExtractUInt(message, 'end_time_unix_nano') - JSONExtractUInt(message, 'start_time_unix_nano'), 1000) AS duration_us,
+    JSONExtractUInt(message, 'status_code') AS status_code,
+    JSONExtractString(message, 'status_message') AS status_message,
     JSONExtract(message, 'attributes', 'Map(LowCardinality(String), String)') AS attributes,
-    JSONExtract(message, 'resource.attributes', 'Map(LowCardinality(String), String)') AS resource_attributes,
+    JSONExtract(message, 'resource_attributes', 'Map(LowCardinality(String), String)') AS resource_attributes,
     arrayMap(x -> JSONExtractUInt(x, 'time_unix_nano'), JSONExtractArrayRaw(message, 'events')) AS `events.time_unix_nano`,
     arrayMap(x -> JSONExtractString(x, 'name'), JSONExtractArrayRaw(message, 'events')) AS `events.name`,
     arrayMap(x -> JSONExtract(x, 'attributes', 'Map(LowCardinality(String), String)'), JSONExtractArrayRaw(message, 'events')) AS `events.attributes`,
@@ -277,8 +250,6 @@ SELECT
     arrayMap(x -> JSONExtract(x, 'attributes', 'Map(LowCardinality(String), String)'), JSONExtractArrayRaw(message, 'links')) AS `links.attributes`
 FROM traces.spans_kafka_raw;
 ```
-
-**Lưu ý về cấu trúc JSON của OTLP**: Mã hóa `otlp_json` từ Kafka exporter của OpenTelemetry Collector tạo ra một đối tượng JSON cho mỗi span. Các hàm `JSONExtract` được sử dụng để phân tích cấu trúc này. `service_name` thường được tìm thấy trong `resource.attributes`.
 
 ## Truy vấn Trace SQL dưới một giây
 
@@ -319,7 +290,7 @@ SELECT
     status_message
 FROM traces.spans
 WHERE service_name = 'my-critical-service'
-  AND status_code != 0 -- OTLP status_code 0 is OK
+  AND status_code = 2 -- OTLP StatusCode: 0 = UNSET, 1 = OK, 2 = ERROR
   AND toDateTime(start_time_us / 1000000) BETWEEN '2023-10-26 00:00:00' AND '2023-10-26 23:59:59'
 ORDER BY start_time_us DESC
 LIMIT 100;
@@ -413,17 +384,17 @@ ClickHouse truy vấn các khóa và giá trị map một cách hiệu quả.
 
 ## Bạn cũng có thể thích
 
+- [OpenTelemetry Collector & eBPF trong Kubernetes Production](/vi/blog/opentelemetry-collector-ebpf-kubernetes-production)
+- [Prometheus, Grafana & OpenTelemetry: Ngăn xếp quan sát LGTM cho Production](/vi/blog/prometheus-grafana-opentelemetry-lgtm-stack)
+- [ClickHouse Materialized Views & ReplacingMergeTree: Phân tích thời gian thực dưới một giây](/vi/blog/clickhouse-materialized-views-realtime-analytics)
 - [ClickHouse vs Snowflake năm 2026: Phân tích thời gian thực, độ trễ truy vấn & giảm 80% chi phí](/vi/blog/clickhouse-vs-snowflake-cost-and-performance-2026)
-- [Kho dữ liệu phân tích Serverless với BigQuery & Cloud Run: Từ luồng GA4 đến cảnh báo SEO tự động](/vi/blog/bigquery-analytics-warehouse-pipeline)
-- [BigQuery + Cloud Run: Xây Dựng Pipeline Nhập Dữ Liệu Serverless Cho Production](/vi/blog/bigquery-and-cloud-run-production-data-pipeline)
-- [Cloud Run vs GKE năm 2026: Phân tích chi phí, đồng thời và đánh đổi kiến trúc](/vi/blog/cloud-run-vs-kubernetes-cost-architecture-2026)
 
 
 ## Các câu hỏi thường gặp
 
 ### Q1: Làm cách nào để đảm bảo 100% các trace lỗi được ghi lại mà không làm quá tải bộ nhớ?
 
-A1: Triển khai lấy mẫu dựa trên đuôi trong OpenTelemetry Collector. Cấu hình chính sách `status_code` để luôn lấy mẫu các trace có trạng thái `ERROR` hoặc `UNSET`. Đối với tất cả các trace khác, áp dụng chính sách lấy mẫu xác suất (ví dụ: giữ lại 5%). Điều này đảm bảo dữ liệu lỗi quan trọng không bao giờ bị bỏ qua trong khi giảm đáng kể khối lượng các trace khỏe mạnh.
+A1: Triển khai lấy mẫu dựa trên đuôi trong OpenTelemetry Collector phía sau tầng cân bằng tải định tuyến theo `trace_id`. Cấu hình chính sách `status_code` với `status_codes: [ERROR]` (không thêm `UNSET` vì các span khỏe mạnh mặc định mang trạng thái `UNSET`), kết hợp chính sách lấy mẫu xác suất (ví dụ: giữ lại 5%) cho các trace bình thường.
 
 ### Q2: Tác động của `LowCardinality(String)` đến hiệu suất và bộ nhớ là gì?
 

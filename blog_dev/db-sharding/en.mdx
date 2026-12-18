@@ -1,6 +1,7 @@
 ---
 title: "Modern Database Sharding Strategies for Hyper-Growth"
 date: "2026-09-28"
+lastUpdated: "2026-12-19"
 summary: "Master modern database sharding architectures: horizontal partitioning, range vs consistent hash keys, cross-shard joins, distributed transactions (2PC vs Saga), Vitess, and Citus."
 tags: ["database", "architecture", "scaling", "backend", "postgresql", "mysql"]
 draft: false
@@ -21,21 +22,12 @@ When you cross that threshold, you trade single-node relational guarantees (ACID
 
 Before splitting your database into shards, ensure you have exhausted these intermediate steps:
 
-```
-Scaling Stages:
-1. Index Optimization & Slow Query Tuning (EXPLAIN ANALYZE)
-      │ (hit CPU/IOPS limits)
-      ▼
-2. Read/Write Splitting (Primary for writes, Replicas for reads)
-      │ (write throughput saturates primary node)
-      ▼
-3. Table Partitioning (PostgreSQL declarative partitioning / MySQL partition)
-      │ (single machine disk/memory/lock contention saturated)
-      ▼
-4. Functional Partitioning (Extract Auth, Billing, Analytics to isolated DBs)
-      │ (a single domain table like `orders` or `events` exceeds 1 node capacity)
-      ▼
-5. Horizontal Sharding (Split identical table schema across N database nodes)
+```mermaid
+flowchart TD
+    S1["1. Index Optimization & Slow Query Tuning<br/>(EXPLAIN ANALYZE)"] -->|"Hit CPU/IOPS limits"| S2["2. Read/Write Splitting<br/>(Primary for writes, Replicas for reads)"]
+    S2 -->|"Write throughput saturates primary"| S3["3. Table Partitioning<br/>(PostgreSQL declarative / MySQL partition)"]
+    S3 -->|"Single node disk/RAM/lock contention"| S4["4. Functional Partitioning<br/>(Extract Auth, Billing, Analytics to isolated DBs)"]
+    S4 -->|"Single domain table exceeds 1 node"| S5["5. Horizontal Sharding<br/>(Split identical schema across N nodes)"]
 ```
 
 If a single table exceeds **500M+ rows**, write operations generate continuous lock contention, and WAL/redo replication lag grows faster than replicas can ingest, you need horizontal sharding.
@@ -53,9 +45,9 @@ Rows are routed based on continuous value ranges (e.g., `created_at` date ranges
 * **Pros:** Easy to query date/ID ranges within a single shard; trivial to archive older data by dropping an entire shard.
 * **Cons (Major):** Severe **write hotspotting**. All new writes hit the highest range shard (e.g., today's date), leaving older shards idle while the newest node chokes.
 
-### Strategy B: Hash-Based Sharding (Consistent Hashing)
+### Strategy B: Hash-Based Sharding (Modulo vs. Consistent Hashing)
 
-Pass the sharding key through a cryptographic or fast non-cryptographic hash function (like MurmurHash3 or xxHash) modulo the number of shards, or map onto a consistent hash ring with virtual nodes:
+Pass the sharding key through a fast non-cryptographic hash function (like MurmurHash3 or xxHash). Simple **modulo hashing** routes via `hash(key) % N`, which distributes writes evenly but remaps nearly `(N-1)/N` keys whenever `N` changes. Production sharded databases avoid that reshuffle by mapping keys onto **virtual shards (or a consistent hash ring with virtual nodes)**, then assigning virtual shards to physical nodes:
 
 $$\text{Shard ID} = \text{hash}(\text{sharding\_key}) \pmod N$$
 
@@ -67,13 +59,13 @@ class ShardRouter:
         self.shard_count = shard_count
 
     def get_shard_id(self, entity_id: str) -> int:
-        # MurmurHash3 ensures uniform distribution across shards
-        hash_val = mmh3.hash(str(entity_id))
-        return abs(hash_val) % self.shard_count
+        # Simple modulo routing (use a virtual-shard ring when planning live resharding)
+        hash_val = mmh3.hash(str(entity_id), signed=False)
+        return hash_val % self.shard_count
 
 router = ShardRouter(shard_count=8)
-print(router.get_shard_id("user_98314"))  # -> Shard 3
-print(router.get_shard_id("user_98315"))  # -> Shard 7
+print(router.get_shard_id("user_98314"))
+print(router.get_shard_id("user_98315"))
 ```
 
 * **Pros:** Uniform distribution of reads and writes across all nodes. No write hotspots.
@@ -109,7 +101,7 @@ class ShardedDatabaseManager:
 
     def get_shard_for_tenant(self, tenant_id: str) -> int:
         import hashlib
-        h = int(hashlib.md5(tenant_id.encode()).hexdigest(), 16)
+        h = int.from_bytes(hashlib.blake2b(tenant_id.encode(), digest_size=8).digest(), "big")
         return h % len(self.pools)
 
     async def execute_query(
@@ -148,10 +140,12 @@ You can no longer rely on `AUTO_INCREMENT` or PostgreSQL `BIGSERIAL` sequences b
 * **UUIDv7:** Time-ordered 128-bit UUIDs (good database index locality, no central coordination).
 * **Snowflake IDs:** 64-bit integers composed of `[Timestamp (41 bits) | Worker ID (10 bits) | Sequence (12 bits)]`. Generates millions of sortable unique IDs per second without database locks.
 
-```
-Snowflake 64-Bit Structure:
-[ 1 bit sign ] [ 41 bits timestamp (ms) ] [ 10 bits machine/shard ID ] [ 12 bits sequence ]
-```
+| Bit Segment | Width | Purpose |
+| :--- | :--- | :--- |
+| **Sign bit** | 1 bit | Always `0` to keep the ID a positive signed 64-bit integer |
+| **Timestamp (ms)** | 41 bits | Milliseconds since custom epoch (~69 years of sortable time) |
+| **Worker / Shard ID** | 10 bits | Up to 1,024 independent generator nodes |
+| **Sequence** | 12 bits | Up to 4,096 unique IDs per millisecond per worker |
 
 ### 2. Cross-Shard Joins
 
@@ -172,11 +166,21 @@ A transaction coordinator asks all participating shards: "Can you commit?" (Prep
 #### The Saga Pattern with Transactional Outbox
 Replace synchronous distributed locks with asynchronous compensating transactions:
 
-```
-1. [Shard 1] Deduct $100 from Account A -> Write "MoneyDebited" event to local `outbox` table (Atomic local commit)
-2. CDC worker reads `outbox` -> Publishes to Kafka
-3. Worker reads Kafka -> [Shard 2] Credit $100 to Account B
-4. If Shard 2 fails permanently -> Emit "CreditFailed" event -> Compensating transaction on Shard 1 to refund $100 to Account A
+```mermaid
+sequenceDiagram
+    participant S1 as Shard 1 (Account A)
+    participant CDC as Debezium / Outbox Worker
+    participant K as Kafka
+    participant S2 as Shard 2 (Account B)
+
+    S1->>S1: Deduct $100 + insert MoneyDebited into local outbox (atomic)
+    CDC->>S1: Tail outbox table
+    CDC->>K: Publish MoneyDebited
+    K->>S2: Worker credits $100 to Account B
+    alt Shard 2 fails permanently
+        S2-->>K: Emit CreditFailed
+        K-->>S1: Run compensating refund of $100 to Account A
+    end
 ```
 
 ---
@@ -187,9 +191,9 @@ Instead of maintaining custom routing layers in your application code, modern ar
 
 | Approach | Examples | How It Works | Best For |
 |---|---|---|---|
-| **Transparent Proxy** | [Vitess](https://vitess.io/) (MySQL), [Citus](https://www.citusdata.com/) (Postgres) | Sits between application and standard MySQL/Postgres. App speaks standard SQL; proxy parses AST and routes shards. | Scaling existing monolithic relational databases without rewriting application SQL. |
+| **Transparent Proxy / DB Extension** | [Vitess](https://vitess.io/) (MySQL proxy), [Citus](https://www.citusdata.com/) (PostgreSQL extension) | Vitess sits as a proxy (`vtgate`) in front of MySQL; Citus runs inside PostgreSQL as a coordinator/worker extension. Both parse SQL and route shards transparently. | Scaling existing monolithic relational databases without rewriting application SQL. |
 | **Distributed SQL (Native)** | [CockroachDB](https://www.cockroachlabs.com/), [TiDB](https://docs.pingcap.com/tidb/stable), Google Spanner | Storage engine is natively distributed (Raft consensus + LSM trees/Pebble). Shards (ranges) split and rebalance automatically. | Greenfield cloud-native systems needing horizontal writes with standard ACID transactions. |
-| **App-Level Sharding** | Custom Router / Hibernate Shards / SQLAlchemy Routing | Application explicitly selects connection string based on entity ID. | Extreme high throughput where proxy latency overhead (1–2ms) is unacceptable. |
+| **App-Level Sharding** | Custom Router / Apache ShardingSphere / SQLAlchemy Routing | Application explicitly selects connection string based on entity ID. | Extreme high throughput where proxy latency overhead (1–2ms) is unacceptable. |
 
 ---
 

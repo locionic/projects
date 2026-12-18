@@ -2,7 +2,7 @@
 title: "eBPF & XDP ở quy mô lớn: Giảm thiểu DDoS 10 triệu gói/giây & Lọc cấp độ driver"
 images: ['/static/images/ebpf-xdp-ddos-mitigation-packet-filtering.webp']
 date: '2026-10-25'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["ebpf", "security", "networking", "linux", "c"]
 category: Tech
 draft: false
@@ -43,11 +43,11 @@ Kiến trúc giảm thiểu của chúng tôi bao gồm:
 1.  **Chương trình XDP (C):** Được triển khai trực tiếp đến NIC. Chương trình này thực hiện phân tích cú pháp và lọc gói tin ban đầu dựa trên địa chỉ IP, giao thức và số cổng. Nó tận dụng các bản đồ BPF để đưa vào danh sách đen động và bộ đếm.
 2.  **Bản đồ BPF:**
     *   `BPF_MAP_TYPE_LPM_TRIE`: Để đưa vào danh sách đen IP khớp tiền tố dài nhất (LPM) hiệu quả. Điều này cho phép chặn toàn bộ mạng con hoặc các IP riêng lẻ.
-    *   `BPF_MAP_TYPE_ARRAY`: Đối với bộ đếm gói tin trên mỗi CPU, cung cấp khả năng hiển thị thời gian thực về lưu lượng truy cập bị loại bỏ.
+    *   `BPF_MAP_TYPE_PERCPU_ARRAY`: Đối với bộ đếm gói tin trên mỗi CPU không khóa (lock-free), cung cấp khả năng hiển thị thời gian thực về lưu lượng bị loại bỏ mà không gây tranh chấp atomic giữa các CPU.
 3.  **Agent không gian người dùng (Go/Python/Rust):**
     *   Tải chương trình XDP và gắn nó vào giao diện mạng mục tiêu.
     *   Quản lý bản đồ `LPM_TRIE`, thêm/xóa các IP bị đưa vào danh sách đen dựa trên thông tin tình báo mối đe dọa bên ngoài hoặc phát hiện bất thường cục bộ.
-    *   Đọc và tổng hợp các bộ đếm từ bản đồ `ARRAY`, hiển thị chúng qua Prometheus.
+    *   Đọc và cộng tổng các bộ đếm theo từng CPU từ bản đồ `PERCPU_ARRAY`, hiển thị chúng qua Prometheus.
 
 ### LPM Trie để đưa vào danh sách đen IP động
 
@@ -63,42 +63,39 @@ Một bản đồ `LPM_TRIE` lý tưởng để đưa vào danh sách đen IP do
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_endian.h>
 
-// Define a structure for LPM trie keys
-// This structure is critical for the LPM trie map.
-// The 'prefixlen' field determines how many bits of the 'data' field are used for matching.
-// For IPv4, prefixlen can be 32 for a host match, or less for a subnet.
-// For IPv6, prefixlen can be 128 for a host match.
-struct bpf_lpm_trie_key {
+// Define a custom structure for IPv4 LPM trie keys
+// (Named ipv4_lpm_key to avoid colliding with kernel's struct bpf_lpm_trie_key in <linux/bpf.h>)
+struct ipv4_lpm_key {
     __u32 prefixlen; // Must be the first field
     __u32 ip_addr;   // IPv4 address in network byte order
 };
 
 // Map for blacklisted IPs (LPM Trie)
-// Key: bpf_lpm_trie_key (prefixlen + IP)
+// Key: ipv4_lpm_key (prefixlen + IP)
 // Value: __u8 (e.g., 1 to indicate blacklisted)
 struct {
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
     __uint(max_entries, 10240); // Max 10k blacklist entries
-    __uint(key_size, sizeof(struct bpf_lpm_trie_key));
+    __uint(key_size, sizeof(struct ipv4_lpm_key));
     __uint(value_size, sizeof(__u8));
     __uint(map_flags, BPF_F_NO_PREALLOC); // Don't preallocate all memory
 } blacklist_ips SEC(".maps");
 
-// Map for packet counters (per-CPU array)
+// Map for packet counters (lock-free per-CPU array)
 // Key: __u32 (index for counter type, e.g., 0 for dropped, 1 for passed)
-// Value: __u64 (counter)
+// Value: __u64 (counter per CPU)
 struct {
-    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 2); // 0: dropped_packets, 1: passed_packets
     __uint(key_size, sizeof(__u32));
     __uint(value_size, sizeof(__u64));
 } xdp_stats_map SEC(".maps");
 
-// Helper macro to increment a counter in the xdp_stats_map
+// Helper function to increment a per-CPU counter without atomic contention
 static __always_inline void increment_counter(__u32 index) {
     __u64 *counter = bpf_map_lookup_elem(&xdp_stats_map, &index);
     if (counter) {
-        __sync_fetch_and_add(counter, 1);
+        *counter += 1;
     }
 }
 
@@ -108,7 +105,7 @@ int xdp_ddos_mitigator(struct xdp_md *ctx) {
     void *data = (void *)(long)ctx->data;
 
     struct ethhdr *eth = data;
-    if (eth + 1 > data_end) {
+    if ((void *)(eth + 1) > data_end) {
         return XDP_PASS; // Malformed Ethernet header
     }
 
@@ -118,12 +115,17 @@ int xdp_ddos_mitigator(struct xdp_md *ctx) {
     }
 
     struct iphdr *iph = data + sizeof(*eth);
-    if (iph + 1 > data_end) {
+    if ((void *)(iph + 1) > data_end) {
         return XDP_PASS; // Malformed IP header
     }
 
+    // Validate IPv4 header length (minimum 5 * 4 = 20 bytes)
+    if (iph->ihl < 5) {
+        return XDP_PASS;
+    }
+
     // Check if source IP is blacklisted
-    struct bpf_lpm_trie_key key = {
+    struct ipv4_lpm_key key = {
         .prefixlen = 32, // Exact match for source IP
         .ip_addr = iph->saddr // Source IP in network byte order
     };
@@ -205,28 +207,26 @@ Một agent không gian người dùng chịu trách nhiệm tải chương trì
 package main
 
 import (
-	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
-	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
-	"net/http"
 )
 
-//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall" bpf bpf_ddos_mitigator.c -- -I./headers
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc clang -cflags "-O2 -g -Wall" bpf bpf_ddos_mitigator.c
 
-// bpf_lpm_trie_key matches the C struct
-type bpfLpmTrieKey struct {
+// ipv4LpmKey matches the C struct ipv4_lpm_key
+type ipv4LpmKey struct {
 	Prefixlen uint32
-	IPAddr    uint32 // Network byte order
+	IPAddr    [4]byte // Network byte order regardless of host endianness
 }
 
 var (
@@ -277,15 +277,15 @@ func main() {
 	// Fallback to XDP_FLAGS_SKB_MODE if driver mode fails.
 	l, err := link.AttachXDP(link.XDPOptions{
 		Program:   objs.XdpDdosMitigator,
-		Interface: iface,
-		Flags:     uint32(link.XDPDriverMode),
+		Interface: iface.Index,
+		Flags:     link.XDPDriverMode,
 	})
 	if err != nil {
 		log.Printf("Failed to attach XDP in driver mode, trying SKB mode: %v", err)
 		l, err = link.AttachXDP(link.XDPOptions{
 			Program:   objs.XdpDdosMitigator,
-			Interface: iface,
-			Flags:     uint32(link.XDPSkbMode),
+			Interface: iface.Index,
+			Flags:     link.XDPSkbMode,
 		})
 		if err != nil {
 			log.Fatalf("Failed to attach XDP in SKB mode: %v", err)
@@ -293,7 +293,13 @@ func main() {
 	}
 	defer l.Close()
 
-	log.Printf("Successfully attached XDP program to interface %q (ID: %d)", ifaceName, objs.XdpDdosMitigator.ID())
+	progInfo, err := objs.XdpDdosMitigator.Info()
+	if err != nil {
+		log.Printf("Successfully attached XDP program to interface %q", ifaceName)
+	} else {
+		id, _ := progInfo.ID()
+		log.Printf("Successfully attached XDP program to interface %q (ID: %d)", ifaceName, id)
+	}
 
 	// Example: Add a blacklisted IP (e.g., 192.0.2.1)
 	// This would typically come from a dynamic threat feed or detection system.
@@ -301,12 +307,12 @@ func main() {
 	if blacklistIP == nil {
 		log.Fatalf("Invalid IP address")
 	}
-	key := bpfLpmTrieKey{
+	key := ipv4LpmKey{
 		Prefixlen: 32, // Exact match
-		IPAddr:    uint32(blacklistIP[0])<<24 | uint32(blacklistIP[1])<<16 | uint32(blacklistIP[2])<<8 | uint32(blacklistIP[3]),
 	}
+	copy(key.IPAddr[:], blacklistIP)
 	value := uint8(1) // Value doesn't matter, just its presence
-	if err := objs.BlacklistIps.Put(key, value); err != nil {
+	if err := objs.BlacklistIps.Put(&key, &value); err != nil {
 		log.Fatalf("Failed to add IP to blacklist: %v", err)
 	}
 	log.Printf("Added %s to blacklist.", blacklistIP.String())
@@ -330,15 +336,23 @@ func main() {
 	for {
 		select {
 		case <-ticker.C:
-			var currentDropped, currentPassed uint64
+			var droppedPerCPU, passedPerCPU []uint64
 			var zero uint32 = 0
 			var one uint32 = 1
 
-			if err := objs.XdpStatsMap.Lookup(zero, &currentDropped); err != nil {
+			if err := objs.XdpStatsMap.Lookup(&zero, &droppedPerCPU); err != nil {
 				log.Printf("Failed to lookup dropped_packets counter: %v", err)
 			}
-			if err := objs.XdpStatsMap.Lookup(one, &currentPassed); err != nil {
+			if err := objs.XdpStatsMap.Lookup(&one, &passedPerCPU); err != nil {
 				log.Printf("Failed to lookup passed_packets counter: %v", err)
+			}
+
+			var currentDropped, currentPassed uint64
+			for _, v := range droppedPerCPU {
+				currentDropped += v
+			}
+			for _, v := range passedPerCPU {
+				currentPassed += v
 			}
 
 			// Update Prometheus counters with delta
@@ -373,7 +387,7 @@ sudo ./xdp-mitigator eth0 # Replace eth0 with your network interface
 | Tính năng            | XDP (Chế độ Driver)                                | Không gian Kernel (Netfilter/iptables)                 |
 | :------------------- | :----------------------------------------------- | :----------------------------------------------------- |
 | **Điểm thực thi**    | Vòng RX của NIC, trước `sk_buff`                       | Sau khi cấp phát `sk_buff`, trong ngăn xếp kernel        |
-| **Hiệu suất**        | 10-100 Mpps/lõi (tốc độ đường truyền trên NIC hiện đại) | 1-5 Mpps/lõi (phụ thuộc nhiều vào độ phức tạp của quy tắc) |
+| **Hiệu suất**        | Khoảng benchmark điển hình: 10-25+ Mpps/lõi cho `XDP_DROP` trên NIC 25G–100G hiện đại (tùy phần cứng & kích thước gói) | ~1-5 Mpps/lõi (phụ thuộc nhiều vào độ phức tạp của quy tắc) |
 | **Chi phí CPU**      | Tối thiểu, không có `sk_buff` hoặc chuyển đổi ngữ cảnh | Đáng kể, cấp phát `sk_buff`, duyệt ngăn xếp             |
 | **Sử dụng bộ nhớ**   | Tối thiểu, không có `sk_buff` trên mỗi gói tin         | Cao, `sk_buff` trên mỗi gói tin                         |
 | **Tính linh hoạt**   | Các hàm trợ giúp BPF hạn chế, ngôn ngữ giống C     | API kernel đầy đủ, bộ quy tắc phức tạp                |
@@ -390,7 +404,7 @@ sudo ./xdp-mitigator eth0 # Replace eth0 with your network interface
 ## Những vấn đề và cách khắc phục trong sản xuất
 
 1.  **`XDP_DRV_MODE` so với `XDP_SKB_MODE`:**
-    *   **Vấn đề:** Cố gắng tải một chương trình XDP trong `XDP_DRV_MODE` trên một driver NIC không hỗ trợ nó sẽ thất bại hoặc âm thầm quay trở lại `XDP_SKB_MODE` nếu `XDP_FLAGS_UPDATE_IF_NOEXIST` được sử dụng. Hiệu suất sẽ bị suy giảm đáng kể.
+    *   **Vấn đề:** Cố gắng tải một chương trình XDP trong `XDP_DRV_MODE` trên một driver NIC không hỗ trợ nó sẽ thất bại với lỗi (ví dụ `EOPNOTSUPP`). Lưu ý `XDP_FLAGS_UPDATE_IF_NOEXIST` chỉ ngăn ghi đè chương trình đã gắn sẵn chứ không âm thầm quay về `XDP_SKB_MODE`. Việc chuyển về `XDP_SKB_MODE` vẫn hoạt động nhưng sẽ cấp phát `sk_buff` và làm giảm hiệu suất đáng kể.
     *   **Cách khắc phục:** Luôn kiểm tra `ethtool -i <interface>` cho `driver` và `firmware-version`. Tham khảo `ip link show dev <interface>` cho các cờ `xdp`. Ưu tiên `XDP_DRV_MODE` và quay trở lại `XDP_SKB_MODE` một cách duyên dáng nếu cần, nhưng hãy lưu ý đến các tác động về hiệu suất. Đối với sản xuất, hãy đảm bảo NIC của bạn (ví dụ: Intel ixgbe, i40e, mlx5) có hỗ trợ driver phù hợp.
 
 2.  **Lỗi trình xác minh eBPF:**
@@ -411,10 +425,10 @@ sudo ./xdp-mitigator eth0 # Replace eth0 with your network interface
 
 ## Bạn cũng có thể thích
 
+- [eBPF & Cilium trong Kubernetes: Định tuyến thông lượng cao, Chính sách mạng & Khả năng quan sát Hubble](/vi/blog/ebpf-cilium-kubernetes-networking-observability)
+- [eBPF trong Môi Trường Production: Quan Sát Hệ Thống Linux Với Overhead Cực Thấp, Tracing và Profiling Nhân Hệ Điều Hành](/vi/blog/ebpf-observability-linux-profiling)
 - [Kiến trúc mạng Zero Trust](/vi/blog/zero-trust-network)
-- [Kiến trúc hướng sự kiện với Kafka](/vi/blog/event-driven-kafka)
-- [Lỗi Liên kết Nội bộ Tôi Mắc Phải Trong Nhiều Năm (Và Cách Khắc Phục)](/vi/blog/internal-linking-strategy-seo)
-- [Tư vấn di chuyển từ Cypress sang Playwright: Nâng cấp chiến lược kiểm thử của bạn](/vi/blog/cypress-to-playwright-migration-consulting)
+- [Rust, Tokio & io_uring: Mạng thông lượng cao](/vi/blog/rust-tokio-io-uring-high-throughput-networking)
 
 
 ## Các câu hỏi thường gặp

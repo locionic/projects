@@ -2,7 +2,7 @@
 title: "Rustでの高スループットLinux I/O: io_uring、Tokio、ゼロコピーネットワーキング"
 images: ['/static/images/rust-tokio-io-uring-high-throughput-networking.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-19'
 tags: ["rust", "linux", "systems", "performance", "networking"]
 category: Tech
 draft: false
@@ -53,83 +53,68 @@ LinuxのI/Oパフォーマンスは、大規模なネットワークサービス
 
 ```toml
 [dependencies]
-tokio-uring = { version = "0.6", features = ["net", "fs"] }
-bytes = "1.4"
+tokio-uring = "0.5"
 log = "0.4"
 env_logger = "0.10"
 ```
 
-`net`機能は`TcpStream`、`UdpSocket`などを有効にし、`fs`はファイルI/Oを有効にします。
+`tokio-uring` 0.5では、ネットワーク（`tokio_uring::net`）およびファイルI/O（`tokio_uring::fs`）プリミティブは追加のfeatureフラグなしでデフォルトで有効になっています。
 
 ### 基本的な`tokio-uring` TCPエコーサーバー
 
-この例では、`tokio-uring`を使用したシンプルなTCPエコーサーバーを示します。`tokio_uring::start()`マクロは、`io_uring`ランタイムを初期化することに注意してください。
+この例では、`tokio-uring`を使用したシンプルなTCPエコーサーバーを示します。`tokio_uring::start()`関数は、シングルスレッドの`io_uring`ランタイムを初期化します。
 
 ```rust
 use tokio_uring::net::{TcpListener, TcpStream};
-use tokio_uring::buf::IoBuf;
-use bytes::{BytesMut, BufMut};
 use log::{info, error};
 
 const BUFFER_SIZE: usize = 4096;
 
-#[tokio_uring::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-    let addr = "127.0.0.1:8080";
-    let listener = TcpListener::bind(addr).await?;
-    info!("Listening on {}", addr);
+    tokio_uring::start(async {
+        let addr = "127.0.0.1:8080".parse()?;
+        let listener = TcpListener::bind(addr)?;
+        info!("Listening on {}", addr);
 
-    loop {
-        match listener.accept().await {
-            Ok((socket, peer_addr)) => {
-                info!("Accepted connection from {}", peer_addr);
-                tokio_uring::spawn(async move {
-                    if let Err(e) = handle_connection(socket).await {
-                        error!("Error handling connection from {}: {}", peer_addr, e);
-                    }
-                });
-            }
-            Err(e) => {
-                error!("Error accepting connection: {}", e);
+        loop {
+            match listener.accept().await {
+                Ok((socket, peer_addr)) => {
+                    info!("Accepted connection from {}", peer_addr);
+                    tokio_uring::spawn(async move {
+                        if let Err(e) = handle_connection(socket).await {
+                            error!("Error handling connection from {}: {}", peer_addr, e);
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("Error accepting connection: {}", e);
+                }
             }
         }
-    }
+    })
 }
 
-async fn handle_connection(mut socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
-    let mut buf = BytesMut::with_capacity(BUFFER_SIZE);
+async fn handle_connection(socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let mut buf = vec![0u8; BUFFER_SIZE];
     loop {
-        // Prepare a buffer for receiving data.
-        // `bytes::BytesMut` implements `IoBuf`, making it suitable for `tokio-uring`.
-        let (res, filled_buf) = socket.recv(buf.split_off(0).limit(BUFFER_SIZE)).await;
+        // Ownership of `buf` moves into the kernel and is returned on completion.
+        let (res, read_buf) = socket.read(buf).await;
         let bytes_read = res?;
 
         if bytes_read == 0 {
             info!("Client disconnected.");
-            break; // Client disconnected
-        }
-
-        // Advance the buffer to reflect the bytes read.
-        // `filled_buf` is the original buffer, but its `IoBuf` trait implementation
-        // ensures it's correctly sliced for the `recv` operation.
-        // We need to manually advance the `BytesMut` to reflect the data.
-        buf.unsplit(filled_buf);
-        buf.advance_mut(bytes_read);
-
-        info!("Received {} bytes: {:?}", bytes_read, &buf[..bytes_read]);
-
-        // Send the received data back.
-        // `send` takes an `IoBuf` and returns the buffer back after completion.
-        let (res, _) = socket.send(buf.split_to(bytes_read)).await;
-        let bytes_written = res?;
-
-        info!("Sent {} bytes.", bytes_written);
-
-        if bytes_written == 0 {
-            info!("Failed to send data, client likely disconnected.");
             break;
         }
+
+        info!("Received {} bytes: {:?}", bytes_read, &read_buf[..bytes_read]);
+
+        let (res, slice) = socket.write_all(read_buf.slice(..bytes_read)).await;
+        res?;
+        info!("Sent {} bytes.", bytes_read);
+
+        // Reclaim the full backing buffer for the next read iteration.
+        buf = slice.into_inner();
     }
     Ok(())
 }
@@ -139,7 +124,7 @@ async fn handle_connection(mut socket: TcpStream) -> Result<(), Box<dyn std::err
 
 ## `MSG_ZEROCOPY`によるゼロコピーネットワーキング
 
-ネットワーキングにおける`io_uring`の真の力は、ゼロコピー操作を実行できることにあります。これは、`MSG_ZEROCOPY`フラグを使用した`IORING_OP_SENDMSG`操作によって実現されます。このフラグが設定されると、カーネルはユーザー空間バッファを自身のメモリ空間に直接マッピングして送信するため、従来の`copy_from_user`システムコールを回避できます。バッファが再利用可能になったとき（つまり、データが送信されたか、送信キューに入れられたとき）に、`CQE`を介してアプリケーションに通知されます。
+ネットワーキングにおける`io_uring`の真の力は、ゼロコピー操作を実行できることにあります。これは`IORING_OP_SEND_ZC`（Linux 6.0以降）によって実現され、データをカーネルメモリにコピーする代わりにユーザー空間バッファを直接マッピングして送信します。通常の操作とは異なり、送信結果のCQEと、バッファが安全に再利用できることを示す通知CQE（`IORING_CQE_F_NOTIF`）の2つのCQEが発行されます。
 
 `tokio-uring`は、`TcpStream`の`send_zc`メソッドを通じてこの機能を提供します。
 
@@ -149,45 +134,42 @@ async fn handle_connection(mut socket: TcpStream) -> Result<(), Box<dyn std::err
 
 ```rust
 use tokio_uring::net::{TcpListener, TcpStream};
-use tokio_uring::buf::IoBuf;
-use bytes::{BytesMut, BufMut};
 use log::{info, error};
-use std::sync::Arc;
 
 const BUFFER_SIZE: usize = 4096;
-const RESPONSE_DATA: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nHello, World!";
+const RESPONSE_DATA: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\n\r\nHello, World!";
 
-#[tokio_uring::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
-    let addr = "127.0.0.1:8080";
-    let listener = TcpListener::bind(addr).await?;
-    info!("Listening on {}", addr);
+    tokio_uring::start(async {
+        let addr = "127.0.0.1:8080".parse()?;
+        let listener = TcpListener::bind(addr)?;
+        info!("Listening on {}", addr);
 
-    loop {
-        match listener.accept().await {
-            Ok((socket, peer_addr)) => {
-                info!("Accepted connection from {}", peer_addr);
-                tokio_uring::spawn(async move {
-                    if let Err(e) = handle_zero_copy_connection(socket).await {
-                        error!("Error handling zero-copy connection from {}: {}", peer_addr, e);
-                    }
-                });
-            }
-            Err(e) => {
-                error!("Error accepting connection: {}", e);
+        loop {
+            match listener.accept().await {
+                Ok((socket, peer_addr)) => {
+                    info!("Accepted connection from {}", peer_addr);
+                    tokio_uring::spawn(async move {
+                        if let Err(e) = handle_zero_copy_connection(socket).await {
+                            error!("Error handling zero-copy connection from {}: {}", peer_addr, e);
+                        }
+                    });
+                }
+                Err(e) => {
+                    error!("Error accepting connection: {}", e);
+                }
             }
         }
-    }
+    })
 }
 
-async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
-    let mut recv_buf = BytesMut::with_capacity(BUFFER_SIZE);
-    let send_buf = Arc::new(BytesMut::from(RESPONSE_DATA)); // Use Arc for shared buffer for zero-copy send
+async fn handle_zero_copy_connection(socket: TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    let mut recv_buf = vec![0u8; BUFFER_SIZE];
+    let mut send_buf = RESPONSE_DATA.to_vec();
 
     loop {
-        // Receive data (standard copy, as MSG_ZEROCOPY is for send)
-        let (res, filled_buf) = socket.recv(recv_buf.split_off(0).limit(BUFFER_SIZE)).await;
+        let (res, read_buf) = socket.read(recv_buf).await;
         let bytes_read = res?;
 
         if bytes_read == 0 {
@@ -195,16 +177,12 @@ async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dy
             break;
         }
 
-        recv_buf.unsplit(filled_buf);
-        recv_buf.advance_mut(bytes_read);
-
         info!("Received {} bytes from client.", bytes_read);
 
-        // Perform zero-copy send
-        // `send_zc` returns a future that completes when the kernel is done with the buffer.
-        // The buffer is returned, allowing reuse.
-        let (res, returned_buf) = socket.send_zc(send_buf.clone().slice(..)).await;
+        // `send_zc` returns only after the kernel emits the buffer-reuse notification CQE.
+        let (res, returned_buf) = socket.send_zc(send_buf).await;
         let bytes_written = res?;
+        send_buf = returned_buf;
 
         info!("Zero-copy sent {} bytes.", bytes_written);
 
@@ -213,8 +191,7 @@ async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dy
             break;
         }
 
-        // Clear the receive buffer for the next read
-        recv_buf.clear();
+        recv_buf = read_buf;
     }
     Ok(())
 }
@@ -225,7 +202,7 @@ async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dy
 ### ゼロコピーに関する重要な考慮事項
 
 *   **バッファのライフタイム**: `send_zc`に渡されるバッファは、`send_zc`フューチャが完了するまで有効で変更されないままでなければなりません。`tokio-uring`はバッファを返すことでこれを処理し、バッファが時期尚早にドロップされないようにします。共有される静的データの場合、`Arc<BytesMut>`または`Arc<[u8]>`が適しています。
-*   **カーネルサポート**: `MSG_ZEROCOPY`にはLinuxカーネル5.2以降が必要です。
+*   **カーネルサポート**: `IORING_OP_SEND_ZC`（`send_zc`）にはLinuxカーネル6.0以降が必要です（従来の`sendmsg` + `MSG_ZEROCOPY`は4.14以降）。
 *   **エラー処理**: `MSG_ZEROCOPY`が失敗した場合（例: カーネルメモリ不足や古いカーネルのため）、`send_zc`はエラーを返します。本番環境では、標準の`send`へのフォールバックが必要になる場合があります。
 *   **バッファ登録**: 特に同じデータを繰り返し送信する場合のパフォーマンスを最大化するには、`io_uring`を使用してバッファを`IORING_REGISTER_BUFFERS`に登録することを検討してください。`tokio-uring`はこれのために`tokio_uring::buf::BoundedBuf`と`tokio_uring::buf::FixedBuf`を提供します。
 
@@ -281,8 +258,8 @@ async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dy
     *   **修正**: アプリケーションを実行しているユーザーの`ulimit -n`を増やす。systemdサービスの場合、サービスユニットファイルで`LimitNOFILE`を設定する。
 3.  **`MSG_ZEROCOPY`の失敗**:
     *   **症状**: `send_zc`が`EOPNOTSUPP`または他のエラーを返す。
-    *   **原因**: カーネルバージョン < 5.2、または特定のネットワークドライバの制限。
-    *   **修正**: カーネルをアップグレードする。`send_zc`が失敗した場合に`TcpStream::send`へのフォールバックを実装する。
+    *   **原因**: カーネルバージョン < 6.0（`IORING_OP_SEND_ZC`の場合）、または特定のネットワークドライバの制限。
+    *   **修正**: カーネルをアップグレードする。`send_zc`が失敗した場合に`TcpStream::write`へのフォールバックを実装する。
 4.  **ゼロコピーでのバッファ管理の問題**:
     *   **症状**: データ破損、use-after-freeエラー、または予期しない動作。
     *   **原因**: `send_zc`が完了してバッファを返す前に、バッファを再利用または変更している。
@@ -338,15 +315,15 @@ async fn handle_zero_copy_connection(mut socket: TcpStream) -> Result<(), Box<dy
 ## よくある質問
 
 1.  **既存の`tokio`コードで`tokio-uring`を使用できますか？**
-    はい、`tokio-uring`は`tokio`互換ランタイムを提供します。`tokio_uring::spawn`を使用して、通常の`tokio::spawn`フューチャと並行して`io_uring`ベースのフューチャを実行できますが、最適なパフォーマンスを得るには、`io_uring`固有のI/Oを`tokio-uring`ランタイムに保持することが一般的に推奨されます。
+    はい、`tokio-uring`はシングルスレッド（`current_thread`）の`tokio`ランタイムをラップしています。`tokio_uring::start`内で通常の`tokio`タイマー、チャネル、互換ライブラリを実行でき、`tokio_uring::spawn`を使ってそのスレッド上で`!Send`な`io_uring`フューチャを生成できます。
 2.  **ネットワーキングにおいて、`io_uring`が`epoll`よりも優れている主な利点は何ですか？**
     主な利点は、バッチ処理によるシステムコールオーバーヘッドの削減と、ユーザー空間とカーネル間のゼロコピーデータ転送を実行できることです。これにより、特に大量のI/O操作において、CPU使用率の低下、スループットの向上、レイテンシの低減が実現します。
 3.  **`io_uring`は常に`epoll`よりも高速ですか？**
     常にそうとは限りません。低並行性、低スループットのアプリケーションの場合、`io_uring`のセットアップオーバーヘッドがその利点を上回る可能性があります。`io_uring`は、高並行性、高I/Oボリューム、またはゼロコピーが重要なシナリオで威力を発揮します。また、最新のLinuxカーネルが必要です。
 4.  **`tokio-uring`はゼロコピーのバッファ管理をどのように処理しますか？**
-    `tokio-uring`の`send_zc`メソッドは、`IoBuf`（`BytesMut`や`Arc<[u8]>`など）を受け取り、カーネルがバッファの処理を終えるとそれを返します。これにより、バッファのライフタイムが正しく管理され、use-after-freeの問題が防止されます。静的データの場合、`Arc`を使用して所有権を共有します。
-5.  **`io_uring`と`MSG_ZEROCOPY`のカーネル要件は何ですか？**
-    `io_uring`にはLinuxカーネル5.1以降が必要です。`MSG_ZEROCOPY`は特にLinuxカーネル5.2以降が必要です。本番環境では、安定性と機能の完全性のために、カーネル5.10 (LTS) または最近の6.xカーネルが推奨されます。
+    `tokio-uring`の`send_zc`メソッドは、`IoBuf`（`Vec<u8>`、`Bytes`、`Arc<[u8]>`など）を受け取り、カーネルが再利用可能通知CQEを発行するとそれを返します。これにより、バッファのライフタイムが正しく管理され、use-after-freeの問題が防止されます。
+5.  **`io_uring`と`send_zc`のカーネル要件は何ですか？**
+    `io_uring`にはLinuxカーネル5.1以降が必要です。`IORING_OP_SEND_ZC`（`send_zc`）にはLinuxカーネル6.0以降が必要です。本番環境では、安定性と機能の完全性のために最近の6.x LTSカーネルが推奨されます。
 
 ## 設計・運用の要点と今後のステップ
 `io_uring`は、Linuxの非同期I/Oにおける大きな進歩を表しており、高スループットアプリケーションに比類のないパフォーマンスを提供します。Rustは、その強力な型システムとパフォーマンス特性により、`io_uring`の機能を活用するのに理想的な言語です。`tokio-uring`クレートは、`io_uring`を`tokio`ベースのアプリケーションに統合するための堅牢で人間工学的な方法を提供し、開発者がゼロコピーデータ転送などの機能で非常に効率的なネットワークサービスを構築できるようにします。`io_uring`の学習曲線は従来の`epoll`よりも急峻かもしれませんが、要求の厳しいワークロードに対するパフォーマンス向上は大きく、投資に値します。
