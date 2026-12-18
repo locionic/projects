@@ -2,17 +2,19 @@
 title: 'Building Production MCP Servers on Cloudflare Workers, KV & Durable Objects'
 images: ['/static/images/cloudflare-workers-mcp-server-production.webp']
 date: '2026-10-27'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["mcp", "cloudflare", "serverless", "typescript", "agents"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "TypeScript"
-summary: 'How to build and host production Model Context Protocol (MCP) servers on Cloudflare Workers using SSE transports, KV token storage, and Durable Objects.'
+summary: 'Build and secure remote Model Context Protocol (MCP) servers on Cloudflare Workers using McpAgent Durable Objects, Streamable HTTP, Workers KV caching, and Cloudflare Access / mTLS.'
 ---
 
-This guide details the construction of Model Context Protocol (MCP) servers leveraging Cloudflare's edge computing platform. We will implement SSE and JSON-RPC 2.0 streaming transports, manage agent state with Durable Objects, cache tool results in Workers KV, and secure the endpoint using Cloudflare Access and mTLS.
+Local `stdio` Model Context Protocol (MCP) servers work well on a developer laptop, but production teams need remote MCP servers that authenticate users, maintain per-session state, and run close to external APIs without babysitting containers. **Cloudflare Workers** paired with **Durable Objects** and **Workers KV** fit remote MCP cleanly: each MCP session (`Mcp-Session-Id`) maps deterministically to a single-threaded Durable Object, while Workers KV caches expensive read-only tool outputs across edge locations.
+
+In this guide, we build a real remote MCP server using the official `@modelcontextprotocol/sdk` and Cloudflare's `agents/mcp` (`McpAgent`) runtime over **Streamable HTTP** (`/mcp`), wire up KV caching for idempotent tools, and lock down the endpoint with real `jose` JWT verification and Cloudflare mTLS (`request.cf.tlsClientAuth`).
 
 <AudioPlayer src="/static/audio/cloudflare-workers-mcp-server-production.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
@@ -36,445 +38,317 @@ This guide details the construction of Model Context Protocol (MCP) servers leve
   ]}
 />
 
-## MCP Server Architecture on Cloudflare
+---
 
-The MCP server architecture on Cloudflare Workers is designed for low-latency, high-throughput agent-to-model communication. It comprises:
+## Architecture: Why Durable Objects + KV Fit MCP
 
-1.  **Cloudflare Worker:** The primary entry point, handling request routing, authentication, and transport layer negotiation. It acts as a proxy to Durable Objects for stateful operations and interacts with KV for caching.
-2.  **Cloudflare Durable Objects:** Provides strongly consistent, globally unique, and stateful singletons for each agent session. This is crucial for maintaining conversational context and managing tool execution lifecycles.
-3.  **Cloudflare KV:** A key-value store used for caching idempotent tool execution results or frequently accessed agent configuration.
-4.  **Cloudflare Access & mTLS:** Secures the Worker endpoint, ensuring only authorized agents or clients can connect and communicate.
+Remote MCP clients (Claude Code, Cursor, custom runtimes) speak **JSON-RPC 2.0** (`initialize`, `tools/list`, `tools/call`, `resources/read`) over **Streamable HTTP** (`POST /mcp` with optional SSE upgrades on `GET /mcp`). Because an MCP session can hold per-client subscriptions, audit counters, or workspace filters, stateless load-balanced Workers alone cannot coordinate session state cleanly.
 
-### Transport Layer Implementation
+```mermaid
+flowchart LR
+    Client["MCP Client<br/>(Claude Code / Cursor / SDK)"] -->|"POST /mcp (Streamable HTTP)<br/>Bearer JWT / Access + mTLS"| Edge["Cloudflare Worker<br/>(Auth Gate + Router)"]
+    Edge -->|"Mcp-Session-Id routing"| DO["Durable Object<br/>(McpAgent + SQLite State)"]
+    DO -->|"Cache lookup / write (TTL)"| KV[("Workers KV<br/>Idempotent Tool Cache")]
+    DO -->|"Upstream API / DB"| API["Internal Services"]
+```
 
-MCP specifies both streaming and request/response patterns. We will focus on SSE for streaming agent responses and JSON-RPC 2.0 over HTTP for structured requests and responses, including streaming.
+- **Cloudflare Worker (Entrypoint):** Verifies Cloudflare Access JWTs (or OAuth 2.1 Bearer tokens) and optional mTLS client certificates before forwarding to the MCP handler.
+- **Durable Object (`McpAgent`):** Acts as a strongly consistent, single-threaded actor per MCP session, handling the MCP protocol lifecycle and persisting session state in embedded SQLite storage.
+- **Workers KV:** Caches read-only, deterministic tool results (e.g., metrics lookups or schema metadata) with explicit TTLs so repeated calls across different sessions avoid hammering upstream APIs.
 
-#### Server-Sent Events (SSE)
+---
 
-SSE provides a unidirectional, persistent connection from the server to the client, ideal for streaming model outputs.
+## 1. Wrangler Configuration (`wrangler.toml`)
+
+A common deployment failure is forgetting the `[[migrations]]` block—Cloudflare requires a migration tag (`new_sqlite_classes`) the first time you deploy a SQLite-backed Durable Object:
+
+```toml
+name = "prod-mcp-server"
+main = "src/index.ts"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[durable_objects.bindings]]
+name = "MCP_OBJECT"
+class_name = "OpsMcpAgent"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OpsMcpAgent"]
+
+[[kv_namespaces]]
+binding = "TOOL_CACHE"
+id = "<YOUR_KV_NAMESPACE_ID>"
+
+[vars]
+ACCESS_TEAM_DOMAIN = "https://your-team.cloudflareaccess.com"
+ACCESS_AUD = "<YOUR_CLOUDFLARE_ACCESS_AUD_TAG>"
+REQUIRE_MTLS = "true"
+```
+
+Install the dependencies:
+
+```bash
+npm install agents @modelcontextprotocol/sdk zod jose
+```
+
+---
+
+## 2. Implementing the Stateful `McpAgent` Durable Object
+
+Instead of hand-rolling fragile `ReadableStream` controllers or inventing custom RPC names, extend Cloudflare's `McpAgent` and register typed tools with `McpServer` + `zod`. The runtime speaks real MCP (`initialize`, `tools/list`, `tools/call`) over Streamable HTTP automatically.
 
 ```typescript
-// src/worker.ts
-import { DurableObjectNamespace } from '@cloudflare/workers-types';
+// src/mcp-agent.ts
+import { McpAgent } from 'agents/mcp';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
 
-interface Env {
-  AGENT_SESSION: DurableObjectNamespace;
+export interface Env {
+  MCP_OBJECT: DurableObjectNamespace<OpsMcpAgent>;
   TOOL_CACHE: KVNamespace;
-  // Cloudflare Access configuration, e.g., AUDIENCE_TAG
-  AUDIENCE_TAG: string;
+  ACCESS_TEAM_DOMAIN: string;
+  ACCESS_AUD: string;
+  REQUIRE_MTLS?: string;
 }
+
+interface SessionState {
+  toolCalls: number;
+  lastServiceQueried: string | null;
+}
+
+export class OpsMcpAgent extends McpAgent<Env, SessionState> {
+  server = new McpServer({
+    name: 'ops-telemetry-mcp',
+    version: '1.0.0',
+  });
+
+  initialState: SessionState = {
+    toolCalls: 0,
+    lastServiceQueried: null,
+  };
+
+  async init() {
+    this.server.tool(
+      'get_service_health',
+      'Fetch cached p95 latency and error rate for an internal service.',
+      {
+        service: z.string().regex(/^[a-z0-9-]+$/).max(64),
+        windowMinutes: z.number().int().min(5).max(1440).default(15),
+      },
+      async ({ service, windowMinutes }) => {
+        // Canonical cache key for idempotent read-only tool
+        const cacheKey = `health:v1:${service}:${windowMinutes}`;
+        const cached = await this.env.TOOL_CACHE.get(cacheKey);
+
+        let payload: {
+          service: string;
+          windowMinutes: number;
+          p95LatencyMs: number;
+          errorRatePct: number;
+          cacheHit: boolean;
+        };
+
+        if (cached) {
+          payload = { ...JSON.parse(cached), cacheHit: true };
+        } else {
+          // Replace with real telemetry backend call (Prometheus / Datadog / ClickHouse)
+          const fresh = {
+            service,
+            windowMinutes,
+            p95LatencyMs: 41.2,
+            errorRatePct: 0.12,
+          };
+          await this.env.TOOL_CACHE.put(cacheKey, JSON.stringify(fresh), {
+            expirationTtl: 60, // Minimum KV TTL is 60 seconds
+          });
+          payload = { ...fresh, cacheHit: false };
+        }
+
+        // Strongly consistent per-session state persisted in DO SQLite
+        this.setState({
+          toolCalls: this.state.toolCalls + 1,
+          lastServiceQueried: service,
+        });
+
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        };
+      }
+    );
+
+    this.server.tool(
+      'get_session_summary',
+      'Inspect how many tool calls have run in the current MCP session.',
+      {},
+      async () => ({
+        content: [{ type: 'text', text: JSON.stringify(this.state, null, 2) }],
+      })
+    );
+  }
+}
+```
+
+Note that Workers KV enforces a **minimum `expirationTtl` of 60 seconds**. Never store mutable session counters or write-locks in KV because KV is eventually consistent across edge PoPs; keep mutable state inside the Durable Object (`this.setState` or `this.ctx.storage.sql`).
+
+---
+
+## 3. Securing the Worker Entrypoint (Cloudflare Access JWT + mTLS)
+
+Validate authentication **before** delegating to the Durable Object so unauthenticated traffic never wakes or bills a Durable Object instance.
+
+Two critical Cloudflare security details people frequently get wrong:
+
+1. **JWT validation must verify the cryptographic signature and `aud`/`iss` claims** against Cloudflare Access's JWKS endpoint (`/cdn-cgi/access/certs`) using `jose`.
+2. **mTLS verification lives on `request.cf.tlsClientAuth`**, not an arbitrary `CF-Client-Cert` header (headers can be spoofed unless stripped at the edge; `request.cf` is populated by Cloudflare's TLS terminator).
+
+```typescript
+// src/index.ts
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { OpsMcpAgent, type Env } from './mcp-agent';
+
+export { OpsMcpAgent };
+
+const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+
+function getJwks(teamDomain: string) {
+  let jwks = jwksCache.get(teamDomain);
+  if (!jwks) {
+    jwks = createRemoteJWKSet(new URL(`${teamDomain}/cdn-cgi/access/certs`));
+    jwksCache.set(teamDomain, jwks);
+  }
+  return jwks;
+}
+
+async function authorizeRequest(request: Request, env: Env): Promise<Response | null> {
+  // 1. Optional mTLS check via Cloudflare's TLS metadata (never trust raw client headers)
+  if (env.REQUIRE_MTLS === 'true') {
+    const tlsAuth = (request.cf as { tlsClientAuth?: { certVerified?: string } } | undefined)
+      ?.tlsClientAuth;
+    if (tlsAuth?.certVerified !== 'SUCCESS') {
+      return new Response('Valid mTLS client certificate required', { status: 403 });
+    }
+  }
+
+  // 2. Verify Cloudflare Access JWT signature, issuer, and audience
+  const token =
+    request.headers.get('CF-Access-Jwt-Assertion') ??
+    request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '');
+
+  if (!token) {
+    return new Response('Unauthorized', { status: 401 });
+  }
+
+  try {
+    await jwtVerify(token, getJwks(env.ACCESS_TEAM_DOMAIN), {
+      issuer: env.ACCESS_TEAM_DOMAIN,
+      audience: env.ACCESS_AUD,
+    });
+    return null;
+  } catch {
+    return new Response('Invalid or expired token', { status: 401 });
+  }
+}
+
+const mcpHandler = OpsMcpAgent.serve('/mcp', { binding: 'MCP_OBJECT' });
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    // mTLS and Cloudflare Access validation
-    const clientCert = request.headers.get('CF-Client-Cert');
-    if (!clientCert) {
-      return new Response('mTLS certificate required', { status: 401 });
-    }
-    // Further validation of clientCert against expected CAs or subject DNs
-    // For Cloudflare Access, validate JWT from CF-Access-Jwt-Assertion header
-    const jwt = request.headers.get('CF-Access-Jwt-Assertion');
-    if (!jwt || !await validateCloudflareAccessJWT(jwt, env.AUDIENCE_TAG)) {
-      return new Response('Unauthorized', { status: 401 });
+    if (url.pathname === '/health') {
+      return Response.json({ status: 'ok' });
     }
 
-    if (url.pathname.startsWith('/agent/stream/')) {
-      const agentId = url.pathname.split('/')[3];
-      if (!agentId) {
-        return new Response('Agent ID required', { status: 400 });
-      }
-
-      // Get Durable Object for the agent session
-      const id = env.AGENT_SESSION.idFromName(agentId);
-      const stub = env.AGENT_SESSION.get(id);
-
-      // Forward the request to the Durable Object
-      return stub.fetch(request);
-    }
-
-    // Handle JSON-RPC 2.0 or other requests
-    if (url.pathname.startsWith('/agent/rpc/')) {
-      const agentId = url.pathname.split('/')[3];
-      if (!agentId) {
-        return new Response('Agent ID required', { status: 400 });
-      }
-
-      const id = env.AGENT_SESSION.idFromName(agentId);
-      const stub = env.AGENT_SESSION.get(id);
-      return stub.fetch(request);
+    if (url.pathname === '/mcp') {
+      const authError = await authorizeRequest(request, env);
+      if (authError) return authError;
+      return mcpHandler.fetch(request, env, ctx);
     }
 
     return new Response('Not Found', { status: 404 });
   },
 };
-
-// Placeholder for Cloudflare Access JWT validation
-// In a production environment, use a library or Cloudflare's own validation endpoint
-async function validateCloudflareAccessJWT(jwt: string, audienceTag: string): Promise<boolean> {
-  // Example: Fetch JWKS from Cloudflare Access and verify signature and audience
-  // This is a simplified example. Production code requires robust JWT validation.
-  try {
-    const response = await fetch(`https://your-team.cloudflareaccess.com/cdn-cgi/access/certs`);
-    const jwks = await response.json();
-    // ... perform JWT validation using a library like 'jose' ...
-    // Check 'aud' claim against audienceTag
-    return true; // Placeholder
-  } catch (e) {
-    console.error('JWT validation failed:', e);
-    return false;
-  }
-}
 ```
 
-#### JSON-RPC 2.0 Streaming
+Test locally with `npx wrangler dev` (set `REQUIRE_MTLS = "false"` in `.dev.vars` during local development) and inspect tools using the official MCP Inspector (`npx @modelcontextprotocol/inspector`).
 
-JSON-RPC 2.0 can be adapted for streaming by sending multiple JSON-RPC notifications or responses over a single HTTP connection, typically using `Transfer-Encoding: chunked` or by leveraging SSE's `data:` field. For simplicity and leveraging existing SSE infrastructure, we'll demonstrate how a Durable Object can push JSON-RPC messages via SSE.
-
-```typescript
-// src/durable_object.ts
-import { DurableObjectState, DurableObjectEnv } from '@cloudflare/workers-types';
-
-interface AgentSessionState {
-  // Example: current model context, tool states, etc.
-  context: string[];
-  toolResults: Record<string, any>;
-}
-
-export class AgentSession {
-  state: DurableObjectState;
-  env: DurableObjectEnv;
-  private sessions: WebSocket[] = []; // For WebSocket-based streaming (alternative to SSE)
-  private sseControllers: ReadableStreamDefaultController<Uint8Array>[] = []; // For SSE
-
-  constructor(state: DurableObjectState, env: DurableObjectEnv) {
-    this.state = state;
-    this.env = env;
-    this.state.blockConcurrencyWhile(async () => {
-      // Initialize state from storage if available
-      const storedState = await this.state.storage.get<AgentSessionState>('agentState');
-      if (storedState) {
-        // Restore state
-      } else {
-        // Initialize new state
-        await this.state.storage.put('agentState', { context: [], toolResults: {} });
-      }
-    });
-  }
-
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-
-    if (url.pathname.endsWith('/stream')) {
-      // Handle SSE connection
-      const { readable, writable } = new TransformStream();
-      const writer = writable.getWriter();
-
-      // SSE headers
-      const headers = {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-      };
-
-      // Create a controller to push data
-      const controller = new ReadableStreamDefaultController<Uint8Array>();
-      this.sseControllers.push(controller);
-
-      // Send initial connection message
-      await writer.write(new TextEncoder().encode('event: connected\ndata: {}\n\n'));
-
-      // Clean up on disconnect
-      request.signal.addEventListener('abort', () => {
-        const index = this.sseControllers.indexOf(controller);
-        if (index > -1) {
-          this.sseControllers.splice(index, 1);
-        }
-        writer.close();
-      });
-
-      return new Response(new ReadableStream({
-        start(c) {
-          Object.assign(controller, c); // Assign the actual controller
-        },
-        cancel() {
-          const index = this.sseControllers.indexOf(controller);
-          if (index > -1) {
-            this.sseControllers.splice(index, 1);
-          }
-        }
-      }), { headers });
-
-    } else if (url.pathname.endsWith('/rpc')) {
-      // Handle JSON-RPC 2.0 requests
-      if (request.method !== 'POST') {
-        return new Response('Method Not Allowed', { status: 405 });
-      }
-
-      try {
-        const rpcRequest = await request.json() as { jsonrpc: string; method: string; params?: any; id?: string | number; };
-
-        if (rpcRequest.jsonrpc !== '2.0') {
-          return this.jsonRpcErrorResponse(-32600, 'Invalid Request', rpcRequest.id);
-        }
-
-        let rpcResponse: any;
-        switch (rpcRequest.method) {
-          case 'agent.executeTool':
-            rpcResponse = await this.executeTool(rpcRequest.params, rpcRequest.id);
-            break;
-          case 'agent.getContext':
-            rpcResponse = await this.getContext(rpcRequest.id);
-            break;
-          case 'agent.sendMessage':
-            rpcResponse = await this.sendMessage(rpcRequest.params, rpcRequest.id);
-            break;
-          default:
-            rpcResponse = this.jsonRpcErrorResponse(-32601, 'Method not found', rpcRequest.id);
-        }
-
-        // Push updates to SSE clients if applicable
-        if (rpcRequest.method === 'agent.sendMessage') {
-          this.broadcastSSE('agentMessage', rpcResponse.result);
-        }
-
-        return new Response(JSON.stringify(rpcResponse), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-
-      } catch (e: any) {
-        console.error('JSON-RPC error:', e);
-        return this.jsonRpcErrorResponse(-32700, 'Parse error', null);
-      }
-    }
-
-    return new Response('Not Found', { status: 404 });
-  }
-
-  private async executeTool(params: any, id?: string | number): Promise<any> {
-    const { toolName, args } = params;
-    const cacheKey = `tool:${toolName}:${JSON.stringify(args)}`;
-
-    // Check KV cache first
-    const cachedResult = await this.env.TOOL_CACHE.get(cacheKey);
-    if (cachedResult) {
-      this.broadcastSSE('toolCacheHit', { toolName, args, result: JSON.parse(cachedResult) });
-      return { jsonrpc: '2.0', result: JSON.parse(cachedResult), id };
-    }
-
-    // Simulate tool execution
-    console.log(`Executing tool: ${toolName} with args:`, args);
-    await new Promise(resolve => setTimeout(resolve, 500)); // Simulate work
-
-    const result = {
-      output: `Result of ${toolName} with args ${JSON.stringify(args)}`,
-      timestamp: Date.now(),
-    };
-
-    // Store result in KV cache (e.g., for 1 hour)
-    await this.env.TOOL_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: 3600 });
-
-    // Update Durable Object state
-    const agentState = await this.state.storage.get<AgentSessionState>('agentState');
-    if (agentState) {
-      agentState.toolResults[toolName] = result;
-      await this.state.storage.put('agentState', agentState);
-    }
-
-    this.broadcastSSE('toolExecuted', { toolName, args, result });
-    return { jsonrpc: '2.0', result, id };
-  }
-
-  private async getContext(id?: string | number): Promise<any> {
-    const agentState = await this.state.storage.get<AgentSessionState>('agentState');
-    return { jsonrpc: '2.0', result: agentState?.context || [], id };
-  }
-
-  private async sendMessage(params: any, id?: string | number): Promise<any> {
-    const { message } = params;
-    // Simulate model processing and response
-    console.log('Agent received message:', message);
-    await new Promise(resolve => setTimeout(resolve, 200));
-
-    const modelResponse = `Echo: ${message}`;
-
-    // Update Durable Object state
-    const agentState = await this.state.storage.get<AgentSessionState>('agentState');
-    if (agentState) {
-      agentState.context.push(`User: ${message}`);
-      agentState.context.push(`Model: ${modelResponse}`);
-      await this.state.storage.put('agentState', agentState);
-    }
-
-    this.broadcastSSE('modelResponse', { message: modelResponse });
-    return { jsonrpc: '2.0', result: { response: modelResponse }, id };
-  }
-
-  private jsonRpcErrorResponse(code: number, message: string, id: string | number | null): any {
-    return {
-      jsonrpc: '2.0',
-      error: { code, message },
-      id,
-    };
-  }
-
-  private broadcastSSE(event: string, data: any) {
-    const encoder = new TextEncoder();
-    const message = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    const encodedMessage = encoder.encode(message);
-
-    this.sseControllers.forEach(controller => {
-      try {
-        controller.enqueue(encodedMessage);
-      } catch (e) {
-        console.error('Failed to enqueue SSE message:', e);
-        // Consider removing disconnected controllers here
-      }
-    });
-  }
-}
-```
-
-### Durable Objects for Agent Session Management
-
-Each MCP agent session requires persistent state. Durable Objects provide this by offering a single instance of a class that lives on a single Cloudflare data center, handling all requests for a given ID. This ensures strong consistency for agent state.
-
-```typescript
-// wrangler.toml
-name = "mcp-worker"
-main = "src/worker.ts"
-compatibility_date = "2024-01-01"
-compatibility_flags = ["nodejs_compat"]
-
-[[kv_namespaces]]
-binding = "TOOL_CACHE"
-id = "YOUR_KV_NAMESPACE_ID" # Replace with your KV namespace ID
-
-[[durable_objects.bindings]]
-name = "AGENT_SESSION"
-class_name = "AgentSession"
-script_name = "mcp-worker" # Refers to the worker itself, where the DO class is defined
-```
-
-### Caching with Workers KV
-
-Workers KV is used for caching idempotent tool execution results. This reduces redundant computation and external API calls, improving response times and reducing costs.
-
-```typescript
-// Inside AgentSession.executeTool method
-const cacheKey = `tool:${toolName}:${JSON.stringify(args)}`;
-const cachedResult = await this.env.TOOL_CACHE.get(cacheKey);
-if (cachedResult) {
-  // ... return cached result ...
-}
-// ... execute tool, then cache result ...
-await this.env.TOOL_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: 3600 });
-```
-
-### Security with Cloudflare Access and mTLS
-
-Securing MCP endpoints is critical. Cloudflare Access provides identity-aware proxying, and mTLS ensures that both the client and server authenticate each other using X.509 certificates.
-
-1.  **Cloudflare Access:** Configure an Access Application for your Worker. This will protect the endpoint with your identity provider (IdP). The Worker then validates the `CF-Access-Jwt-Assertion` header.
-2.  **mTLS:** Enable mTLS for your hostname in Cloudflare. Clients must present a valid client certificate issued by a trusted CA configured in Cloudflare. The Worker can inspect the `CF-Client-Cert` header for certificate details.
-
-```typescript
-// src/worker.ts (excerpt)
-// mTLS and Cloudflare Access validation
-const clientCert = request.headers.get('CF-Client-Cert');
-if (!clientCert) {
-  return new Response('mTLS certificate required', { status: 401 });
-}
-// Further validation of clientCert against expected CAs or subject DNs
-const jwt = request.headers.get('CF-Access-Jwt-Assertion');
-if (!jwt || !await validateCloudflareAccessJWT(jwt, env.AUDIENCE_TAG)) {
-  return new Response('Unauthorized', { status: 401 });
-}
-```
+---
 
 ## Architecture Tradeoffs
 
-| Feature | Cloudflare Workers/DO | Traditional Backend (e.g., Node.js/Redis) |
+| Feature | Cloudflare Workers + Durable Objects | Traditional Node.js / FastAPI + Redis |
 |---|---|---|
-| **Scalability** | Automatic, global, per-request | Requires manual scaling, load balancers, regional deployment |
-| **State Management** | Durable Objects (strong consistency, single-threaded per ID) | Redis/Postgres (external service, eventual consistency possible) |
-| **Latency** | Edge execution, low latency | Higher latency due to centralized data centers |
-| **Cost Model** | Per-request, per-compute-time, per-storage | Server instances, bandwidth, database, ops |
-| **Developer Experience** | TypeScript-first, `wrangler` CLI, integrated platform | Broader ecosystem, more control over OS/runtime |
-| **Security** | Integrated Access/mTLS, DDoS protection | Requires manual configuration of WAF, VPN, auth services |
-| **Vendor Lock-in** | High for Durable Objects, KV | Lower, more portable code |
+| **Session Coordination** | Deterministic single-threaded DO per session ID | Sticky sessions or distributed Redis locks |
+| **State Durability** | SQLite-backed DO storage (up to 10 GB per DO on Paid plans) | External Postgres / Redis cluster |
+| **Cold Start & Scaling** | Instant edge isolates, zero cluster ops | Container autoscaling & pod warmup |
+| **Long-Running Tools** | Offload heavy jobs (>30s CPU) to Cloudflare Queues or Workflows | Direct background workers / Celery |
+| **Portability** | Tied to Cloudflare DO & KV bindings | Portable across any cloud / Kubernetes |
+
+---
 
 ## Production Gotchas & Troubleshooting
 
-1.  **Durable Object Cold Starts:** The first request to a Durable Object ID after a period of inactivity can experience higher latency as the DO instance is initialized.
-    *   **Fix:** For critical agents, consider "warming up" DOs by sending a dummy request periodically. Design clients to tolerate initial latency spikes.
-2.  **KV Eventual Consistency:** While KV is fast, it's eventually consistent. If you write to KV and immediately read from a different Worker instance, you might get stale data.
-    *   **Fix:** For data requiring strong consistency, store it directly in the Durable Object's storage. KV is best for cache-like data where staleness is acceptable.
-3.  **SSE Connection Management:** Browser SSE clients automatically reconnect. Custom clients need robust reconnection logic with exponential backoff.
-    *   **Fix:** Implement client-side reconnection with `Last-Event-ID` to resume streams from the last known event. The Durable Object should store a history of events to replay if `Last-Event-ID` is present.
-4.  **Durable Object `blockConcurrencyWhile` Misuse:** Overusing `blockConcurrencyWhile` or performing long-running operations within it can lead to deadlocks or increased latency for subsequent requests to the same DO.
-    *   **Fix:** Only use `blockConcurrencyWhile` for critical initialization or state restoration. Perform long-running tasks (e.g., external API calls) outside of it, or use `Promise.all` with `state.waitUntil` for concurrent background tasks.
-5.  **mTLS Certificate Rotation:** Client certificates have expiration dates.
-    *   **Fix:** Implement a robust certificate rotation strategy for your agents. Cloudflare Access can help manage client identities, reducing the burden of direct certificate management.
-6.  **Cloudflare Access JWT Validation:** Manually validating JWTs is complex.
-    *   **Fix:** Use a battle-tested JWT library (e.g., `jose`) and ensure you fetch the JWKS from the correct Cloudflare Access endpoint and validate all claims (`aud`, `iss`, `exp`, `nbf`).
+1. **Do not treat Workers KV as strongly consistent:** Writes propagate globally within seconds (up to ~60s). Use KV only for idempotent read caches, never for rate-limit counters or session locks.
+2. **Avoid heavy work inside `blockConcurrencyWhile`:** Durable Objects gate incoming requests while `blockConcurrencyWhile` runs. Restrict it to lightweight initialization; run upstream `fetch()` calls inside normal tool handlers so I/O yields cleanly.
+3. **Never return raw stack traces to the LLM:** Catch upstream errors inside tool handlers and return `{ isError: true, content: [{ type: 'text', text: 'Service temporarily unavailable' }] }` so the model can recover without leaking internal hostnames or secrets.
+4. **Enforce strict Zod validation on every tool parameter:** Treat LLM-generated arguments like untrusted user input—validate regexes, integer bounds, and enum allowlists before touching any database or internal API.
 
+---
+
+## Frequently Asked Questions
+
+<FAQ>
+  <Question>Should new remote MCP servers use Streamable HTTP or legacy HTTP+SSE?</Question>
+  <Answer>
+    Use **Streamable HTTP** (`/mcp`), which replaced the older dual-endpoint HTTP+SSE transport in the 2025-03-26 MCP specification. It uses a single `/mcp` endpoint, works cleanly through standard CDNs and corporate proxies, and supports both JSON responses and upgraded SSE streams.
+  </Answer>
+
+  <Question>How much state can a single Cloudflare Durable Object store?</Question>
+  <Answer>
+    SQLite-backed Durable Objects (configured via `new_sqlite_classes`) support up to **10 GB of storage per Durable Object** on the Workers Paid plan (with a 2 MB per-row limit). For multi-megabyte binary artifacts or logs, store blobs in Cloudflare R2 and keep object keys in DO SQLite.
+  </Answer>
+
+  <Question>How do I handle tools that run longer than Worker CPU limits?</Question>
+  <Answer>
+    Trigger a **Cloudflare Workflow** or push a job onto **Cloudflare Queues**, return a `jobId` immediately from the first MCP tool call, and expose a companion `check_job_status` tool (or push MCP progress notifications over the active stream once the Workflow completes).
+  </Answer>
+</FAQ>
+
+---
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "In a production MCP server built on Cloudflare Workers, why is Cloudflare Durable Objects chosen for managing agent state, particularly for conversational context and tool execution lifecycles, over simply storing state in Cloudflare KV?",
+      "question": "Why should mutable MCP session state live in a Cloudflare Durable Object while idempotent tool responses can be cached in Workers KV?",
       "options": [
-        "Durable Objects offer lower latency for state access compared to KV, which is critical for real-time agent interactions.",
-        "Durable Objects provide strongly consistent, globally unique singletons, ensuring that all requests for a specific agent session interact with the same stateful instance, which is essential for maintaining conversational flow and preventing race conditions.",
-        "KV is primarily designed for large object storage, making it less efficient for the small, frequently updated state typical of agent sessions.",
-        "Durable Objects automatically handle state persistence across Worker invocations, whereas KV requires explicit read/write operations for every state change."
+        "Workers KV cannot store JSON strings.",
+        "Durable Objects provide strongly consistent, single-threaded execution per session ID, whereas Workers KV is eventually consistent and optimized for high-read caching with a minimum 60-second TTL.",
+        "Durable Objects automatically bypass JWT authentication.",
+        "Workers KV can only be read from a single region."
       ],
       "correctAnswer": 1,
-      "explanation": "Durable Objects are chosen for agent state management because they provide strongly consistent, globally unique singletons. This is crucial for maintaining conversational context and managing tool execution lifecycles, as it ensures that all interactions for a given agent session are routed to and processed by the same stateful instance, preventing inconsistencies and race conditions inherent in distributed systems. While KV can store state, it lacks the strong consistency and singleton guarantees that Durable Objects offer for managing active, mutable session state."
+      "explanation": "Durable Objects guarantee strong consistency and serialize state mutations for a given session ID, preventing race conditions. Workers KV is eventually consistent across edge PoPs, making it ideal for caching read-only tool outputs rather than coordinating mutable session state."
     },
     {
-      "question": "When implementing both SSE for streaming agent responses and JSON-RPC 2.0 over HTTP for structured request-response pairs in an MCP server, what is a key architectural tradeoff or operational consideration?",
+      "question": "What is the reliable way to verify a client's mTLS certificate inside a Cloudflare Worker?",
       "options": [
-        "Implementing both SSE and JSON-RPC 2.0 significantly increases the complexity of client-side integration, as clients must manage two distinct communication protocols.",
-        "Using SSE for responses and JSON-RPC for requests optimizes for different interaction patterns: SSE is ideal for continuous, unidirectional updates from the server, while JSON-RPC provides a structured, bidirectional request/response mechanism, offering flexibility for various agent-to-model communication needs.",
-        "The overhead of maintaining two separate transport layer implementations on the Cloudflare Worker can lead to higher operational costs and increased cold start times.",
-        "JSON-RPC 2.0 is inherently more secure than SSE, making the combination necessary to meet strict security compliance requirements for all data transfers."
+        "Check whether a `User-Agent` header contains `mTLS`.",
+        "Inspect `request.cf.tlsClientAuth.certVerified === 'SUCCESS'`, which is populated by Cloudflare's TLS termination layer.",
+        "Read an unverified custom header sent by the browser.",
+        "Decode the TLS handshake manually inside JavaScript."
       ],
       "correctAnswer": 1,
-      "explanation": "The key tradeoff is that implementing both SSE and JSON-RPC 2.0 allows the MCP server to optimize for different interaction patterns. SSE is excellent for pushing continuous, real-time updates (like streaming agent responses) from the server to the client without requiring the client to poll. JSON-RPC 2.0, on the other hand, provides a structured, synchronous or asynchronous request/response mechanism suitable for explicit commands, tool invocations, and structured data exchange. This dual approach offers greater flexibility and efficiency for the diverse communication needs of an MCP server, rather than being a primary concern about increased complexity or cost."
+      "explanation": "Cloudflare populates `request.cf.tlsClientAuth` after terminating and validating the client certificate against your configured CA. Checking `certVerified === 'SUCCESS'` avoids trusting spoofable HTTP headers."
     }
   ]
 } />
 
-
 ## You Might Also Like
 
+- [Remote MCP Server with Streamable HTTP & OAuth 2.1 in Production](/en/blog/remote-mcp-server-streamable-http-production)
 - [Serverless Edge AI with Cloudflare Workers: D1, Vectorize & Streaming RAG Guide (2026)](/en/blog/cloudflare-workers-d1-vectorize-edge-ai)
-- [Understanding Retrieval-Augmented Generation (RAG)](/en/blog/understanding-rag)
-- [Vector Databases for Production RAG (2026): Pinecone vs Qdrant vs Milvus vs pgvector](/en/blog/vector-databases-rag)
-- [Building Production RAG with pgvector & Hybrid Search](/en/blog/pgvector-hybrid-search-rag-guide)
-
-
-## Frequently Asked Questions
-
-1.  **How do I handle long-running tool executions that exceed Worker limits?**
-    Durable Objects have a 30-second CPU time limit per invocation, but can keep connections open for up to 5 minutes. For truly long-running tasks (e.g., hours), offload them to an external service (e.g., a queue processing system like Cloudflare Queues or a dedicated backend) and use the Durable Object to poll for results or receive webhooks. The DO can then push the result via SSE.
-
-2.  **Can I use WebSockets instead of SSE for streaming?**
-    Yes, Cloudflare Workers fully support WebSockets. You would establish a WebSocket connection to the Durable Object, and the DO would manage a list of connected `WebSocket` objects to broadcast messages. SSE is simpler for unidirectional server-to-client streaming, while WebSockets are better for bidirectional, low-latency communication.
-
-3.  **How do I manage multiple concurrent requests to a single Durable Object?**
-    Durable Objects process requests serially by default, ensuring strong consistency. If a request involves an `await` call, other requests can be processed concurrently up to that `await`. For CPU-bound tasks, they are truly serialized. This simplifies state management but can be a bottleneck if requests are not designed to yield. Design your DO methods to be efficient and avoid blocking operations.
-
-4.  **What's the best way to store large agent contexts or model states?**
-    Durable Object storage has limits (currently 128KB per key, 1MB total for a single transaction, 10MB total for a single DO). For larger states, consider:
-    *   **Chunking:** Split large objects into multiple keys.
-    *   **External Storage:** Store large blobs in R2 (Cloudflare's S3-compatible storage) and store R2 object pointers in the Durable Object.
-    *   **Compression:** Compress data before storing it.
-
-5.  **How do I test Durable Objects locally?**
-    `wrangler dev` supports Durable Objects, allowing you to test your DO logic and interactions with the Worker locally. It simulates the DO environment, making local development efficient.
+- [Building Reliable AI Agents with MCP: The Complete Guide](/en/blog/building-reliable-ai-agents-with-mcp)
+- [Claude Code CLI Architecture (2026): MCP Tools, Subagents, Hooks & Headless CI](/en/blog/claude-code-cli-architecture-custom-tools)

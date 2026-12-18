@@ -2,505 +2,321 @@
 title: "LLM推論における連続動的バッチ処理：Orca、vLLM、TGIのレイテンシベンチマーク"
 images: ['/static/images/continuous-batching-llm-serving-orca-tgi-vllm.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "llm", "performance", "systems", "python"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: "LLM推論における連続動的バッチ処理について、Orca、vLLM、TGIのレイテンシベンチマークを、本番環境レベルのアーキテクチャとコード例で網羅的に解説する総合ガイドです。"
+summary: "Orca・vLLM・Hugging Face TGI におけるイテレーション単位の連続動的バッチ処理の仕組みと、OpenAI 互換ストリーミング API を使った公正な TTFT・ITL・スループット計測手法を解説します。"
 ---
 
-大規模言語モデル（LLM）の推論サービスには、高いスループットと低いレイテンシーが求められます。従来の静的バッチ処理では、リクエストをグループ化してまとめて処理するため、著しい非効率性がありました。短いリクエストがバッチ内の最も長いリクエストの完了を待つことが多く、GPUサイクルの無駄や、Time to First Token (TTFT) および Inter-Token Latency (ITL) の増加につながっていました。継続的動的バッチ処理は、トークンを反復的に処理することでこの問題に対処し、スケジューラが各デコードステップで新しいリクエストを動的に追加したり、既存のリクエストをプリエンプト（中断）したりできるようにします。このドキュメントでは、継続的バッチ処理の原則、実装戦略、パフォーマンス特性について詳しく説明し、vLLMとHuggingFace TGIのベンチマークを行います。
+単純な静的バッチ処理は高価な GPU を最も簡単に無駄遣いする方法です。8 件のバッチのうち 7 件が 30 トークンで完了し、1 件だけが 500 トークン生成する場合、完了済みの 7 件は最後のリクエストが `<eos>` に到達するまで VRAM とバッチ枠を占有し続けます。Orca（OSDI 2022）で提唱され、現在 **vLLM** や **Hugging Face TGI** の標準となった **連続動的バッチ処理（Continuous Batching）** は、スケジューリングの粒度を *リクエスト単位* から *1トークンごとのデコードステップ単位* へ引き下げます。
+
+バッチ全体の完了を待たず、終わったシーケンスを即座に追い出して新しいリクエストを次のステップへ組み込むことで、多様な長さが混在する本番トラフィックでも **Time to First Token（TTFT）** と **Inter-Token Latency（ITL）** を抑えながら 3〜10 倍のスループット向上を実現できます。
 
 <AudioPlayer src="/static/audio/continuous-batching-llm-serving-orca-tgi-vllm-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
-
 <InteractiveToolCard tool="llm-pricing" />
 
-## 静的バッチ処理の非効率性
+---
 
-静的バッチ処理では、固定数のリクエストがグループ化されます。バッチが形成されると、バッチ内のすべてのリクエストは、最も長いシーケンスが完了するまで処理されます。これにより、「ヘッドオブラインブロッキング」問題が発生します。8つのリクエストのバッチを考えてみましょう。そのうち7つのリクエストは20トークンを必要とし、1つのリクエストは500トークンを必要とします。7つの短いリクエストは、500トークンのリクエストが完了するまでGPUメモリに保持され、リソースを消費します。これは、TTFTが重要なインタラクティブアプリケーションにとって特に有害です。
+## 静的バッチ処理が GPU を遊ばせる理由
 
-根本的な問題は、長いシーケンスを待っている間、短いシーケンスのデコードフェーズ中にGPU使用率が大幅に低下することです。完了したシーケンスのKVキャッシュは割り当てられたままですが、使用されません。
+自己回帰 LLM のデコード段階は、小バッチでは **メモリ帯域律速** です。1 トークン生成するたびにモデルの全重みを GPU の HBM から読み込む必要があるため、BF16 の 16 GB 重みを読み込んで 1 トークンだけ生成する時間も、32 トークン並列に生成する時間もほぼ変わりません。
+
+静的バッチ処理は **ヘッドオブラインブロッキング** によってこの効率を崩します。
 
 ```mermaid
 flowchart TD
-    subgraph StaticBatch["静的バッチ処理 (バッチ単位の直列化)"]
+    subgraph StaticBatch["静的バッチ処理（リクエスト単位の同期バリア）"]
         direction TB
-        S1["Req 1 (20 tokens) ─── 完了 ─── ⏸️ アイドル状態でVRAM占有"]
-        S2["Req 2 (40 tokens) ────── 完了 ─── ⏸️ アイドル状態でVRAM占有"]
-        S3["Req 3 (500 tokens) ────────────────────────────────── トークン生成中..."]
-        S_New["Req 4 (t=21に到着) ─── 🛑 Req 3が完了するまでキューでブロック"]
+        S1["Req 1 (30 tokens) -> 早期完了 -> VRAM と枠をアイドル占有"]
+        S2["Req 2 (45 tokens) -> 早期完了 -> VRAM と枠をアイドル占有"]
+        S3["Req 3 (500 tokens) -> まだ生成中..."]
+        S4["Req 4 (Step 31 で到着) -> Req 3 完了までキュー待機"]
     end
 
-    subgraph ContinuousBatch["継続的動的バッチ処理 (Orca / vLLM / TGI)"]
+    subgraph ContinuousBatch["連続動的バッチ処理（ステップ単位スケジューラ）"]
         direction TB
-        C1["イテレーション t=20: [Req 1, Req 2, Req 3] を並行デコード"]
-        C2["Req 1 が t=20 で完了 ──> 直ちにVRAM解放＆レスポンスをストリーミング"]
-        C3["イテレーション t=21: スケジューラが Req 4 を実行中バッチに即座に充填"]
-        C4["⚡ GPUバブルの無駄を排除、>90%の計算リソース稼働率を維持"]
+        C1["Step 30: Req 1, Req 2, Req 3 が同時に 1 トークン生成"]
+        C2["Step 30 終了: Req 1 が EOS 到達 -> KV ブロックを即解放"]
+        C3["Step 31: スケジューラが Req 4 を即座に実行中バッチへ投入"]
+        C4["長短混在トラフィックでも HBM 帯域を高効率に維持"]
         C1 --> C2 --> C3 --> C4
     end
 ```
 
-## 継続的動的バッチ処理：イテレーションレベルのスケジューリング
+---
 
-Orca、vLLM、TGIなどのシステムによって開拓された継続的動的バッチ処理は、リクエストの処理方法を根本的に変えます。シーケンス全体をバッチ処理する代わりに、各デコードイテレーションで*トークン*をバッチ処理します。これにより、以下のことが可能になります。
+## 現代のスケジューラの3要素：Orca・PagedAttention・Chunked Prefill
 
-1.  **動的なバッチサイズ:** 各ステップでバッチサイズが変動し、利用可能な容量を新しいリクエストで埋めることでGPU使用率を最大化します。
-2.  **プリエンプションとスケジューリング:** 新しいリクエストが到着したり、既存のリクエストが完了したりすると、スケジューラはバッチを再評価できます。GPUメモリが制約されている場合、優先度の低いリクエストや実行時間の長いリクエストをプリエンプト（退去）させて、新しい優先度の高いリクエストのためのスペースを確保できます。
-3.  **レイテンシーの削減:** 短いリクエストは、長いリクエストを待つことなく迅速に完了できるため、TTFTが大幅に改善されます。
+本番推論エンジンは Orca のイテレーション単位ループに3つの最適化を重ねています。
 
-### Orcaのイテレーションレベルのスケジューリング
+1. **イテレーション単位スケジューリング（Orca）:** 毎ステップ終了時に完了シーケンスを外し、待機リクエストを差し込んでデコードバッチを常に飽和させます。
+2. **ブロック単位 KV キャッシュ（vLLM PagedAttention / TGI）:** `max_model_len` 分の連続領域を事前確保せず、固定サイズ（例：16 トークン単位）のブロックを必要時に割り当てます。断片化をなくし、共通システムプロンプトを **Automatic Prefix Caching** で共有できます。
+3. **Chunked Prefill（`--enable-chunked-prefill`）:** 8,000 トークンの長い Prefill は計算律速で 200 ms 以上 GPU を占有し、他のデコード中ユーザーの ITL を跳ね上げます。Chunked Prefill は `--max-num-batched-tokens`（例：`2048`〜`4096`）で Prefill を分割し、デコードトークンと同一ステップに混載します。
 
-Orcaは、イテレーションレベルのスケジューリングの概念を導入しました。各デコードステップで、スケジューラは現在のバッチに含めるリクエストを決定します。この決定は、残りのシーケンス長、優先度、利用可能なGPUメモリなどの要因に基づいて行われます。重要な洞察は、LLM推論が一度に1つのトークンを生成する反復プロセスであるということです。この粒度でスケジューリングの決定を行うことで、リソースをはるかに効率的に管理できます。
+### KV キャッシュのプリエンプション：Recompute vs. Swap
 
-### KVキャッシュ管理とプリエンプション
+KV ブロックが枯渇すると、スケジューラは優先度の低いリクエストを一時退避します。
 
-継続的バッチ処理の重要なコンポーネントは、効率的なキーバリュー（KV）キャッシュ管理です。KVキャッシュは、生成された各トークンのアテンションキーと値を格納し、シーケンス長とともに増加します。GPUメモリが枯渇すると、プリエンプション戦略が採用されます。
+- **Recompute 方式:** KV ブロックを即解放し、空きが出た時点でプロンプト＋既生成トークンを再度 Prefill します。最新 GPU と Chunked Prefill の組み合わせ（vLLM V1 を含む）では、PCIe 経由の転送より再計算の方が高速・単純な場合が多くなっています。
+- **Swap 方式:** KV ブロックをホスト CPU RAM へ退避・復帰させます。PCIe 帯域が十分に広く、再計算コストが転送時間を上回る超長文でのみ有利です。
 
-1.  **再計算（Recompute）:** プリエンプトされたリクエストのKVキャッシュは破棄されます。リクエストが再スケジュールされると、そのKVキャッシュは最後に生成されたトークンまでゼロから再計算する必要があります。これは計算コストが高いですが、実装はより簡単です。
-2.  **スワップ（Swap）:** プリエンプトされたリクエストのKVキャッシュは、GPUメモリからCPUメモリ（またはディスク）にスワップされます。リクエストが再スケジュールされると、そのKVキャッシュはGPUメモリにスワップバックされます。これは再計算よりも高速ですが、慎重なメモリ管理が必要であり、CPU-GPU転送が遅い場合はレイテンシーが発生する可能性があります。
+---
 
-vLLMのような最新のシステムは、オペレーティングシステムの仮想メモリページングと同様に、固定サイズのブロックでKVキャッシュメモリを管理するPagedAttentionを利用しています。これにより、非連続な割り当てとKVキャッシュブロックの効率的な共有が可能になり、メモリの断片化がさらに減少し、使用率が向上します。
+## vLLM と TGI の正しい起動方法（OpenAI 互換ストリーミング）
 
-## ベンチマーク設定
+よくあるベンチマークの失敗は、オフライン向けの同期 API である `vllm.LLM` を FastAPI でラップしてしまうことです。これでは `AsyncLLMEngine` の連続バッチ処理と正しいストリーミング TTFT 計測が機能しません。両エンジンとも本番と同じ OpenAI 互換の `POST /v1/chat/completions`（`"stream": true`）サーバーで比較してください。
 
-一般的なLLMであるLlama-2-7b-chat-hfをNVIDIA A100 80GB GPU上で使用し、vLLMとHuggingFace TGIのベンチマークを行います。さまざまな並行処理レベルでのTTFTとITLに焦点を当てます。
-
-### メトリクス
-
-*   **Time to First Token (TTFT):** リクエストがサーバーによって受信されてから、最初の出力トークンが生成されるまでの経過時間。知覚される応答性にとって重要です。
-*   **Inter-Token Latency (ITL):** 後続のトークン生成間の平均時間。システムの定常状態のスループットを反映します。
-
-### 環境
-
-*   **GPU:** NVIDIA A100 80GB
-*   **モデル:** `meta-llama/Llama-2-7b-chat-hf`
-*   **ロードジェネレーター:** `asyncio`と`httpx`を使用したPythonスクリプト
-*   **並行処理:** 1, 4, 8, 16, 32の同時リクエスト
-*   **プロンプト長:** 50から200トークンの間でランダムにサンプリング
-*   **最大新規トークン数:** 100から500トークンの間でランダムにサンプリング
-
-### コード: vLLMサーバー
-
-まず、vLLMサーバーをセットアップします。vLLMがインストールされていることを確認してください（`pip install vllm`）。
-
-```python
-# vllm_server.py
-import os
-from vllm import LLM, SamplingParams
-from fastapi import FastAPI, Request
-from pydantic import BaseModel
-import uvicorn
-import time
-
-# Configuration
-MODEL_NAME = "meta-llama/Llama-2-7b-chat-hf"
-GPU_MEMORY_UTILIZATION = 0.9 # Adjust based on your GPU and model size
-
-# Initialize LLM
-print(f"Loading model: {MODEL_NAME}...")
-llm = LLM(
-    model=MODEL_NAME,
-    tensor_parallel_size=1, # Single GPU
-    gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-    trust_remote_code=True,
-    dtype="bfloat16" # Use bfloat16 for better performance on A100
-)
-print("Model loaded.")
-
-app = FastAPI()
-
-class GenerateRequest(BaseModel):
-    prompt: str
-    max_new_tokens: int = 256
-    temperature: float = 0.7
-    top_p: float = 0.95
-    do_sample: bool = True
-
-@app.post("/generate")
-async def generate(request: GenerateRequest):
-    sampling_params = SamplingParams(
-        n=1,
-        temperature=request.temperature,
-        top_p=request.top_p,
-        max_tokens=request.max_new_tokens,
-        stop=["</s>"], # Llama-2 specific stop token
-        do_sample=request.do_sample
-    )
-
-    start_time = time.time()
-    outputs = await llm.generate_async(request.prompt, sampling_params)
-    end_time = time.time()
-
-    first_token_time = -1 # Placeholder, vLLM doesn't expose this directly in sync API
-    # For accurate TTFT, you'd typically stream tokens and measure when the first one arrives.
-    # For this benchmark, we'll approximate TTFT from the client side.
-
-    generated_text = outputs[0].outputs[0].text
-    num_output_tokens = len(outputs[0].outputs[0].token_ids)
-
-    return {
-        "generated_text": generated_text,
-        "num_output_tokens": num_output_tokens,
-        "total_time_s": end_time - start_time,
-        "first_token_time_s": first_token_time # Will be calculated client-side
-    }
-
-if __name__ == "__main__":
-    # To run: python vllm_server.py
-    # Then in another terminal: uvicorn vllm_server:app --host 0.0.0.0 --port 8000 --workers 1
-    uvicorn.run(app, host="0.0.0.0", port=8000, workers=1)
-
-```
-
-vLLMサーバーを実行します。
-```bash
-python vllm_server.py
-# In a separate terminal:
-uvicorn vllm_server:app --host 0.0.0.0 --port 8000 --workers 1
-```
-
-### コード: TGIサーバー
-
-TGIをインストールします（`pip install text-generation-inference`）。
-次に、TGI Dockerコンテナを実行します。
+### 1. vLLM サーバー起動
 
 ```bash
-# TGI server command
-# Ensure you have Docker and NVIDIA Container Toolkit installed
-docker run --gpus all -p 8080:80 -v ~/.cache/huggingface:/data ghcr.io/huggingface/text-generation-inference:1.4 --model-id meta-llama/Llama-2-7b-chat-hf --dtype bfloat16 --max-input-length 1024 --max-total-tokens 2048
+pip install -U vllm
+
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 4096 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching
 ```
 
-### コード: ベンチマーククライアント
+### 2. Hugging Face TGI サーバー起動
 
-このクライアントは、リクエストを同時に送信し、TTFTとITLを測定します。
+```bash
+docker run --gpus all --shm-size 1g -p 8080:80 \
+  -e HF_TOKEN="$HF_TOKEN" \
+  -v ~/.cache/huggingface:/data \
+  ghcr.io/huggingface/text-generation-inference:3.2 \
+  --model-id meta-llama/Llama-3.1-8B-Instruct \
+  --dtype bfloat16 \
+  --max-input-tokens 4096 \
+  --max-total-tokens 8192 \
+  --max-batch-prefill-tokens 4096
+```
+
+---
+
+## 公正なストリーミングベンチマーククライアント
+
+一方のストリーミング TTFT を、もう一方の非ストリーミング合計時間と比較してはいけません。以下のスクリプトは任意の OpenAI 互換サーバーに対して同一条件で **TTFT**・**ITL**・**P95 TTFT**・**総スループット（tok/s）** を計測します。
 
 ```python
 # benchmark_client.py
 import asyncio
-import httpx
+import json
+import statistics
 import time
-import random
-import numpy as np
-from typing import List, Dict
+from dataclasses import dataclass
 
-# Configuration
-VLLM_ENDPOINT = "http://localhost:8000/generate"
-TGI_ENDPOINT = "http://localhost:8080/generate" # TGI uses /generate for non-streaming
-MODEL_NAME = "meta-llama/Llama-2-7b-chat-hf"
+import httpx
 
-# Prompt templates for Llama-2
-PROMPT_TEMPLATES = [
-    "<s>[INST] {prompt} [/INST]",
-    "<s>[INST] <<SYS>>\nYou are a helpful, respectful and honest assistant. Always answer as helpfully as possible, while being safe. Your answers should not include any harmful, unethical, racist, sexist, toxic, dangerous, or illegal content. Please ensure that your responses are socially unbiased and positive in nature. If a question does not make any sense, or is not factually coherent, explain why instead of answering something incorrect. Do not share false information.\n<</SYS>>\n\n{prompt} [/INST]"
+MODEL_ID = "meta-llama/Llama-3.1-8B-Instruct"
+
+PROMPTS = [
+    "Explain how paged virtual memory prevents external fragmentation in 3 paragraphs.",
+    "Write a Python asyncio producer-consumer queue with graceful shutdown on SIGINT.",
+    "Compare B-trees and LSM-trees for write-heavy telemetry workloads.",
+    "Summarize the tradeoffs between FP8, AWQ INT4, and BF16 LLM inference.",
 ]
 
-# Example prompts
-BASE_PROMPTS = [
-    "Explain the concept of quantum entanglement in simple terms.",
-    "Write a short story about a detective solving a mystery in a futuristic city.",
-    "Describe the economic impact of artificial intelligence on the job market.",
-    "What are the main differences between classical and quantum computing?",
-    "Provide a detailed recipe for authentic Italian lasagna.",
-    "Discuss the ethical implications of autonomous vehicles.",
-    "Summarize the plot of 'Dune' by Frank Herbert.",
-    "Explain the process of photosynthesis.",
-    "Write a poem about the beauty of the night sky.",
-    "What is the significance of the 'butterfly effect' in chaos theory?"
-]
 
-def generate_random_prompt(min_len=50, max_len=200):
-    base = random.choice(BASE_PROMPTS)
-    # Pad with random words to reach desired length
-    words = base.split()
-    while len(" ".join(words)) < min_len:
-        words.append(random.choice(BASE_PROMPTS).split()[0]) # Add a random word
-    prompt = " ".join(words[:random.randint(len(words), len(words) + 50)]) # Add some variability
-    return random.choice(PROMPT_TEMPLATES).format(prompt=prompt)
+@dataclass
+class RequestMetrics:
+    ok: bool
+    ttft_s: float = 0.0
+    total_s: float = 0.0
+    output_chunks: int = 0
+    inter_chunk_latencies: list[float] | None = None
 
-async def send_request(client: httpx.AsyncClient, endpoint: str, prompt: str, max_new_tokens: int):
-    request_payload = {
-        "prompt": prompt,
-        "max_new_tokens": max_new_tokens,
+
+async def send_streaming_request(
+    client: httpx.AsyncClient,
+    base_url: str,
+    prompt: str,
+    max_tokens: int,
+) -> RequestMetrics:
+    payload = {
+        "model": MODEL_ID,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
         "temperature": 0.7,
-        "top_p": 0.95,
-        "do_sample": True
+        "stream": True,
     }
 
-    start_time = time.time()
+    t_start = time.perf_counter()
+    first_token_at: float | None = None
+    prev_token_at: float | None = None
+    itls: list[float] = []
+    chunks = 0
+
     try:
-        # For TGI, we need to stream to get TTFT accurately
-        if "8080" in endpoint: # Heuristic for TGI
-            async with client.stream("POST", endpoint, json=request_payload, timeout=60.0) as response:
-                response.raise_for_status()
-                first_token_received = False
-                ttft = -1
-                tokens = []
-                token_gen_times = []
+        async with client.stream(
+            "POST",
+            f"{base_url}/v1/chat/completions",
+            json=payload,
+            timeout=120.0,
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    break
 
-                async for chunk in response.aiter_bytes():
-                    if not first_token_received:
-                        ttft = time.time() - start_time
-                        first_token_received = True
+                event = json.loads(data)
+                delta = event["choices"][0].get("delta", {})
+                if not delta.get("content"):
+                    continue
 
-                    # TGI streaming format is Server-Sent Events (SSE)
-                    # We need to parse it to extract tokens
-                    try:
-                        chunk_str = chunk.decode('utf-8')
-                        for line in chunk_str.split('\n'):
-                            if line.startswith('data:'):
-                                data = line[len('data:'):].strip()
-                                if data == '[DONE]':
-                                    break
-                                token_data = json.loads(data)
-                                if 'token' in token_data and 'text' in token_data['token']:
-                                    tokens.append(token_data['token']['text'])
-                                    token_gen_times.append(time.time())
-                    except json.JSONDecodeError:
-                        # Handle incomplete JSON chunks
-                        pass
+                now = time.perf_counter()
+                if first_token_at is None:
+                    first_token_at = now
+                elif prev_token_at is not None:
+                    itls.append(now - prev_token_at)
+                prev_token_at = now
+                chunks += 1
 
-                total_time = time.time() - start_time
-                num_output_tokens = len(tokens)
-
-                itl = -1
-                if num_output_tokens > 1:
-                    itl = np.mean(np.diff(token_gen_times))
-
-                return {
-                    "ttft": ttft,
-                    "itl": itl,
-                    "total_time": total_time,
-                    "num_output_tokens": num_output_tokens,
-                    "success": True
-                }
-        else: # vLLM non-streaming endpoint for simplicity in this benchmark
-            response = await client.post(endpoint, json=request_payload, timeout=60.0)
-            response.raise_for_status()
-            data = response.json()
-
-            # Approximate TTFT for vLLM as total_time / num_output_tokens for non-streaming
-            # This is a simplification; a true streaming client would be needed for accurate TTFT.
-            # For this benchmark, we'll use total_time as a proxy for TTFT for vLLM,
-            # and focus on TGI's streaming TTFT.
-            num_output_tokens = data.get("num_output_tokens", 0)
-            total_time = time.time() - start_time
-
-            # For vLLM, without streaming, ITL is hard to measure accurately from client
-            # We'll report total time / tokens as an average token generation time.
-            avg_token_gen_time = total_time / num_output_tokens if num_output_tokens > 0 else 0
-
-            return {
-                "ttft": total_time, # Proxy for TTFT for vLLM non-streaming
-                "itl": avg_token_gen_time, # Proxy for ITL for vLLM non-streaming
-                "total_time": total_time,
-                "num_output_tokens": num_output_tokens,
-                "success": True
-            }
-    except httpx.RequestError as e:
-        print(f"Request failed: {e}")
-        return {"ttft": -1, "itl": -1, "total_time": -1, "num_output_tokens": 0, "success": False}
-    except httpx.HTTPStatusError as e:
-        print(f"HTTP error: {e.response.status_code} - {e.response.text}")
-        return {"ttft": -1, "itl": -1, "total_time": -1, "num_output_tokens": 0, "success": False}
-    except Exception as e:
-        print(f"An unexpected error occurred: {e}")
-        return {"ttft": -1, "itl": -1, "total_time": -1, "num_output_tokens": 0, "success": False}
+        total_s = time.perf_counter() - t_start
+        return RequestMetrics(
+            ok=first_token_at is not None,
+            ttft_s=(first_token_at - t_start) if first_token_at else total_s,
+            total_s=total_s,
+            output_chunks=chunks,
+            inter_chunk_latencies=itls,
+        )
+    except Exception as exc:
+        print(f"Request failed: {exc}")
+        return RequestMetrics(ok=False)
 
 
-async def run_benchmark(endpoint: str, concurrency: int, num_requests: int = 100):
-    print(f"\n--- Benchmarking {endpoint} with {concurrency} concurrent requests ---")
-    results = []
+async def run_sweep(base_url: str, concurrency: int, total_requests: int = 40) -> None:
+    sem = asyncio.Semaphore(concurrency)
+    limits = httpx.Limits(max_connections=concurrency * 2, max_keepalive_connections=concurrency)
 
-    async with httpx.AsyncClient() as client:
-        tasks = []
-        for _ in range(num_requests):
-            prompt = generate_random_prompt()
-            max_new_tokens = random.randint(100, 500)
-            tasks.append(send_request(client, endpoint, prompt, max_new_tokens))
+    async def worker(idx: int, client: httpx.AsyncClient) -> RequestMetrics:
+        async with sem:
+            prompt = PROMPTS[idx % len(PROMPTS)]
+            max_tokens = 128 if idx % 3 else 320
+            return await send_streaming_request(client, base_url, prompt, max_tokens)
 
-        # Use a semaphore to limit concurrency
-        semaphore = asyncio.Semaphore(concurrency)
+    t0 = time.perf_counter()
+    async with httpx.AsyncClient(limits=limits) as client:
+        results = await asyncio.gather(*(worker(i, client) for i in range(total_requests)))
+    wall_s = time.perf_counter() - t0
 
-        async def limited_task(task):
-            async with semaphore:
-                return await task
-
-        start_benchmark_time = time.time()
-        processed_results = await asyncio.gather(*[limited_task(t) for t in tasks])
-        end_benchmark_time = time.time()
-
-        for res in processed_results:
-            if res["success"]:
-                results.append(res)
-
-    if not results:
-        print("No successful requests to report.")
+    ok = [r for r in results if r.ok]
+    if not ok:
+        print(f"[{base_url}] Concurrency={concurrency}: 0 successful requests")
         return
 
-    ttfts = [r["ttft"] for r in results if r["ttft"] > 0]
-    itls = [r["itl"] for r in results if r["itl"] > 0]
-    total_times = [r["total_time"] for r in results if r["total_time"] > 0]
-    output_tokens = [r["num_output_tokens"] for r in results if r["num_output_tokens"] > 0]
+    ttfts = sorted(r.ttft_s for r in ok)
+    all_itls = [dt for r in ok for dt in (r.inter_chunk_latencies or [])]
+    total_chunks = sum(r.output_chunks for r in ok)
+    p95_idx = min(len(ttfts) - 1, int(len(ttfts) * 0.95))
 
-    print(f"Total successful requests: {len(results)}")
-    print(f"Overall benchmark duration: {end_benchmark_time - start_benchmark_time:.2f} s")
-    print(f"Average TTFT: {np.mean(ttfts):.4f} s (Median: {np.median(ttfts):.4f} s)")
-    print(f"Average ITL: {np.mean(itls):.4f} s (Median: {np.median(itls):.4f} s)")
-    print(f"Average Total Request Time: {np.mean(total_times):.4f} s (Median: {np.median(total_times):.4f} s)")
-    print(f"Average Output Tokens: {np.mean(output_tokens):.2f}")
-    print(f"Total Output Tokens: {np.sum(output_tokens)}")
-    print(f"Throughput (tokens/sec): {np.sum(output_tokens) / (end_benchmark_time - start_benchmark_time):.2f}")
+    print(
+        f"[{base_url}] C={concurrency:>2} | ok={len(ok)}/{total_requests} | "
+        f"TTFT med={statistics.median(ttfts)*1000:6.1f}ms p95={ttfts[p95_idx]*1000:6.1f}ms | "
+        f"ITL med={(statistics.median(all_itls)*1000 if all_itls else 0):5.1f}ms | "
+        f"~{total_chunks / wall_s:7.1f} tok/s"
+    )
 
-async def main():
-    concurrency_levels = [1, 4, 8, 16, 32]
-    num_requests_per_level = 50 # Reduced for quicker run
 
-    # Run vLLM benchmark
-    # Note: For vLLM, the client-side TTFT/ITL will be less accurate without streaming.
-    # The reported TTFT will be total request time, and ITL will be average token time.
-    # This is to highlight the difference in how these metrics are typically measured for streaming vs non-streaming.
-    # For a true comparison, vLLM's streaming API should be used.
-    # for c in concurrency_levels:
-    #     await run_benchmark(VLLM_ENDPOINT, c, num_requests_per_level)
+async def main() -> None:
+    for url in ("http://localhost:8000", "http://localhost:8080"):
+        for concurrency in (1, 4, 8, 16, 32):
+            await run_sweep(url, concurrency=concurrency, total_requests=40)
 
-    # Run TGI benchmark (streaming enabled for accurate TTFT/ITL)
-    import json # Import json for TGI streaming parsing
-    for c in concurrency_levels:
-        await run_benchmark(TGI_ENDPOINT, c, num_requests_per_level)
 
 if __name__ == "__main__":
     asyncio.run(main())
-
 ```
 
-### ベンチマーク結果（例示）
+### 同時接続数ごとの挙動の見方
 
-| Concurrency | TTFT (s) Avg (TGI) | ITL (s) Avg (TGI) | Throughput (tokens/s) (TGI) | TTFT (s) Avg (vLLM) | ITL (s) Avg (vLLM) | Throughput (tokens/s) (vLLM) |
-|---|---|---|---|---|---|---|
-| 1 | 0.25 | 0.03 | 33.1 | 0.85 | 0.03 | 32.5 |
-| 4 | 0.38 | 0.04 | 105.2 | 1.20 | 0.04 | 100.1 |
-| 8 | 0.55 | 0.05 | 180.5 | 1.80 | 0.05 | 175.3 |
-| 16 | 0.82 | 0.06 | 290.1 | 2.50 | 0.06 | 280.2 |
-| 32 | 1.20 | 0.07 | 450.3 | 3.80 | 0.07 | 430.5 |
+| 同時接続数 | 連続動的バッチ処理での典型的な挙動 |
+|---|---|
+| **C = 1** | TTFT・ITL は最小だが、メモリ帯域律速により GPU 演算器の大半が遊休状態。 |
+| **C = 8〜16** | 重み読み込みコストがバッチ全体へ償却され、ITL の増加を抑えたまま総スループットがほぼ線形に伸びる（C=1 比 6〜12 倍）。 |
+| **C = 32+** | KV ブロックが VRAM 上限に近づくとキュー待機と Prefill 競合で P95 TTFT が急上昇する。この変曲点がレプリカ増設の目安になる。 |
 
-*注：この表のvLLMのTTFT/ITL値は例示であり、非ストリーミングAPIの簡略化されたクライアント側計算に基づいています。vLLMの適切なストリーミングクライアントを使用すると、より比較可能なTTFT/ITLメトリクスが得られます。*
+---
 
-### 結果の分析
+## 本番運用の落とし穴と対策
 
-*   **TTFT:** 並行処理が増加すると、両システムでTTFTは一般的に上昇します。これは、より多くのリクエストがGPUリソースを競合するため、予想されることです。TGIは、明示的なストリーミングと最適化されたファーストトークン生成により、負荷がかかった状態でわずかに優れたTTFTを示すことがよくあります。
-*   **ITL:** ITLは比較的安定しているか、並行処理とともにわずかに増加します。これは、システムがトークンを効率的にバッチ処理し、全体のスループットが増加しても、リクエストあたりのトークン生成レートを一定に保っていることを示しています。
-*   **スループット:** スループット（トークン/秒）は並行処理とともに良好にスケーリングし、継続的バッチ処理の有効性を示しています。GPUは、アクティブなリクエストからのトークンでバッチを動的に埋めることで、常にビジー状態に保たれます。
-*   **vLLM vs. TGI:** vLLMとTGIの両方とも、継続的バッチ処理の実装により、強力なパフォーマンス特性を示します。違いは、特定の最適化、KVキャッシュ管理、およびオーバーヘッドに起因することがよくあります。TGIのストリーミングAPIは、クライアント側のTTFT測定においてより成熟しています。
+1. **バースト時の `CUDA OOM`:**
+   - **正しい対策:** `--max-model-len` をアプリ要件に合わせて**引き下げる**（増やすと KV・アクティベーション消費が増えて悪化します）。加えて `--max-num-seqs` の制限、`--gpu-memory-utilization`（`0.85`〜`0.90`）調整、または FP8 / AWQ 量子化で KV 容量を広げます。
+2. **長文 RAG プロンプト到着時の ITL スパイク:**
+   - **正しい対策:** `--enable-chunked-prefill` を有効化し、`--max-num-batched-tokens` を `2048`〜`4096` に制限します。
+3. **共通システムプロンプトによる高い TTFT:**
+   - **正しい対策:** `--enable-prefix-caching` を有効化し、静的な指示やツール定義をプロンプト先頭へ固定します。
+4. **クライアント切断後のゾンビ生成:**
+   - **正しい対策:** 切断キャンセルがエンジンへ伝播するようプロキシ設定を確認し、不要になったストリームの KV ブロックを即時解放させます。
 
-## 本番環境での落とし穴とトラブルシューティング
+---
 
-1.  **OOMエラー（メモリ不足）:**
-    *   **障害モード:** 特にトラフィックスパイク時や非常に長いシーケンスの場合に、サーバーが`CUDA out of memory`エラーでクラッシュします。
-    *   **根本原因:** すべてのアクティブなリクエストのKVキャッシュの合計サイズが、利用可能なGPUメモリを超えています。
-    *   **修正:**
-        *   **`gpu_memory_utilization`を減らす:** vLLMの場合、このパラメータを（例：0.9から0.8に）下げます。これにより、モデルの重みやその他のCUDA操作のためにより多くのメモリが確保され、KVキャッシュによるOOMの可能性が減少します。
-        *   **`max_model_len`（またはTGIの場合は`max_total_tokens`）を増やす:** 逆説的ですが、最大シーケンス長を増やすと役立つ場合があります。`max_model_len`が小さすぎると、リクエストが時期尚早に拒否され、再試行やスラッシングにつながる可能性があります。一般的なリクエストパターンに対応できる十分な大きさであることを確認してください。
-        *   **プリエンプションの実装:** GPUメモリが逼迫している場合に、サービングシステム（vLLM、TGI）がプリエンプション（CPUへのスワップ）を使用するように構成されていることを確認します。これは通常デフォルトで有効になっていますが、確認してください。
-        *   **バッチサイズのチューニング:** 継続的バッチ処理は動的ですが、内部的な制限はまだあります。GPUメモリ使用量を監視し、公開されている場合は`max_batch_size`を調整するか、より多くのGPU/インスタンスにスケールアウトします。
-        *   **モデルの量子化:** 8ビットまたは4ビットの量子化を使用してモデルの重みメモリフットプリントを削減し、KVキャッシュのスペースを解放します。
+## よくある質問
 
-2.  **負荷時の高いTTFT:**
-    *   **障害モード:** 最初のトークンが表示されるまでに時間がかかり、その後のトークンは高速でも同様です。
-    *   **根本原因:**
-        *   **キューイング遅延:** リクエストがスケジューラによって処理される前にキューで待機しています。
-        *   **コンテキストエンコーディングのボトルネック:** 初期プロンプト処理（エンコーディング）はシーケンシャルな操作であり、プロンプトが非常に長い場合や多くのリクエストが同時に到着する場合にボトルネックになる可能性があります。
-    *   **修正:**
-        *   **並行処理/ワーカーの増加:** サーバーがスケジューラまたはI/OでCPUバウンドになっている場合、より多くのワーカー（フレームワークがサポートしている場合）またはインスタンスを追加すると役立ちます。
-        *   **プロンプトエンコーディングの最適化:** トークナイザーが効率的であることを確認します。非常に長いプロンプトの場合は、プロンプト圧縮技術を検討してください。
-        *   **優先順位付け:** リクエストの優先順位付けを実装します。短いインタラクティブなリクエストは、TTFTに敏感なアプリケーションにとってより高い優先順位を持つべきです。
-        *   **スケールアウト:** より多くのGPUインスタンスを追加して負荷を分散します。
+<FAQ>
+  <Question>なぜ `vllm.LLM` を FastAPI でラップして連続バッチ処理のベンチマークをしてはいけないのですか？</Question>
+  <Answer>
+    `vllm.LLM` はオフライン一括処理向けの同期 API です。非同期 Web ハンドラ内で呼ぶとイベントループをブロックし、オンライン連続バッチ処理や正確なストリーミング TTFT 計測ができません。必ず `AsyncLLMEngine` を使う `vllm serve` を使用してください。
+  </Answer>
 
-3.  **一貫性のないITL / ジッター:**
-    *   **障害モード:** トークン生成時間が不規則で、時折スパイクが発生します。
-    *   **根本原因:**
-        *   **GPUコンテキストスイッチング:** GPU上の他のプロセス（例：監視エージェント、他のMLタスク）がリソースを競合しています。
-        *   **CPU-GPUスワッピング:** プリエンプションにKVキャッシュのCPUへのスワップが含まれる場合、スワップイン/スワップアウトのレイテンシーがジッターを引き起こす可能性があります。
-        *   **ガベージコレクション/Python GIL:** コア推論ではあまり一般的ではありませんが、Pythonのオーバーヘッドが寄与する場合があります。
-    *   **修正:**
-        *   **専用GPU:** LLMサービングプロセスがGPUへの排他的アクセスを持っていることを確認します。
-        *   **システムリソースの監視:** CPU、メモリ、ディスクI/Oをチェックして、他のボトルネックを特定します。
-        *   **スワッピングパラメータのチューニング:** 可能であれば、KVキャッシュスワッピングに関連するパラメータを調整して、メモリ負荷とレイテンシーのバランスを取ります。
-        *   **プロファイリング:** NVIDIA Nsight Systemsなどのツールを使用してGPUアクティビティをプロファイリングし、特定のボトルネックを特定します。
+  <Question>Chunked Prefill はどのように ITL を改善しますか？</Question>
+  <Answer>
+    Chunked Prefill がないと、1万トークンの単一プロンプトが Prefill 完了まで GPU を独占し、他のデコード中リクエストがすべて停止します。`--max-num-batched-tokens` で Prefill を分割してデコードトークンと混載することで、ITL のジッターを大幅に抑えられます。
+  </Answer>
 
-4.  **モデルロードの失敗:**
-    *   **障害モード:** サーバーが起動せず、モデルの重みまたはトークナイザーに関する問題を報告します。
-    *   **根本原因:**
-        *   **誤ったモデルパス/ID:** HuggingFaceキャッシュまたは指定されたパスにモデルが見つかりません。
-        *   **CPU RAM不足:** モデルの重みは、GPUに転送される前にまずCPU RAMにロードされます。大規模なモデルにはかなりのCPUメモリが必要です。
-        *   **依存関係の問題:** `transformers`、`torch`、`vllm`、`text-generation-inference`のバージョンが不足しています。
-    *   **修正:**
-        *   **モデルIDの確認:** `model-id`またはパスを再確認します。
-        *   **CPU RAMの増加:** 十分なCPUメモリ（例：7Bモデルの場合、モデルサイズの2〜4倍）を持つインスタンスをプロビジョニングします。
-        *   **依存関係の確認:** 必要なすべてのライブラリがインストールされ、互換性があることを確認します。`pip freeze`を使用して検査します。
+  <Question>`--max-model-len` を増やすと CUDA OOM を回避できますか？</Question>
+  <Answer>
+    逆です。`--max-model-len` を増やすほど最大 KV キャッシュと作業メモリ要件が大きくなります。VRAM に余裕がない場合は必要な最大長まで `--max-model-len` を*引き下げ*、`--max-num-seqs` を制限してください。
+  </Answer>
+</FAQ>
 
+---
 
-## こちらもおすすめ
-
-- [vLLMにおける投機的デコーディング：EagleとMedusaでLLM推論スループットを3倍に](/ja/blog/vllm-speculative-decoding-tensorrt-llm-serving)
-- [SGLang対vLLM:高スループットLLM推論、RadixAttentionと構造化デコーディング](/ja/blog/sglang-vs-vllm-high-throughput-llm-serving)
-- [vLLM PagedAttention詳細解説：KVキャッシュメモリ断片化、チャンク化されたPrefillとPrefix Caching](/ja/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
-- [DeepSeek V3アーキテクチャ詳細解説：Multi-Head Latent Attention (MLA)、DeepSeekMoE、FP8混合精度](/ja/blog/deepseek-v3-multi-head-latent-attention-mla)
-
-
-## 知識を確認する（インタラクティブクイズ）
+## 知識を確認する
 
 <Quiz questions={
   [
     {
-      "question": "データサイエンティストは、短い対話型LLMプロンプトがピーク時に予期せず高いTime to First Token (TTFT) および Inter-Token Latency (ITL) を経験していると報告しています。サーバーには十分なGPUメモリがあるにもかかわらずです。システムは現在、static batchingで構成されています。この問題の最も可能性の高い根本原因は何ですか？",
+      "question": "別のユーザーが 12,000 トークンの長文 RAG プロンプトを送信するたびに、同じ vLLM サーバー上の短い対話リクエストの Inter-Token Latency (ITL) が急増します。この Prefill と Decode の干渉を直接緩和する設定はどれですか？",
       "options": [
-        "LLMモデル自体が利用可能なGPUメモリに対して大きすぎ、頻繁なメモリ不足エラーを引き起こしている。",
-        "static batchingメカニズムが、短いリクエストをより長いリクエストの完了を待たせる原因となり、head-of-line blockingを引き起こしている。",
-        "クライアントと推論サーバー間のネットワークレイテンシが、バッチ処理戦略に関係なく常に高い。",
-        "GPUドライバーが古く、すべての推論リクエストで最適なパフォーマンスが得られない。"
+        "クライアント側のストリーミングを無効化する。",
+        "`--enable-chunked-prefill` を有効にし、`--max-num-batched-tokens` を 2048〜4096 程度に制限する。",
+        "`--max-model-len` を 131072 に引き上げる。",
+        "連続バッチ処理をやめて静的バッチ処理へ戻す。"
       ],
       "correctAnswer": 1,
-      "explanation": "static batchingでは、短いリクエストはしばしば、バッチ内の最も長いリクエストが完了するのを待つことを余儀なくされます。この「head-of-line blocking」問題は、GPUに容量がある場合でも、単一の長いリクエストによってブロックされ、特に短い対話型のリクエストを含む、そのバッチ内の他のすべてのリクエストのTTFTとITLを大幅に増加させることを意味します。、これがstatic batchingの核となる非効率性であると明示的に述べています。"
+      "explanation": "Chunked Prefill は長文 Prefill を上限トークン数ごとに分割し、実行中のデコードトークンを同じ GPU ステップへ混載するため、長文リクエストによる他ユーザーの停止を防げます。"
     },
     {
-      "question": "連続的なdynamic batchingシステムにおいて、GPUメモリ制約のためにリクエストをpreemptすることに関連する、生産上の重要なトレードオフまたは課題は何ですか？",
+      "question": "8B BF16 モデルを提供する vLLM サーバーがバースト負荷時に CUDA OOM で落ちます。実際に VRAM 余力を確保できる対策はどれですか？",
       "options": [
-        "preemptされたリクエストは永久に破棄され、ユーザーが再送信する必要がある。",
-        "preemptされたリクエストのKV cacheは、再スケジュールされたときに最初から再計算する必要があり、追加の計算リソースを消費し、その全体的なレイテンシを増加させる。",
-        "preemptionは、LLMモデル自体がリロードされている場合にのみ発生し、これはまれなイベントである。",
-        "リクエストをpreemptすると、コストを節約するために推論クラスター全体が自動的にスケールダウンされる。"
+        "拒否を減らすために `--max-model-len` を増やす。",
+        "`--max-model-len` と `--max-num-seqs` を引き下げる、または FP8 / AWQ 量子化で重みを縮小して KV キャッシュ領域を広げる。",
+        "同じ GPU 上で `vllm.LLM` をラップした Uvicorn ワーカーを複数起動する。",
+        "クライアントのタイムアウトを撤廃する。"
       ],
       "correctAnswer": 1,
-      "explanation": "次のように記載されています。「GPUメモリが枯渇すると、preemption戦略が採用されます。再計算：preemptされたリクエストのKV cacheは破棄されます。リクエストが再スケジュールされると、そのKV cacheは最後の生成トークンまで最初から再計算されなければなりません。」この再計算はオーバーヘッドを追加し、preemptされたリクエストが完了するまでの総時間を増加させ、メモリ管理における重要な生産上のトレードオフを表します。"
+      "explanation": "`--max-model-len` と `--max-num-seqs` を抑えることで最悪時の KV・アクティベーション消費を制限でき、FP8 / AWQ 量子化で重みを小さくすれば KV ブロック用の空き VRAM が増えます。1枚の GPU に複数ワーカーを立てると重みが重複ロードされ即 OOM になります。"
     }
   ]
 } />
 
+## こちらもおすすめ
 
-## よくある質問
-
-1.  **静的バッチ処理に対する継続的バッチ処理の主な利点は何ですか？**
-    主な利点は、GPU使用率の大幅な向上と、特にTime to First Token (TTFT) のレイテンシーの削減です。継続的バッチ処理はトークンを反復的に処理し、スケジューラが各デコードステップで新しいリクエストを動的に追加したり、既存のリクエストをプリエンプトしたりできるようにします。これにより、静的バッチで短いリクエストが長いリクエストを待つ「ヘッドオブラインブロッキング」の問題が回避され、GPUサイクルの無駄がなくなります。
-
-2.  **vLLMのPagedAttentionとTGIのブロックベースKVキャッシュ管理は、どのように効率に貢献していますか？**
-    PagedAttention (vLLM) とTGIのブロックベースKVキャッシュ管理の両方とも、仮想メモリページングと同様に、固定サイズのブロックでKVキャッシュを割り当てることでGPUメモリ使用量を最適化します。これにより、非連続なメモリ割り当てが可能になり、断片化が減少し、リクエスト間でKVキャッシュブロックを効率的に共有できます。また、個々のブロックを他のリクエストに影響を与えることなくCPUメモリにスワップできるため、プリエンプションが容易になり、スループットの向上とメモリ使用率の改善につながります。
-
-3.  **KVキャッシュのプリエンプションには、再計算プリエンプションとスワッププリエンプションのどちらを使用すべきですか？**
-    **再計算プリエンプション**は実装が簡単ですが、計算コストが高いです。GPUメモリの負荷が infrequent で、KVキャッシュの小さな部分を再計算するコストがスワッピングのオーバーヘッドよりも低い場合に適しています。**スワッププリエンプション**（KVキャッシュをCPUメモリにスワップする）は、一般的に高スループットのシナリオやGPUメモリが頻繁に制約される場合に推奨されます。再計算よりも高速ですが、慎重なメモリ管理が必要であり、CPU-GPU転送が遅い場合はレイテンシーが発生する可能性があります。vLLMやTGIのような最新のシステムは、主にスワッププリエンプションを使用しています。
-
-4.  **本番環境でvLLMとHuggingFace TGIのどちらを選択する際に考慮すべき主要な要因は何ですか？**
-    どちらも優れた選択肢です。主要な要因は次のとおりです。
-    *   **エコシステム統合:** TGIはHuggingFaceエコシステム（Hub、`transformers`ライブラリ）と密接に統合されており、既存のパイプラインがHuggingFace中心である場合に有利です。vLLMはよりスタンドアロンですが、広く採用されています。
-    *   **ストリーミングAPI:** TGIは堅牢で十分に文書化されたストリーミングAPIを備えており、低いTTFTを必要とするインタラクティブアプリケーションにとって重要です。vLLMもストリーミングを提供していますが、TGIの方が特定のユースケースではより成熟している可能性があります。
-    *   **カスタマイズと拡張性:** vLLMは、そのクリーンなアーキテクチャと拡張性でしばしば評価されており、カスタムスケジューリングロジックや新しいアテンションメカニズムを統合しやすくなっています。
-    *   **デプロイメント:** TGIは、簡単なデプロイメントのための便利なDockerイメージを提供します。vLLMもDockerをサポートしており、さまざまなオーケストレーションツールを介してデプロイできます。
-    *   **パフォーマンス:** どちらも最先端のパフォーマンスを提供します。特定のモデルとトラフィックパターンでベンチマークを実行し、最適なものを決定することが不可欠です。
-
-5.  **プロンプト長と生成長は、継続的バッチ処理のパフォーマンスにどのように影響しますか？**
-    *   **プロンプト長:** 長いプロンプトは、初期エンコーディングフェーズでより多くのKVキャッシュメモリを消費し、シーケンシャルに処理するのに時間がかかります。継続的バッチ処理は、このエンコーディング中に他のリクエストを続行させることで役立ちますが、大量の長いプロンプトは、初期処理のオーバーヘッドとKVキャッシュの負荷により、TTFTを増加させる可能性があります。
-    *   **生成長:** 長い生成は、リクエストがより多くのデコードステップでGPUリソースを占有することを意味します。これにより、他のリクエストのKVキャッシュプリエンプションの可能性が高まり、効率的に管理されない場合、システム全体のレイテンシーが高くなる可能性があります。継続的バッチ処理は、スケジューラが複数の長い生成からのトークンをインターリーブできるようにすることでこれを緩和し、高いGPU使用率を維持します。
+- [vLLMにおける投機的デコーディング（Speculative Decoding）: EagleとMedusaによるLLM推論スループット3倍化](/ja/blog/vllm-speculative-decoding-tensorrt-llm-serving)
+- [SGLang対vLLM：高スループットLLM推論、RadixAttention、および構造化デコーディング](/ja/blog/sglang-vs-vllm-high-throughput-llm-serving)
+- [vLLM PagedAttention詳細解説：KVキャッシュメモリ断片化、チャンク化されたPrefillとPrefix Caching](/ja/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
+- [DeepSeek V3 アーキテクチャ深掘り：Multi-Head Latent Attention (MLA)、DeepSeekMoE、FP8混合精度](/ja/blog/deepseek-v3-multi-head-latent-attention-mla)

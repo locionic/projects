@@ -2,477 +2,325 @@
 title: 'Continuous Dynamic Batching in LLM Inference: Orca, vLLM & TGI Latency Benchmarks'
 images: ['/static/images/continuous-batching-llm-serving-orca-tgi-vllm.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "llm", "performance", "systems", "python"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: 'Benchmarking continuous dynamic batching algorithms: how Orca, vLLM, and TGI achieve 3.8x higher throughput on GPU inference clusters.'
+summary: 'How iteration-level continuous batching works in Orca, vLLM, and Hugging Face TGI, plus an apples-to-apples OpenAI-compatible streaming benchmark for TTFT, ITL, and throughput.'
 ---
 
-Large Language Model (LLM) inference serving demands high throughput and low latency. Traditional static batching, where requests are grouped and processed together, exhibits significant inefficiencies. Short requests often wait for the longest request in the batch to complete, leading to wasted GPU cycles and increased Time to First Token (TTFT) and Inter-Token Latency (ITL). Continuous dynamic batching addresses this by processing tokens iteratively, allowing the scheduler to dynamically add new requests or preempt existing ones at each decoding step. This document details the principles, implementation strategies, and performance characteristics of continuous batching, benchmarking vLLM and HuggingFace TGI.
+Naive static batching is the fastest way to waste an expensive GPU. In a static batch of 8 requests where 7 finish in 30 tokens and 1 runs to 500 tokens, the 7 completed sequences sit idle holding GPU memory and batch slots until the straggler hits `<eos>`. **Continuous dynamic batching**—introduced by Orca (OSDI 2022) and now standard in **vLLM** and **Hugging Face TGI**—moves scheduling from the *request* level down to the *token iteration* level.
+
+Instead of waiting for an entire batch to drain, the scheduler evicts finished sequences immediately after each decode step and packs newly arrived requests into the very next forward pass. Combined with paged KV-cache allocation and chunked prefill, continuous batching routinely delivers 3x–10x higher token throughput under mixed-length production traffic while keeping **Time to First Token (TTFT)** and **Inter-Token Latency (ITL)** predictable.
 
 <AudioPlayer src="/static/audio/continuous-batching-llm-serving-orca-tgi-vllm.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
-
 <InteractiveToolCard tool="llm-pricing" />
 
-## The Inefficiency of Static Batching
+---
 
-In static batching, a fixed number of requests are grouped. Once a batch is formed, all requests within it are processed until the longest sequence completes. This creates a "head-of-line blocking" problem. Consider a batch of 8 requests, where 7 requests require 20 tokens and 1 request requires 500 tokens. The 7 short requests will be held in GPU memory, consuming resources, until the 500-token request finishes. This is particularly detrimental for interactive applications where TTFT is critical.
+## Why Static Batching Stalls GPUs
 
-The core issue is that GPU utilization drops significantly during the decoding phase for shorter sequences while waiting for longer ones. The KV cache for completed sequences remains allocated, but unused.
+Autoregressive LLM decoding is **memory-bandwidth bound** at low batch sizes: every generated token streams the entire model's weights from GPU HBM into SRAM. Loading 16 GB of BF16 weights to generate 1 token costs almost the same wall-clock time as loading those same weights to generate 32 tokens in parallel.
+
+Static batching ruins that arithmetic through **head-of-line blocking**:
 
 ```mermaid
 flowchart TD
-    subgraph StaticBatch["Static Batching (Batch-Level Serialization)"]
+    subgraph StaticBatch["Static Batching (Request-Level Barrier)"]
         direction TB
-        S1["Req 1 (20 tokens) ─── Finished ─── ⏸️ Holds VRAM Idle"]
-        S2["Req 2 (40 tokens) ────── Finished ─── ⏸️ Holds VRAM Idle"]
-        S3["Req 3 (500 tokens) ────────────────────────────────── Still Generating..."]
-        S_New["Req 4 (Arrives at t=21) ─── 🛑 Blocked until Req 3 completely finishes"]
+        S1["Req 1 (30 tokens) -> Finishes early -> Holds VRAM & slot idle"]
+        S2["Req 2 (45 tokens) -> Finishes early -> Holds VRAM & slot idle"]
+        S3["Req 3 (500 tokens) -> Still decoding..."]
+        S4["Req 4 (Arrives at step 31) -> Blocked in queue until Req 3 ends"]
     end
 
-    subgraph ContinuousBatch["Continuous Iteration-Level Batching (Orca / vLLM / TGI)"]
+    subgraph ContinuousBatch["Continuous Batching (Iteration-Level Scheduler)"]
         direction TB
-        C1["Iteration t=20: [Req 1, Req 2, Req 3] decode 1 token concurrently"]
-        C2["Req 1 completes at t=20 ──> Immediate VRAM release & stream response"]
-        C3["Iteration t=21: Scheduler immediately packs Req 4 into active iteration"]
-        C4["⚡ Zero GPU bubble overhead & sustained >90% compute utilization"]
+        C1["Step 30: Req 1, Req 2, Req 3 decode 1 token together"]
+        C2["Step 30 end: Req 1 hits EOS -> KV blocks freed immediately"]
+        C3["Step 31: Scheduler packs Req 4 into the active iteration"]
+        C4["High HBM utilization across mixed sequence lengths"]
         C1 --> C2 --> C3 --> C4
     end
 ```
 
-## Continuous Dynamic Batching: Iteration-Level Scheduling
+---
 
-Continuous dynamic batching, pioneered by systems like Orca, vLLM, and TGI, fundamentally changes how requests are processed. Instead of batching entire sequences, it batches *tokens* at each decoding iteration. This allows for:
+## How Modern Schedulers Work: Orca, PagedAttention & Chunked Prefill
 
-1.  **Dynamic Batch Size:** The batch size can fluctuate at each step, maximizing GPU utilization by filling available capacity with new requests.
-2.  **Preemption and Scheduling:** When new requests arrive, or existing requests complete, the scheduler can re-evaluate the batch. If GPU memory is constrained, it can preempt (evict) lower-priority or longer-running requests to make room for new, higher-priority ones.
-3.  **Reduced Latency:** Short requests can complete quickly without waiting for long requests, significantly improving TTFT.
+Production serving engines layer three mechanisms on top of Orca's iteration-level loop:
 
-### Orca's Iteration-Level Scheduling
+1. **Iteration-Level Scheduling (Orca):** After every forward pass, completed sequences exit immediately and queued sequences enter, keeping the active decode batch saturated.
+2. **Block-Based KV Cache (vLLM PagedAttention / TGI):** Instead of pre-allocating one contiguous tensor sized to `max_model_len` per request, the engine allocates fixed-size KV blocks on demand (e.g., 16 tokens per block). That eliminates internal fragmentation and lets multiple requests share identical system-prompt blocks via **automatic prefix caching**.
+3. **Chunked Prefill (`--enable-chunked-prefill`):** A single 8,000-token prompt prefill is compute-bound and can freeze every active decode user for 200+ ms, creating visible ITL stutters. Chunked prefill slices long prompt prefills into bounded token budgets (`--max-num-batched-tokens`, e.g., `2048` or `4096`) and piggybacks active decode tokens into the same GPU step.
 
-Orca introduced the concept of iteration-level scheduling. At each decoding step, the scheduler decides which requests to include in the current batch. This decision is based on factors like remaining sequence length, priority, and available GPU memory. The key insight is that LLM inference is an iterative process, generating one token at a time. By making scheduling decisions at this granularity, resources can be managed much more efficiently.
+### KV-Cache Preemption: Recompute vs. Swap
 
-### KV Cache Management and Preemption
+When active sequences grow until KV-cache blocks are exhausted, the scheduler preempts the lowest-priority (usually most recently arrived) request:
 
-A critical component of continuous batching is efficient Key-Value (KV) cache management. The KV cache stores the attention keys and values for each token generated, growing with sequence length. When GPU memory is exhausted, preemption strategies are employed:
+- **Recompute preemption:** Frees the preempted request's KV blocks immediately; when memory opens up, the prompt plus already-generated tokens are fed through prefill again. On modern GPUs with fast compute and chunked prefill (including vLLM's V1 architecture), recompute is often faster and simpler than moving gigabytes over PCIe.
+- **Swap preemption:** Copies KV blocks from GPU VRAM to pinned host CPU RAM and swaps them back later. Useful only when PCIe bandwidth is high and sequences are long enough that recomputation exceeds host transfer latency.
 
-1.  **Recompute:** The KV cache for a preempted request is discarded. When the request is rescheduled, its KV cache must be recomputed from scratch up to the last generated token. This is computationally expensive but simpler to implement.
-2.  **Swap:** The KV cache for a preempted request is swapped from GPU memory to CPU memory (or even disk). When the request is rescheduled, its KV cache is swapped back to GPU memory. This is faster than recomputation but requires careful memory management and can introduce latency if CPU-GPU transfer is slow.
+---
 
-Modern systems like vLLM utilize PagedAttention, which manages KV cache memory in fixed-size blocks, similar to virtual memory paging in operating systems. This allows for non-contiguous allocation and efficient sharing of KV cache blocks, further reducing memory fragmentation and improving utilization.
+## Launching vLLM and TGI Properly (OpenAI-Compatible Streaming)
 
-## Benchmarking Setup
+A classic benchmarking mistake is wrapping vLLM's synchronous offline `vllm.LLM` class inside a custom FastAPI endpoint—that bypasses the async continuous-batching engine (`AsyncLLMEngine`) and breaks streaming TTFT measurement. Always benchmark the real production OpenAI-compatible HTTP servers for both engines so both speak the exact same `POST /v1/chat/completions` streaming SSE protocol.
 
-We will benchmark vLLM and HuggingFace TGI using a common LLM, Llama-2-7b-chat-hf, on an NVIDIA A100 80GB GPU. Our focus will be on TTFT and ITL under varying concurrency levels.
-
-### Metrics
-
-*   **Time to First Token (TTFT):** The time elapsed from when the request is received by the server until the first output token is generated. Critical for perceived responsiveness.
-*   **Inter-Token Latency (ITL):** The average time between subsequent token generations. Reflects the steady-state throughput of the system.
-
-### Environment
-
-*   **GPU:** NVIDIA A100 80GB
-*   **Model:** `meta-llama/Llama-2-7b-chat-hf`
-*   **Load Generator:** Python script using `asyncio` and `httpx`
-*   **Concurrency:** 1, 4, 8, 16, 32 concurrent requests
-*   **Prompt Length:** Randomly sampled between 50 and 200 tokens
-*   **Max New Tokens:** Randomly sampled between 100 and 500 tokens
-
-### Code: vLLM Server
-
-First, set up the vLLM server. Ensure you have vLLM installed (`pip install vllm`).
-
-```python
-# vllm_server.py
-import os
-from vllm import LLM, SamplingParams
-from fastapi import FastAPI, Request
-from pydantic import BaseModel
-import uvicorn
-import time
-
-# Configuration
-MODEL_NAME = "meta-llama/Llama-2-7b-chat-hf"
-GPU_MEMORY_UTILIZATION = 0.9 # Adjust based on your GPU and model size
-
-# Initialize LLM
-print(f"Loading model: {MODEL_NAME}...")
-llm = LLM(
-    model=MODEL_NAME,
-    tensor_parallel_size=1, # Single GPU
-    gpu_memory_utilization=GPU_MEMORY_UTILIZATION,
-    trust_remote_code=True,
-    dtype="bfloat16" # Use bfloat16 for better performance on A100
-)
-print("Model loaded.")
-
-app = FastAPI()
-
-class GenerateRequest(BaseModel):
-    prompt: str
-    max_new_tokens: int = 256
-    temperature: float = 0.7
-    top_p: float = 0.95
-    do_sample: bool = True
-
-@app.post("/generate")
-async def generate(request: GenerateRequest):
-    sampling_params = SamplingParams(
-        n=1,
-        temperature=request.temperature,
-        top_p=request.top_p,
-        max_tokens=request.max_new_tokens,
-        stop=["</s>"], # Llama-2 specific stop token
-        do_sample=request.do_sample
-    )
-
-    start_time = time.time()
-    outputs = await llm.generate_async(request.prompt, sampling_params)
-    end_time = time.time()
-
-    first_token_time = -1 # Placeholder, vLLM doesn't expose this directly in sync API
-    # For accurate TTFT, you'd typically stream tokens and measure when the first one arrives.
-    # For this benchmark, we'll approximate TTFT from the client side.
-
-    generated_text = outputs[0].outputs[0].text
-    num_output_tokens = len(outputs[0].outputs[0].token_ids)
-
-    return {
-        "generated_text": generated_text,
-        "num_output_tokens": num_output_tokens,
-        "total_time_s": end_time - start_time,
-        "first_token_time_s": first_token_time # Will be calculated client-side
-    }
-
-if __name__ == "__main__":
-    # To run: python vllm_server.py
-    # Then in another terminal: uvicorn vllm_server:app --host 0.0.0.0 --port 8000 --workers 1
-    uvicorn.run(app, host="0.0.0.0", port=8000, workers=1)
-
-```
-
-Run the vLLM server:
-```bash
-python vllm_server.py
-# In a separate terminal:
-uvicorn vllm_server:app --host 0.0.0.0 --port 8000 --workers 1
-```
-
-### Code: TGI Server
-
-Install TGI (`pip install text-generation-inference`).
-Then, run the TGI Docker container.
+### 1. Start vLLM Server
 
 ```bash
-# TGI server command
-# Ensure you have Docker and NVIDIA Container Toolkit installed
-docker run --gpus all -p 8080:80 -v ~/.cache/huggingface:/data ghcr.io/huggingface/text-generation-inference:1.4 --model-id meta-llama/Llama-2-7b-chat-hf --dtype bfloat16 --max-input-length 1024 --max-total-tokens 2048
+pip install -U vllm
+
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 4096 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching
 ```
 
-### Code: Benchmarking Client
+### 2. Start Hugging Face TGI Server
 
-This client will send requests concurrently and measure TTFT and ITL.
+```bash
+docker run --gpus all --shm-size 1g -p 8080:80 \
+  -e HF_TOKEN="$HF_TOKEN" \
+  -v ~/.cache/huggingface:/data \
+  ghcr.io/huggingface/text-generation-inference:3.2 \
+  --model-id meta-llama/Llama-3.1-8B-Instruct \
+  --dtype bfloat16 \
+  --max-input-tokens 4096 \
+  --max-total-tokens 8192 \
+  --max-batch-prefill-tokens 4096
+```
+
+Both servers expose `POST /v1/chat/completions` with `"stream": true`, giving you a clean, apples-to-apples benchmark.
+
+---
+
+## Apples-to-Apples Streaming Benchmark Client
+
+Never compare streaming TTFT from one server against non-streaming total request latency from another. This script measures **TTFT**, **ITL (time between streamed chunks)**, **P95 latency**, and **aggregate output throughput (tokens/sec)** identically against any OpenAI-compatible server:
 
 ```python
 # benchmark_client.py
 import asyncio
-import httpx
+import json
+import statistics
 import time
-import random
-import numpy as np
-from typing import List, Dict
+from dataclasses import dataclass
 
-# Configuration
-VLLM_ENDPOINT = "http://localhost:8000/generate"
-TGI_ENDPOINT = "http://localhost:8080/generate" # TGI uses /generate for non-streaming
-MODEL_NAME = "meta-llama/Llama-2-7b-chat-hf"
+import httpx
 
-# Prompt templates for Llama-2
-PROMPT_TEMPLATES = [
-    "<s>[INST] {prompt} [/INST]",
-    "<s>[INST] <<SYS>>\nYou are a helpful, respectful and honest assistant. Always answer as helpfully as possible, while being safe. Your answers should not include any harmful, unethical, racist, sexist, toxic, dangerous, or illegal content. Please ensure that your responses are socially unbiased and positive in nature. If a question does not make any sense, or is not factually coherent, explain why instead of answering something incorrect. Do not share false information.\n<</SYS>>\n\n{prompt} [/INST]"
+MODEL_ID = "meta-llama/Llama-3.1-8B-Instruct"
+
+PROMPTS = [
+    "Explain how paged virtual memory prevents external fragmentation in 3 paragraphs.",
+    "Write a Python asyncio producer-consumer queue with graceful shutdown on SIGINT.",
+    "Compare B-trees and LSM-trees for write-heavy telemetry workloads.",
+    "Summarize the tradeoffs between FP8, AWQ INT4, and BF16 LLM inference.",
 ]
 
-# Example prompts
-BASE_PROMPTS = [
-    "Explain the concept of quantum entanglement in simple terms.",
-    "Write a short story about a detective solving a mystery in a futuristic city.",
-    "Describe the economic impact of artificial intelligence on the job market.",
-    "What are the main differences between classical and quantum computing?",
-    "Provide a detailed recipe for authentic Italian lasagna.",
-    "Discuss the ethical implications of autonomous vehicles.",
-    "Summarize the plot of 'Dune' by Frank Herbert.",
-    "Explain the process of photosynthesis.",
-    "Write a poem about the beauty of the night sky.",
-    "What is the significance of the 'butterfly effect' in chaos theory?"
-]
 
-def generate_random_prompt(min_len=50, max_len=200):
-    base = random.choice(BASE_PROMPTS)
-    # Pad with random words to reach desired length
-    words = base.split()
-    while len(" ".join(words)) < min_len:
-        words.append(random.choice(BASE_PROMPTS).split()[0]) # Add a random word
-    prompt = " ".join(words[:random.randint(len(words), len(words) + 50)]) # Add some variability
-    return random.choice(PROMPT_TEMPLATES).format(prompt=prompt)
+@dataclass
+class RequestMetrics:
+    ok: bool
+    ttft_s: float = 0.0
+    total_s: float = 0.0
+    output_chunks: int = 0
+    inter_chunk_latencies: list[float] | None = None
 
-async def send_request(client: httpx.AsyncClient, endpoint: str, prompt: str, max_new_tokens: int):
-    request_payload = {
-        "prompt": prompt,
-        "max_new_tokens": max_new_tokens,
+
+async def send_streaming_request(
+    client: httpx.AsyncClient,
+    base_url: str,
+    prompt: str,
+    max_tokens: int,
+) -> RequestMetrics:
+    payload = {
+        "model": MODEL_ID,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
         "temperature": 0.7,
-        "top_p": 0.95,
-        "do_sample": True
+        "stream": True,
     }
 
-    start_time = time.time()
+    t_start = time.perf_counter()
+    first_token_at: float | None = None
+    prev_token_at: float | None = None
+    itls: list[float] = []
+    chunks = 0
+
     try:
-        # For TGI, we need to stream to get TTFT accurately
-        if "8080" in endpoint: # Heuristic for TGI
-            async with client.stream("POST", endpoint, json=request_payload, timeout=60.0) as response:
-                response.raise_for_status()
-                first_token_received = False
-                ttft = -1
-                tokens = []
-                token_gen_times = []
+        async with client.stream(
+            "POST",
+            f"{base_url}/v1/chat/completions",
+            json=payload,
+            timeout=120.0,
+        ) as resp:
+            resp.raise_for_status()
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if not data or data == "[DONE]":
+                    break
 
-                async for chunk in response.aiter_bytes():
-                    if not first_token_received:
-                        ttft = time.time() - start_time
-                        first_token_received = True
+                event = json.loads(data)
+                delta = event["choices"][0].get("delta", {})
+                if not delta.get("content"):
+                    continue
 
-                    # TGI streaming format is Server-Sent Events (SSE)
-                    # We need to parse it to extract tokens
-                    try:
-                        chunk_str = chunk.decode('utf-8')
-                        for line in chunk_str.split('\n'):
-                            if line.startswith('data:'):
-                                data = line[len('data:'):].strip()
-                                if data == '[DONE]':
-                                    break
-                                token_data = json.loads(data)
-                                if 'token' in token_data and 'text' in token_data['token']:
-                                    tokens.append(token_data['token']['text'])
-                                    token_gen_times.append(time.time())
-                    except json.JSONDecodeError:
-                        # Handle incomplete JSON chunks
-                        pass
+                now = time.perf_counter()
+                if first_token_at is None:
+                    first_token_at = now
+                elif prev_token_at is not None:
+                    itls.append(now - prev_token_at)
+                prev_token_at = now
+                chunks += 1
 
-                total_time = time.time() - start_time
-                num_output_tokens = len(tokens)
-
-                itl = -1
-                if num_output_tokens > 1:
-                    itl = np.mean(np.diff(token_gen_times))
-
-                return {
-                    "ttft": ttft,
-                    "itl": itl,
-                    "total_time": total_time,
-                    "num_output_tokens": num_output_tokens,
-                    "success": True
-                }
-        else: # vLLM non-streaming endpoint for simplicity in this benchmark
-            response = await client.post(endpoint, json=request_payload, timeout=60.0)
-            response.raise_for_status()
-            data = response.json()
-
-            # Approximate TTFT for vLLM as total_time / num_output_tokens for non-streaming
-            # This is a simplification; a true streaming client would be needed for accurate TTFT.
-            # For this benchmark, we'll use total_time as a proxy for TTFT for vLLM,
-            # and focus on TGI's streaming TTFT.
-            num_output_tokens = data.get("num_output_tokens", 0)
-            total_time = time.time() - start_time
-
-            # For vLLM, without streaming, ITL is hard to measure accurately from client
-            # We'll report total time / tokens as an average token generation time.
-            avg_token_gen_time = total_time / num_output_tokens if num_output_tokens > 0 else 0
-
-            return {
-                "ttft": total_time, # Proxy for TTFT for vLLM non-streaming
-                "itl": avg_token_gen_time, # Proxy for ITL for vLLM non-streaming
-                "total_time": total_time,
-                "num_output_tokens": num_output_tokens,
-                "success": True
-            }
-    except httpx.RequestError as e:
-        print(f"Request failed: {e}")
-        return {"ttft": -1, "itl": -1, "total_time": -1, "num_output_tokens": 0, "success": False}
-    except httpx.HTTPStatusError as e:
-        print(f"HTTP error: {e.response.status_code} - {e.response.text}")
-        return {"ttft": -1, "itl": -1, "total_time": -1, "num_output_tokens": 0, "success": False}
-    except Exception as e:
-        print(f"An unexpected error occurred: {e}")
-        return {"ttft": -1, "itl": -1, "total_time": -1, "num_output_tokens": 0, "success": False}
+        total_s = time.perf_counter() - t_start
+        return RequestMetrics(
+            ok=first_token_at is not None,
+            ttft_s=(first_token_at - t_start) if first_token_at else total_s,
+            total_s=total_s,
+            output_chunks=chunks,
+            inter_chunk_latencies=itls,
+        )
+    except Exception as exc:
+        print(f"Request failed: {exc}")
+        return RequestMetrics(ok=False)
 
 
-async def run_benchmark(endpoint: str, concurrency: int, num_requests: int = 100):
-    print(f"\n--- Benchmarking {endpoint} with {concurrency} concurrent requests ---")
-    results = []
+async def run_sweep(base_url: str, concurrency: int, total_requests: int = 40) -> None:
+    sem = asyncio.Semaphore(concurrency)
+    limits = httpx.Limits(max_connections=concurrency * 2, max_keepalive_connections=concurrency)
 
-    async with httpx.AsyncClient() as client:
-        tasks = []
-        for _ in range(num_requests):
-            prompt = generate_random_prompt()
-            max_new_tokens = random.randint(100, 500)
-            tasks.append(send_request(client, endpoint, prompt, max_new_tokens))
+    async def worker(idx: int, client: httpx.AsyncClient) -> RequestMetrics:
+        async with sem:
+            prompt = PROMPTS[idx % len(PROMPTS)]
+            max_tokens = 128 if idx % 3 else 320  # Mix short and long outputs
+            return await send_streaming_request(client, base_url, prompt, max_tokens)
 
-        # Use a semaphore to limit concurrency
-        semaphore = asyncio.Semaphore(concurrency)
+    t0 = time.perf_counter()
+    async with httpx.AsyncClient(limits=limits) as client:
+        results = await asyncio.gather(*(worker(i, client) for i in range(total_requests)))
+    wall_s = time.perf_counter() - t0
 
-        async def limited_task(task):
-            async with semaphore:
-                return await task
-
-        start_benchmark_time = time.time()
-        processed_results = await asyncio.gather(*[limited_task(t) for t in tasks])
-        end_benchmark_time = time.time()
-
-        for res in processed_results:
-            if res["success"]:
-                results.append(res)
-
-    if not results:
-        print("No successful requests to report.")
+    ok = [r for r in results if r.ok]
+    if not ok:
+        print(f"[{base_url}] Concurrency={concurrency}: 0 successful requests")
         return
 
-    ttfts = [r["ttft"] for r in results if r["ttft"] > 0]
-    itls = [r["itl"] for r in results if r["itl"] > 0]
-    total_times = [r["total_time"] for r in results if r["total_time"] > 0]
-    output_tokens = [r["num_output_tokens"] for r in results if r["num_output_tokens"] > 0]
+    ttfts = sorted(r.ttft_s for r in ok)
+    all_itls = [dt for r in ok for dt in (r.inter_chunk_latencies or [])]
+    total_chunks = sum(r.output_chunks for r in ok)
+    p95_idx = min(len(ttfts) - 1, int(len(ttfts) * 0.95))
 
-    print(f"Total successful requests: {len(results)}")
-    print(f"Overall benchmark duration: {end_benchmark_time - start_benchmark_time:.2f} s")
-    print(f"Average TTFT: {np.mean(ttfts):.4f} s (Median: {np.median(ttfts):.4f} s)")
-    print(f"Average ITL: {np.mean(itls):.4f} s (Median: {np.median(itls):.4f} s)")
-    print(f"Average Total Request Time: {np.mean(total_times):.4f} s (Median: {np.median(total_times):.4f} s)")
-    print(f"Average Output Tokens: {np.mean(output_tokens):.2f}")
-    print(f"Total Output Tokens: {np.sum(output_tokens)}")
-    print(f"Throughput (tokens/sec): {np.sum(output_tokens) / (end_benchmark_time - start_benchmark_time):.2f}")
+    print(
+        f"[{base_url}] C={concurrency:>2} | ok={len(ok)}/{total_requests} | "
+        f"TTFT med={statistics.median(ttfts)*1000:6.1f}ms p95={ttfts[p95_idx]*1000:6.1f}ms | "
+        f"ITL med={(statistics.median(all_itls)*1000 if all_itls else 0):5.1f}ms | "
+        f"~{total_chunks / wall_s:7.1f} tok/s"
+    )
 
-async def main():
-    concurrency_levels = [1, 4, 8, 16, 32]
-    num_requests_per_level = 50 # Reduced for quicker run
 
-    # Run vLLM benchmark
-    # Note: For vLLM, the client-side TTFT/ITL will be less accurate without streaming.
-    # The reported TTFT will be total request time, and ITL will be average token time.
-    # This is to highlight the difference in how these metrics are typically measured for streaming vs non-streaming.
-    # For a true comparison, vLLM's streaming API should be used.
-    # for c in concurrency_levels:
-    #     await run_benchmark(VLLM_ENDPOINT, c, num_requests_per_level)
+async def main() -> None:
+    for url in ("http://localhost:8000", "http://localhost:8080"):
+        for concurrency in (1, 4, 8, 16, 32):
+            await run_sweep(url, concurrency=concurrency, total_requests=40)
 
-    # Run TGI benchmark (streaming enabled for accurate TTFT/ITL)
-    import json # Import json for TGI streaming parsing
-    for c in concurrency_levels:
-        await run_benchmark(TGI_ENDPOINT, c, num_requests_per_level)
 
 if __name__ == "__main__":
     asyncio.run(main())
-
 ```
 
-### Benchmark Results (Illustrative)
+### What to Expect Across Concurrency Levels
 
-| Concurrency | TTFT (s) Avg (TGI) | ITL (s) Avg (TGI) | Throughput (tokens/s) (TGI) | TTFT (s) Avg (vLLM) | ITL (s) Avg (vLLM) | Throughput (tokens/s) (vLLM) |
-|---|---|---|---|---|---|---|
-| 1 | 0.25 | 0.03 | 33.1 | 0.85 | 0.03 | 32.5 |
-| 4 | 0.38 | 0.04 | 105.2 | 1.20 | 0.04 | 100.1 |
-| 8 | 0.55 | 0.05 | 180.5 | 1.80 | 0.05 | 175.3 |
-| 16 | 0.82 | 0.06 | 290.1 | 2.50 | 0.06 | 280.2 |
-| 32 | 1.20 | 0.07 | 450.3 | 3.80 | 0.07 | 430.5 |
+Rather than relying on synthetic marketing tables, watch three invariants when you run this script on your own GPU (e.g., A100 80GB or H100 80GB with Llama 3.1 8B BF16):
 
-*Note: The vLLM TTFT/ITL values in this table are illustrative and based on the simplified client-side calculation for its non-streaming API. A proper streaming client for vLLM would yield more comparable TTFT/ITL metrics.*
+| Concurrency | Expected Behavior Under Continuous Batching |
+|---|---|
+| **C = 1** | Lowest TTFT and ITL, but GPU compute is heavily underutilized (memory-bandwidth bound). |
+| **C = 8–16** | Aggregate throughput scales nearly linearly (often 6x–12x vs. C=1) while median ITL rises only modestly because model weights are amortized across the batch. |
+| **C = 32+** | Once active KV blocks approach GPU VRAM capacity, queueing and prefill contention push P95 TTFT sharply upward—this knee in the curve defines your safe replica saturation point. |
 
-### Analysis of Results
-
-*   **TTFT:** As concurrency increases, TTFT generally rises for both systems. This is expected as more requests contend for GPU resources. TGI, with its explicit streaming and optimized first-token generation, often shows slightly better TTFT under load.
-*   **ITL:** ITL remains relatively stable or increases slightly with concurrency. This indicates that the systems are efficiently batching tokens and maintaining a consistent token generation rate per request, even as the overall throughput increases.
-*   **Throughput:** Throughput (tokens/second) scales well with concurrency, demonstrating the effectiveness of continuous batching. The GPU is kept busy by dynamically filling the batch with tokens from active requests.
-*   **vLLM vs. TGI:** Both vLLM and TGI exhibit strong performance characteristics due to their continuous batching implementations. Differences often come down to specific optimizations, KV cache management, and overheads. TGI's streaming API is more mature for client-side TTFT measurement.
+---
 
 ## Production Gotchas & Troubleshooting
 
-1.  **OOM Errors (Out of Memory):**
-    *   **Failure Mode:** Server crashes with `CUDA out of memory` errors, especially during traffic spikes or with very long sequences.
-    *   **Root Cause:** The combined KV cache size of all active requests exceeds available GPU memory.
-    *   **Fixes:**
-        *   **Reduce `gpu_memory_utilization`:** For vLLM, lower this parameter (e.g., from 0.9 to 0.8). This reserves more memory for the model weights and other CUDA operations, reducing the chance of OOM from KV cache.
-        *   **Increase `max_model_len` (or `max_total_tokens` for TGI):** Counter-intuitively, sometimes increasing the maximum sequence length can help. If `max_model_len` is too small, requests might be rejected prematurely, leading to retries and thrashing. Ensure it's large enough to accommodate typical request patterns.
-        *   **Implement Preemption:** Ensure your serving system (vLLM, TGI) is configured to use preemption (swapping to CPU) when GPU memory is tight. This is usually enabled by default but verify.
-        *   **Batch Size Tuning:** While continuous batching is dynamic, there are still internal limits. Monitor GPU memory usage and adjust `max_batch_size` if exposed, or scale out to more GPUs/instances.
-        *   **Model Quantization:** Use 8-bit or 4-bit quantization to reduce model weight memory footprint, freeing up space for KV cache.
+1. **CUDA Out-of-Memory (`CUDA OOM`) during traffic spikes:**
+   - **Root Cause:** Combined model weights, CUDA graph capture buffers, and active KV cache exceed VRAM.
+   - **Real Fix:** **Lower** `--max-model-len` (increasing `max-model-len` allocates *more* KV-cache headroom and worsens OOM!), reduce `--max-num-seqs`, tune `--gpu-memory-utilization` (e.g., `0.85`–`0.90`), or switch to FP8/AWQ weights to expand KV-cache capacity.
+2. **ITL stutters whenever a long RAG prompt arrives:**
+   - **Root Cause:** Unchunked prefill monopolizes GPU SMs for hundreds of milliseconds while decode users wait.
+   - **Real Fix:** Enable `--enable-chunked-prefill` and cap `--max-num-batched-tokens` at `2048`–`4096` so decode iterations stay interleaved with prefill chunks.
+3. **High TTFT on repetitive system prompts:**
+   - **Root Cause:** Every request recomputes attention keys and values for the same 2,000-token system prompt + tool schema prefix.
+   - **Real Fix:** Enable `--enable-prefix-caching` (vLLM) or TGI prefix caching and keep static instructions strictly at the start of the prompt.
+4. **Silent queueing starvation in front of the engine:**
+   - **Root Cause:** Setting client timeouts too short causes callers to retry while the server keeps decoding orphaned requests.
+   - **Real Fix:** Propagate client disconnects cleanly so vLLM/TGI aborts cancelled streams and reclaims KV blocks immediately, and scale out horizontally before P95 TTFT crosses your SLA knee.
 
-2.  **High TTFT under Load:**
-    *   **Failure Mode:** First token takes a long time to appear, even if subsequent tokens are fast.
-    *   **Root Cause:**
-        *   **Queueing Delay:** Requests are waiting in a queue before being processed by the scheduler.
-        *   **Context Encoding Bottleneck:** Initial prompt processing (encoding) is a sequential operation and can be a bottleneck if prompts are very long or many requests arrive simultaneously.
-    *   **Fixes:**
-        *   **Increase Concurrency/Workers:** If the server is CPU-bound on the scheduler or I/O, adding more workers (if supported by the framework) or instances can help.
-        *   **Optimize Prompt Encoding:** Ensure the tokenizer is efficient. For very long prompts, consider prompt compression techniques.
-        *   **Prioritization:** Implement request prioritization. Short, interactive requests should get higher priority for TTFT-sensitive applications.
-        *   **Scale Out:** Add more GPU instances to distribute the load.
+---
 
-3.  **Inconsistent ITL / Jitter:**
-    *   **Failure Mode:** Token generation times are erratic, with occasional spikes.
-    *   **Root Cause:**
-        *   **GPU Context Switching:** Other processes on the GPU (e.g., monitoring agents, other ML tasks) are contending for resources.
-        *   **CPU-GPU Swapping:** If preemption involves swapping KV cache to CPU, the swap-in/swap-out latency can cause jitter.
-        *   **Garbage Collection/Python GIL:** Less common for core inference, but Python overheads can sometimes contribute.
-    *   **Fixes:**
-        *   **Dedicated GPU:** Ensure the LLM serving process has exclusive access to the GPU.
-        *   **Monitor System Resources:** Check CPU, memory, and disk I/O to identify other bottlenecks.
-        *   **Tune Swapping Parameters:** If possible, adjust parameters related to KV cache swapping to balance memory pressure and latency.
-        *   **Profile:** Use NVIDIA Nsight Systems or similar tools to profile GPU activity and identify specific bottlenecks.
+## Frequently Asked Questions
 
-4.  **Model Loading Failures:**
-    *   **Failure Mode:** Server fails to start, reporting issues with model weights or tokenizer.
-    *   **Root Cause:**
-        *   **Incorrect Model Path/ID:** Model not found in HuggingFace cache or specified path.
-        *   **Insufficient CPU RAM:** Model weights are loaded into CPU RAM first before being transferred to GPU. Large models require substantial CPU memory.
-        *   **Dependency Issues:** Missing `transformers`, `torch`, `vllm`, `text-generation-inference` versions.
-    *   **Fixes:**
-        *   **Verify Model ID:** Double-check the `model-id` or path.
-        *   **Increase CPU RAM:** Provision instances with sufficient CPU memory (e.g., 2x-4x model size for 7B models).
-        *   **Check Dependencies:** Ensure all required libraries are installed and compatible. Use `pip freeze` to inspect.
+<FAQ>
+  <Question>Why shouldn't I wrap `vllm.LLM` inside FastAPI to benchmark continuous batching?</Question>
+  <Answer>
+    `vllm.LLM` is a synchronous offline batch API—calling `llm.generate()` inside an async web handler blocks the event loop and prevents true concurrent request packing and streaming TTFT measurement. Always use `vllm serve` (which runs `AsyncLLMEngine`) for online serving and latency benchmarks.
+  </Answer>
 
+  <Question>How does chunked prefill improve Inter-Token Latency (ITL)?</Question>
+  <Answer>
+    Without chunked prefill, a single 10K-token prompt monopolizes the GPU until its entire prefill finishes, stalling every in-flight decode request. Chunked prefill caps tokens processed per step (`--max-num-batched-tokens`) and mixes decode tokens with prefill slices in the same iteration.
+  </Answer>
+
+  <Question>Does increasing `--max-model-len` help avoid CUDA OOM errors?</Question>
+  <Answer>
+    No—the exact opposite. Longer `--max-model-len` permits longer KV caches and larger activation/scratchpad allocations. To prevent CUDA OOM on tight VRAM, *reduce* `--max-model-len` to the maximum context your application actually needs and bound `--max-num-seqs`.
+  </Answer>
+</FAQ>
+
+---
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A data scientist reports that their short, interactive LLM prompts are experiencing unexpectedly high Time to First Token (TTFT) and Inter-Token Latency (ITL) during peak hours, despite the server having ample GPU memory. The system is currently configured with static batching. What is the most likely root cause of this issue?",
+      "question": "Short interactive prompts suffer sudden Inter-Token Latency (ITL) spikes whenever another user submits a 12,000-token RAG prompt to the same vLLM server. Which setting directly mitigates this prefill-decode interference?",
       "options": [
-        "The LLM model itself is too large for the available GPU memory, causing frequent out-of-memory errors.",
-        "The static batching mechanism is causing short requests to wait for much longer requests to complete, leading to head-of-line blocking.",
-        "The network latency between the client and the inference server is consistently high, irrespective of batching strategy.",
-        "The GPU drivers are outdated, leading to suboptimal performance for all inference requests."
+        "Disabling streaming on the client.",
+        "Enabling `--enable-chunked-prefill` with a bounded `--max-num-batched-tokens` (e.g., 2048–4096).",
+        "Increasing `--max-model-len` to 131072.",
+        "Switching from continuous batching back to static batching."
       ],
       "correctAnswer": 1,
-      "explanation": "In static batching, short requests are often forced to wait for the longest request in their batch to complete. This 'head-of-line blocking' problem means that even if the GPU has capacity, it's held up by a single long request, significantly increasing TTFT and ITL for all other requests in that batch, especially short, interactive ones. This represents a core structural inefficiency of static batching."
+      "explanation": "Chunked prefill splits long prompt prefills into bounded token budgets and interleaves active decode tokens into the same GPU iteration, preventing one long prompt from stalling all other streaming users."
     },
     {
-      "question": "In a continuous dynamic batching system, what is a significant production trade-off or challenge associated with preempting a request due to GPU memory constraints?",
+      "question": "Your vLLM server serving an 8B BF16 model hits CUDA OOM under bursty traffic. Which adjustment actually frees VRAM headroom?",
       "options": [
-        "Preempted requests are permanently discarded and must be resubmitted by the user.",
-        "The KV cache for the preempted request must be recomputed from scratch when it is rescheduled, consuming additional compute resources and increasing its overall latency.",
-        "Preemption only occurs if the LLM model itself is being reloaded, which is a rare event.",
-        "Preempting a request automatically scales down the entire inference cluster to save costs."
+        "Increasing `--max-model-len` so fewer requests are rejected.",
+        "Lowering `--max-model-len` and `--max-num-seqs`, or quantizing weights (e.g., FP8/AWQ) to expand KV-cache capacity.",
+        "Wrapping `vllm.LLM` inside multiple Uvicorn workers on the same GPU.",
+        "Removing client timeouts so requests wait indefinitely."
       ],
       "correctAnswer": 1,
-      "explanation": "When GPU memory is exhausted, preemption strategies are employed: Recompute: The KV cache for a preempted request is discarded. When the request is rescheduled, its KV cache must be recomputed from scratch up to the last generated token. This recomputation adds overhead and increases the total time taken for the preempted request to complete, representing a key production trade-off for memory management."
+      "explanation": "Reducing `--max-model-len` and `--max-num-seqs` caps worst-case KV-cache and activation memory, while FP8/AWQ weight quantization shrinks the model footprint so more VRAM remains available for KV blocks. Spawning multiple Uvicorn workers on one GPU duplicates model weights and causes immediate OOM."
     }
   ]
 } />
-
 
 ## You Might Also Like
 
@@ -480,27 +328,3 @@ if __name__ == "__main__":
 - [SGLang vs vLLM: High-Throughput LLM Inference, RadixAttention & Structured Decoding](/en/blog/sglang-vs-vllm-high-throughput-llm-serving)
 - [vLLM PagedAttention Deep Dive: KV Cache Memory Fragmentation, Chunked Prefill & Prefix Caching](/en/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
 - [DeepSeek V3 Architecture Deep Dive: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/en/blog/deepseek-v3-multi-head-latent-attention-mla)
-
-
-## Frequently Asked Questions
-
-1.  **What is the primary advantage of continuous batching over static batching?**
-    The primary advantage is significantly improved GPU utilization and reduced latency, especially Time to First Token (TTFT). Continuous batching processes tokens iteratively, allowing the scheduler to dynamically add new requests or preempt existing ones at each decoding step. This avoids the "head-of-line blocking" issue where short requests wait for long ones in a static batch, leading to wasted GPU cycles.
-
-2.  **How do vLLM's PagedAttention and TGI's block-based KV cache management contribute to efficiency?**
-    Both PagedAttention (vLLM) and TGI's block-based KV cache management optimize GPU memory usage by allocating KV cache in fixed-size blocks, similar to virtual memory paging. This allows for non-contiguous memory allocation, reduces fragmentation, and enables efficient sharing of KV cache blocks across requests. It also facilitates preemption by allowing individual blocks to be swapped to CPU memory without affecting other requests, leading to higher throughput and better memory utilization.
-
-3.  **When should I use recompute preemption versus swap preemption for KV cache?**
-    **Recompute preemption** is simpler to implement but computationally expensive. It's suitable when GPU memory pressure is infrequent, and the cost of recomputing a small portion of the KV cache is less than the overhead of swapping. **Swap preemption** (swapping KV cache to CPU memory) is generally preferred for high-throughput scenarios and when GPU memory is frequently constrained. It's faster than recomputation but requires careful memory management and can introduce latency if CPU-GPU transfer is slow. Modern systems like vLLM and TGI primarily use swap preemption.
-
-4.  **What are the key factors to consider when choosing between vLLM and HuggingFace TGI for production?**
-    Both are excellent choices. Key factors include:
-    *   **Ecosystem Integration:** TGI integrates tightly with the HuggingFace ecosystem (Hub, `transformers` library), which can be beneficial if your existing pipeline is heavily HuggingFace-centric. vLLM is more standalone but widely adopted.
-    *   **Streaming API:** TGI has a robust and well-documented streaming API, which is crucial for interactive applications requiring low TTFT. vLLM also offers streaming, but TGI's might be more mature for certain use cases.
-    *   **Customization & Extensibility:** vLLM is often praised for its clean architecture and extensibility, making it easier to integrate custom scheduling logic or new attention mechanisms.
-    *   **Deployment:** TGI provides a convenient Docker image for easy deployment. vLLM also supports Docker and can be deployed via various orchestration tools.
-    *   **Performance:** Both offer state-of-the-art performance. Benchmarking with your specific models and traffic patterns is essential to determine the best fit.
-
-5.  **How does prompt length and generation length impact continuous batching performance?**
-    *   **Prompt Length:** Longer prompts consume more KV cache memory during the initial encoding phase and take longer to process sequentially. While continuous batching helps by allowing other requests to proceed during this encoding, a high volume of long prompts can still increase TTFT due to initial processing overhead and KV cache pressure.
-    *   **Generation Length:** Longer generations mean a request occupies GPU resources for more decoding steps. This increases the likelihood of KV cache preemption for other requests and can contribute to higher overall latency for the system if not managed efficiently. Continuous batching mitigates this by allowing the scheduler to interleave tokens from multiple long generations, maintaining high GPU utilization.

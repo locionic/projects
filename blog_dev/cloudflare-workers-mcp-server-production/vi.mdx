@@ -2,17 +2,19 @@
 title: "Xây dựng máy chủ MCP sản xuất trên Cloudflare Workers, KV & Durable Objects"
 images: ['/static/images/cloudflare-workers-mcp-server-production.webp']
 date: '2026-10-27'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["mcp", "cloudflare", "serverless", "typescript", "agents"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "TypeScript"
-summary: "Hướng dẫn toàn diện về xây dựng máy chủ mcp sản xuất trên Cloudflare Workers, KV & Durable Objects với kiến trúc cấp độ sản xuất và các ví dụ mã."
+summary: "Xây dựng và bảo mật máy chủ Model Context Protocol (MCP) từ xa trên Cloudflare Workers với McpAgent Durable Objects, Streamable HTTP, cache Workers KV và Cloudflare Access / mTLS."
 ---
 
-Hướng dẫn này trình bày chi tiết việc xây dựng các máy chủ Giao thức Ngữ cảnh Mô hình (MCP) tận dụng nền tảng điện toán biên của Cloudflare. Chúng ta sẽ triển khai các giao thức truyền tải luồng SSE và JSON-RPC 2.0, quản lý trạng thái tác nhân bằng Durable Objects, lưu trữ kết quả công cụ trong Workers KV và bảo mật điểm cuối bằng Cloudflare Access và mTLS.
+Các máy chủ Model Context Protocol (MCP) chạy `stdio` cục bộ rất tiện trên máy cá nhân, nhưng trong môi trường sản xuất, đội ngũ kỹ thuật cần máy chủ MCP từ xa có xác thực người dùng, duy trì trạng thái phiên và chạy gần các API nội bộ mà không phải vận hành cụm container. **Cloudflare Workers** kết hợp **Durable Objects** và **Workers KV** rất khớp với bài toán này: mỗi phiên MCP (`Mcp-Session-Id`) ánh xạ xác định vào một Durable Object đơn luồng, còn Workers KV đệm kết quả các công cụ chỉ đọc tốn kém trên mạng biên.
+
+Trong hướng dẫn này, ta xây dựng một máy chủ MCP từ xa chuẩn mực bằng `@modelcontextprotocol/sdk` và `agents/mcp` (`McpAgent`) của Cloudflare trên giao thức **Streamable HTTP** (`/mcp`), tích hợp cache KV cho công cụ lũy đẳng và bảo mật endpoint bằng xác thực JWT thật với `jose` kèm mTLS (`request.cf.tlsClientAuth`).
 
 <AudioPlayer src="/static/audio/cloudflare-workers-mcp-server-production-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
@@ -36,444 +38,312 @@ Hướng dẫn này trình bày chi tiết việc xây dựng các máy chủ Gi
   ]}
 />
 
-## Kiến trúc Máy chủ MCP trên Cloudflare
+---
 
-Kiến trúc máy chủ MCP trên Cloudflare Workers được thiết kế để giao tiếp tác nhân-mô hình có độ trễ thấp, thông lượng cao. Nó bao gồm:
+## Kiến trúc: Vì sao Durable Objects + KV phù hợp với MCP
 
-1.  **Cloudflare Worker:** Điểm vào chính, xử lý định tuyến yêu cầu, xác thực và đàm phán lớp truyền tải. Nó hoạt động như một proxy cho Durable Objects đối với các hoạt động có trạng thái và tương tác với KV để lưu trữ.
-2.  **Cloudflare Durable Objects:** Cung cấp các singleton nhất quán mạnh mẽ, duy nhất trên toàn cầu và có trạng thái cho mỗi phiên tác nhân. Điều này rất quan trọng để duy trì ngữ cảnh hội thoại và quản lý vòng đời thực thi công cụ.
-3.  **Cloudflare KV:** Một kho lưu trữ khóa-giá trị được sử dụng để lưu trữ kết quả thực thi công cụ bất biến hoặc cấu hình tác nhân được truy cập thường xuyên.
-4.  **Cloudflare Access & mTLS:** Bảo mật điểm cuối Worker, đảm bảo chỉ các tác nhân hoặc máy khách được ủy quyền mới có thể kết nối và giao tiếp.
+Các MCP client từ xa (Claude Code, Cursor, runtime tự viết) giao tiếp bằng **JSON-RPC 2.0** (`initialize`, `tools/list`, `tools/call`, `resources/read`) qua **Streamable HTTP** (`POST /mcp` kèm tùy chọn nâng cấp SSE trên `GET /mcp`). Vì phiên MCP cần lưu trạng thái theo từng client, Worker không trạng thái đơn lẻ sẽ khó điều phối đồng bộ.
 
-### Triển khai Lớp Truyền tải
+```mermaid
+flowchart LR
+    Client["MCP Client<br/>(Claude Code / Cursor / SDK)"] -->|"POST /mcp (Streamable HTTP)<br/>Bearer JWT / Access + mTLS"| Edge["Cloudflare Worker<br/>(Cổng Auth + Router)"]
+    Edge -->|"Định tuyến theo Mcp-Session-Id"| DO["Durable Object<br/>(McpAgent + SQLite State)"]
+    DO -->|"Đọc / ghi cache (TTL)"| KV[("Workers KV<br/>Cache công cụ chỉ đọc")]
+    DO -->|"Gọi API / DB nội bộ"| API["Dịch vụ nội bộ"]
+```
 
-MCP chỉ định cả mẫu luồng và yêu cầu/phản hồi. Chúng ta sẽ tập trung vào SSE để truyền tải luồng phản hồi của tác nhân và JSON-RPC 2.0 qua HTTP cho các yêu cầu và phản hồi có cấu trúc, bao gồm cả luồng.
+- **Cloudflare Worker (Cổng vào):** Xác thực JWT của Cloudflare Access (hoặc OAuth 2.1 Bearer token) và chứng chỉ mTLS trước khi chuyển tiếp vào MCP handler.
+- **Durable Object (`McpAgent`):** Đóng vai trò actor đơn luồng nhất quán mạnh cho từng phiên MCP, quản lý vòng đời giao thức và lưu trạng thái phiên trong SQLite nhúng.
+- **Workers KV:** Đệm kết quả các công cụ chỉ đọc có tính xác định (như chỉ số hệ thống hoặc metadata schema) với TTL rõ ràng để tránh gọi lặp lên dịch vụ gốc.
 
-#### Server-Sent Events (SSE)
+---
 
-SSE cung cấp một kết nối một chiều, liên tục từ máy chủ đến máy khách, lý tưởng để truyền tải luồng đầu ra của mô hình.
+## 1. Cấu hình `wrangler.toml`
+
+Lỗi triển khai rất thường gặp là quên khối `[[migrations]]`—Cloudflare yêu cầu thẻ migration (`new_sqlite_classes`) khi triển khai Durable Object dùng SQLite lần đầu:
+
+```toml
+name = "prod-mcp-server"
+main = "src/index.ts"
+compatibility_date = "2026-06-01"
+compatibility_flags = ["nodejs_compat"]
+
+[[durable_objects.bindings]]
+name = "MCP_OBJECT"
+class_name = "OpsMcpAgent"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["OpsMcpAgent"]
+
+[[kv_namespaces]]
+binding = "TOOL_CACHE"
+id = "<YOUR_KV_NAMESPACE_ID>"
+
+[vars]
+ACCESS_TEAM_DOMAIN = "https://your-team.cloudflareaccess.com"
+ACCESS_AUD = "<YOUR_CLOUDFLARE_ACCESS_AUD_TAG>"
+REQUIRE_MTLS = "true"
+```
+
+Cài đặt các gói cần thiết:
+
+```bash
+npm install agents @modelcontextprotocol/sdk zod jose
+```
+
+---
+
+## 2. Triển khai Durable Object `McpAgent` có trạng thái
+
+Thay vì tự viết `ReadableStream` dễ lỗi hay tự đặt tên phương thức RPC không theo chuẩn, hãy kế thừa `McpAgent` của Cloudflare và đăng ký công cụ có kiểm tra kiểu bằng `McpServer` + `zod`. Runtime tự động xử lý đúng chuẩn MCP (`initialize`, `tools/list`, `tools/call`) qua Streamable HTTP.
 
 ```typescript
-// src/worker.ts
-import { DurableObjectNamespace } from '@cloudflare/workers-types';
+// src/mcp-agent.ts
+import { McpAgent } from 'agents/mcp';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
 
-interface Env {
-  AGENT_SESSION: DurableObjectNamespace;
+export interface Env {
+  MCP_OBJECT: DurableObjectNamespace<OpsMcpAgent>;
   TOOL_CACHE: KVNamespace;
-  // Cloudflare Access configuration, e.g., AUDIENCE_TAG
-  AUDIENCE_TAG: string;
+  ACCESS_TEAM_DOMAIN: string;
+  ACCESS_AUD: string;
+  REQUIRE_MTLS?: string;
 }
+
+interface SessionState {
+  toolCalls: number;
+  lastServiceQueried: string | null;
+}
+
+export class OpsMcpAgent extends McpAgent<Env, SessionState> {
+  server = new McpServer({
+    name: 'ops-telemetry-mcp',
+    version: '1.0.0',
+  });
+
+  initialState: SessionState = {
+    toolCalls: 0,
+    lastServiceQueried: null,
+  };
+
+  async init() {
+    this.server.tool(
+      'get_service_health',
+      'Fetch cached p95 latency and error rate for an internal service.',
+      {
+        service: z.string().regex(/^[a-z0-9-]+$/).max(64),
+        windowMinutes: z.number().int().min(5).max(1440).default(15),
+      },
+      async ({ service, windowMinutes }) => {
+        const cacheKey = `health:v1:${service}:${windowMinutes}`;
+        const cached = await this.env.TOOL_CACHE.get(cacheKey);
+
+        let payload: {
+          service: string;
+          windowMinutes: number;
+          p95LatencyMs: number;
+          errorRatePct: number;
+          cacheHit: boolean;
+        };
+
+        if (cached) {
+          payload = { ...JSON.parse(cached), cacheHit: true };
+        } else {
+          // Thay bằng lời gọi thật tới Prometheus / Datadog / ClickHouse
+          const fresh = {
+            service,
+            windowMinutes,
+            p95LatencyMs: 41.2,
+            errorRatePct: 0.12,
+          };
+          await this.env.TOOL_CACHE.put(cacheKey, JSON.stringify(fresh), {
+            expirationTtl: 60, // TTL tối thiểu của KV là 60 giây
+          });
+          payload = { ...fresh, cacheHit: false };
+        }
+
+        // Trạng thái nhất quán mạnh theo phiên lưu trong DO SQLite
+        this.setState({
+          toolCalls: this.state.toolCalls + 1,
+          lastServiceQueried: service,
+        });
+
+        return {
+          content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+        };
+      }
+    );
+
+    this.server.tool(
+      'get_session_summary',
+      'Inspect how many tool calls have run in the current MCP session.',
+      {},
+      async () => ({
+        content: [{ type: 'text', text: JSON.stringify(this.state, null, 2) }],
+      })
+    );
+  }
+}
+```
+
+Lưu ý rằng Workers KV yêu cầu **`expirationTtl` tối thiểu là 60 giây** và có tính nhất quán cuối cùng (eventual consistency), nên tuyệt đối không dùng KV để lưu bộ đếm thay đổi liên tục hoặc khóa phiên; toàn bộ trạng thái khả biến phải nằm trong Durable Object.
+
+---
+
+## 3. Bảo mật cổng Worker (Cloudflare Access JWT + mTLS)
+
+Hãy xác thực **trước khi** chuyển request vào Durable Object để request trái phép không đánh thức hay phát sinh chi phí cho DO.
+
+Hai nguyên tắc bảo mật quan trọng trên Cloudflare:
+
+1. **Xác minh chữ ký mật mã JWT và `aud`/`iss`** bằng JWKS của Cloudflare Access (`/cdn-cgi/access/certs`) qua thư viện `jose`.
+2. **Kiểm tra mTLS qua `request.cf.tlsClientAuth`** do tầng TLS của Cloudflare gắn vào, không bao giờ tin một HTTP header tự đặt dễ bị giả mạo.
+
+```typescript
+// src/index.ts
+import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { OpsMcpAgent, type Env } from './mcp-agent';
+
+export { OpsMcpAgent };
+
+const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+
+function getJwks(teamDomain: string) {
+  let jwks = jwksCache.get(teamDomain);
+  if (!jwks) {
+    jwks = createRemoteJWKSet(new URL(`${teamDomain}/cdn-cgi/access/certs`));
+    jwksCache.set(teamDomain, jwks);
+  }
+  return jwks;
+}
+
+async function authorizeRequest(request: Request, env: Env): Promise<Response | null> {
+  if (env.REQUIRE_MTLS === 'true') {
+    const tlsAuth = (request.cf as { tlsClientAuth?: { certVerified?: string } } | undefined)
+      ?.tlsClientAuth;
+    if (tlsAuth?.certVerified !== 'SUCCESS') {
+      return new Response('Valid mTLS client certificate required', { status: 403 });
+    }
+  }
+
+  const token =
+    request.headers.get('CF-Access-Jwt-Assertion') ??
+    request.headers.get('Authorization')?.replace(/^Bearer\s+/i, '');
+
+  if (!token) {
+    return new Response('Unauthorized', { status: 401 });
+  }
+
+  try {
+    await jwtVerify(token, getJwks(env.ACCESS_TEAM_DOMAIN), {
+      issuer: env.ACCESS_TEAM_DOMAIN,
+      audience: env.ACCESS_AUD,
+    });
+    return null;
+  } catch {
+    return new Response('Invalid or expired token', { status: 401 });
+  }
+}
+
+const mcpHandler = OpsMcpAgent.serve('/mcp', { binding: 'MCP_OBJECT' });
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    // mTLS and Cloudflare Access validation
-    const clientCert = request.headers.get('CF-Client-Cert');
-    if (!clientCert) {
-      return new Response('mTLS certificate required', { status: 401 });
-    }
-    // Further validation of clientCert against expected CAs or subject DNs
-    // For Cloudflare Access, validate JWT from CF-Access-Jwt-Assertion header
-    const jwt = request.headers.get('CF-Access-Jwt-Assertion');
-    if (!jwt || !await validateCloudflareAccessJWT(jwt, env.AUDIENCE_TAG)) {
-      return new Response('Unauthorized', { status: 401 });
+    if (url.pathname === '/health') {
+      return Response.json({ status: 'ok' });
     }
 
-    if (url.pathname.startsWith('/agent/stream/')) {
-      const agentId = url.pathname.split('/')[3];
-      if (!agentId) {
-        return new Response('Agent ID required', { status: 400 });
-      }
-
-      // Get Durable Object for the agent session
-      const id = env.AGENT_SESSION.idFromName(agentId);
-      const stub = env.AGENT_SESSION.get(id);
-
-      // Forward the request to the Durable Object
-      return stub.fetch(request);
-    }
-
-    // Handle JSON-RPC 2.0 or other requests
-    if (url.pathname.startsWith('/agent/rpc/')) {
-      const agentId = url.pathname.split('/')[3];
-      if (!agentId) {
-        return new Response('Agent ID required', { status: 400 });
-      }
-
-      const id = env.AGENT_SESSION.idFromName(agentId);
-      const stub = env.AGENT_SESSION.get(id);
-      return stub.fetch(request);
+    if (url.pathname === '/mcp') {
+      const authError = await authorizeRequest(request, env);
+      if (authError) return authError;
+      return mcpHandler.fetch(request, env, ctx);
     }
 
     return new Response('Not Found', { status: 404 });
   },
 };
-
-// Placeholder for Cloudflare Access JWT validation
-// In a production environment, use a library or Cloudflare's own validation endpoint
-async function validateCloudflareAccessJWT(jwt: string, audienceTag: string): Promise<boolean> {
-  // Example: Fetch JWKS from Cloudflare Access and verify signature and audience
-  // This is a simplified example. Production code requires robust JWT validation.
-  try {
-    const response = await fetch(`https://your-team.cloudflareaccess.com/cdn-cgi/access/certs`);
-    const jwks = await response.json();
-    // ... perform JWT validation using a library like 'jose' ...
-    // Check 'aud' claim against audienceTag
-    return true; // Placeholder
-  } catch (e) {
-    console.error('JWT validation failed:', e);
-    return false;
-  }
-}
 ```
 
-#### Truyền tải luồng JSON-RPC 2.0
+---
 
-JSON-RPC 2.0 có thể được điều chỉnh để truyền tải luồng bằng cách gửi nhiều thông báo hoặc phản hồi JSON-RPC qua một kết nối HTTP duy nhất, thường sử dụng `Transfer-Encoding: chunked` hoặc bằng cách tận dụng trường `data:` của SSE. Để đơn giản và tận dụng cơ sở hạ tầng SSE hiện có, chúng ta sẽ trình bày cách Durable Object có thể đẩy các thông báo JSON-RPC qua SSE.
+## Đánh đổi kiến trúc
 
-```typescript
-// src/durable_object.ts
-import { DurableObjectState, DurableObjectEnv } from '@cloudflare/workers-types';
-
-interface AgentSessionState {
-  // Example: current model context, tool states, etc.
-  context: string[];
-  toolResults: Record<string, any>;
-}
-
-export class AgentSession {
-  state: DurableObjectState;
-  env: DurableObjectEnv;
-  private sessions: WebSocket[] = []; // For WebSocket-based streaming (alternative to SSE)
-  private sseControllers: ReadableStreamDefaultController<Uint8Array>[] = []; // For SSE
-
-  constructor(state: DurableObjectState, env: DurableObjectEnv) {
-    this.state = state;
-    this.env = env;
-    this.state.blockConcurrencyWhile(async () => {
-      // Initialize state from storage if available
-      const storedState = await this.state.storage.get<AgentSessionState>('agentState');
-      if (storedState) {
-        // Restore state
-      } else {
-        // Initialize new state
-        await this.state.storage.put('agentState', { context: [], toolResults: {} });
-      }
-    });
-  }
-
-  async fetch(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-
-    if (url.pathname.endsWith('/stream')) {
-      // Handle SSE connection
-      const { readable, writable } = new TransformStream();
-      const writer = writable.getWriter();
-
-      // SSE headers
-      const headers = {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-      };
-
-      // Create a controller to push data
-      const controller = new ReadableStreamDefaultController<Uint8Array>();
-      this.sseControllers.push(controller);
-
-      // Send initial connection message
-      await writer.write(new TextEncoder().encode('event: connected\ndata: {}\n\n'));
-
-      // Clean up on disconnect
-      request.signal.addEventListener('abort', () => {
-        const index = this.sseControllers.indexOf(controller);
-        if (index > -1) {
-          this.sseControllers.splice(index, 1);
-        }
-        writer.close();
-      });
-
-      return new Response(new ReadableStream({
-        start(c) {
-          Object.assign(controller, c); // Assign the actual controller
-        },
-        cancel() {
-          const index = this.sseControllers.indexOf(controller);
-          if (index > -1) {
-            this.sseControllers.splice(index, 1);
-          }
-        }
-      }), { headers });
-
-    } else if (url.pathname.endsWith('/rpc')) {
-      // Handle JSON-RPC 2.0 requests
-      if (request.method !== 'POST') {
-        return new Response('Method Not Allowed', { status: 405 });
-      }
-
-      try {
-        const rpcRequest = await request.json() as { jsonrpc: string; method: string; params?: any; id?: string | number; };
-
-        if (rpcRequest.jsonrpc !== '2.0') {
-          return this.jsonRpcErrorResponse(-32600, 'Invalid Request', rpcRequest.id);
-        }
-
-        let rpcResponse: any;
-        switch (rpcRequest.method) {
-          case 'agent.executeTool':
-            rpcResponse = await this.executeTool(rpcRequest.params, rpcRequest.id);
-            break;
-          case 'agent.getContext':
-            rpcResponse = await this.getContext(rpcRequest.id);
-            break;
-          case 'agent.sendMessage':
-            rpcResponse = await this.sendMessage(rpcRequest.params, rpcRequest.id);
-            break;
-          default:
-            rpcResponse = this.jsonRpcErrorResponse(-32601, 'Method not found', rpcRequest.id);
-        }
-
-        // Push updates to SSE clients if applicable
-        if (rpcRequest.method === 'agent.sendMessage') {
-          this.broadcastSSE('agentMessage', rpcResponse.result);
-        }
-
-        return new Response(JSON.stringify(rpcResponse), {
-          headers: { 'Content-Type': 'application/json' },
-        });
-
-      } catch (e: any) {
-        console.error('JSON-RPC error:', e);
-        return this.jsonRpcErrorResponse(-32700, 'Parse error', null);
-      }
-    }
-
-    return new Response('Not Found', { status: 404 });
-  }
-
-  private async executeTool(params: any, id?: string | number): Promise<any> {
-    const { toolName, args } = params;
-    const cacheKey = `tool:${toolName}:${JSON.stringify(args)}`;
-
-    // Check KV cache first
-    const cachedResult = await this.env.TOOL_CACHE.get(cacheKey);
-    if (cachedResult) {
-      this.broadcastSSE('toolCacheHit', { toolName, args, result: JSON.parse(cachedResult) });
-      return { jsonrpc: '2.0', result: JSON.parse(cachedResult), id };
-    }
-
-    // Simulate tool execution
-    console.log(`Executing tool: ${toolName} with args:`, args);
-    await new Promise(resolve => setTimeout(resolve, 500)); // Simulate work
-
-    const result = {
-      output: `Result of ${toolName} with args ${JSON.stringify(args)}`,
-      timestamp: Date.now(),
-    };
-
-    // Store result in KV cache (e.g., for 1 hour)
-    await this.env.TOOL_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: 3600 });
-
-    // Update Durable Object state
-    const agentState = await this.state.storage.get<AgentSessionState>('agentState');
-    if (agentState) {
-      agentState.toolResults[toolName] = result;
-      await this.state.storage.put('agentState', agentState);
-    }
-
-    this.broadcastSSE('toolExecuted', { toolName, args, result });
-    return { jsonrpc: '2.0', result, id };
-  }
-
-  private async getContext(id?: string | number): Promise<any> {
-    const agentState = await this.state.storage.get<AgentSessionState>('agentState');
-    return { jsonrpc: '2.0', result: agentState?.context || [], id };
-  }
-
-  private async sendMessage(params: any, id?: string | number): Promise<any> {
-    const { message } = params;
-    // Simulate model processing and response
-    console.log('Agent received message:', message);
-    await new Promise(resolve => setTimeout(resolve, 200));
-
-    const modelResponse = `Echo: ${message}`;
-
-    // Update Durable Object state
-    const agentState = await this.state.storage.get<AgentSessionState>('agentState');
-    if (agentState) {
-      agentState.context.push(`User: ${message}`);
-      agentState.context.push(`Model: ${modelResponse}`);
-      await this.state.storage.put('agentState', agentState);
-    }
-
-    this.broadcastSSE('modelResponse', { message: modelResponse });
-    return { jsonrpc: '2.0', result: { response: modelResponse }, id };
-  }
-
-  private jsonRpcErrorResponse(code: number, message: string, id: string | number | null): any {
-    return {
-      jsonrpc: '2.0',
-      error: { code, message },
-      id,
-    };
-  }
-
-  private broadcastSSE(event: string, data: any) {
-    const encoder = new TextEncoder();
-    const message = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-    const encodedMessage = encoder.encode(message);
-
-    this.sseControllers.forEach(controller => {
-      try {
-        controller.enqueue(encodedMessage);
-      } catch (e) {
-        console.error('Failed to enqueue SSE message:', e);
-        // Consider removing disconnected controllers here
-      }
-    });
-  }
-}
-```
-
-### Durable Objects để Quản lý Phiên Tác nhân
-
-Mỗi phiên tác nhân MCP yêu cầu trạng thái liên tục. Durable Objects cung cấp điều này bằng cách cung cấp một thể hiện duy nhất của một lớp sống trên một trung tâm dữ liệu Cloudflare duy nhất, xử lý tất cả các yêu cầu cho một ID nhất định. Điều này đảm bảo tính nhất quán mạnh mẽ cho trạng thái tác nhân.
-
-```typescript
-// wrangler.toml
-name = "mcp-worker"
-main = "src/worker.ts"
-compatibility_date = "2024-01-01"
-compatibility_flags = ["nodejs_compat"]
-
-[[kv_namespaces]]
-binding = "TOOL_CACHE"
-id = "YOUR_KV_NAMESPACE_ID" # Replace with your KV namespace ID
-
-[[durable_objects.bindings]]
-name = "AGENT_SESSION"
-class_name = "AgentSession"
-script_name = "mcp-worker" # Refers to the worker itself, where the DO class is defined
-```
-
-### Lưu trữ với Workers KV
-
-Workers KV được sử dụng để lưu trữ kết quả thực thi công cụ bất biến. Điều này làm giảm tính toán dư thừa và các cuộc gọi API bên ngoài, cải thiện thời gian phản hồi và giảm chi phí.
-
-```typescript
-// Inside AgentSession.executeTool method
-const cacheKey = `tool:${toolName}:${JSON.stringify(args)}`;
-const cachedResult = await this.env.TOOL_CACHE.get(cacheKey);
-if (cachedResult) {
-  // ... return cached result ...
-}
-// ... execute tool, then cache result ...
-await this.env.TOOL_CACHE.put(cacheKey, JSON.stringify(result), { expirationTtl: 3600 });
-```
-
-### Bảo mật với Cloudflare Access và mTLS
-
-Bảo mật các điểm cuối MCP là tối quan trọng. Cloudflare Access cung cấp ủy quyền nhận dạng, và mTLS đảm bảo rằng cả máy khách và máy chủ đều xác thực lẫn nhau bằng cách sử dụng chứng chỉ X.509.
-
-1.  **Cloudflare Access:** Cấu hình một Ứng dụng Access cho Worker của bạn. Điều này sẽ bảo vệ điểm cuối bằng nhà cung cấp danh tính (IdP) của bạn. Worker sau đó xác thực tiêu đề `CF-Access-Jwt-Assertion`.
-2.  **mTLS:** Bật mTLS cho tên máy chủ của bạn trong Cloudflare. Máy khách phải xuất trình chứng chỉ máy khách hợp lệ được cấp bởi một CA đáng tin cậy được cấu hình trong Cloudflare. Worker có thể kiểm tra tiêu đề `CF-Client-Cert` để biết chi tiết chứng chỉ.
-
-```typescript
-// src/worker.ts (excerpt)
-// mTLS and Cloudflare Access validation
-const clientCert = request.headers.get('CF-Client-Cert');
-if (!clientCert) {
-  return new Response('mTLS certificate required', { status: 401 });
-}
-// Further validation of clientCert against expected CAs or subject DNs
-const jwt = request.headers.get('CF-Access-Jwt-Assertion');
-if (!jwt || !await validateCloudflareAccessJWT(jwt, env.AUDIENCE_TAG)) {
-  return new Response('Unauthorized', { status: 401 });
-}
-```
-
-## Đánh đổi Kiến trúc
-
-| Tính năng | Cloudflare Workers/DO | Backend truyền thống (ví dụ: Node.js/Redis) |
+| Tiêu chí | Cloudflare Workers + Durable Objects | Node.js / FastAPI + Redis truyền thống |
 |---|---|---|
-| **Khả năng mở rộng** | Tự động, toàn cầu, theo yêu cầu | Yêu cầu mở rộng thủ công, bộ cân bằng tải, triển khai theo khu vực |
-| **Quản lý trạng thái** | Durable Objects (nhất quán mạnh mẽ, đơn luồng trên mỗi ID) | Redis/Postgres (dịch vụ bên ngoài, có thể có tính nhất quán cuối cùng) |
-| **Độ trễ** | Thực thi biên, độ trễ thấp | Độ trễ cao hơn do các trung tâm dữ liệu tập trung |
-| **Mô hình chi phí** | Theo yêu cầu, theo thời gian tính toán, theo lưu trữ | Các phiên bản máy chủ, băng thông, cơ sở dữ liệu, hoạt động |
-| **Trải nghiệm nhà phát triển** | Ưu tiên TypeScript, CLI `wrangler`, nền tảng tích hợp | Hệ sinh thái rộng hơn, kiểm soát nhiều hơn đối với HĐH/thời gian chạy |
-| **Bảo mật** | Access/mTLS tích hợp, bảo vệ DDoS | Yêu cầu cấu hình thủ công WAF, VPN, dịch vụ xác thực |
-| **Khóa nhà cung cấp** | Cao đối với Durable Objects, KV | Thấp hơn, mã dễ di chuyển hơn |
+| **Điều phối phiên** | DO đơn luồng xác định theo session ID | Sticky session hoặc khóa phân tán Redis |
+| **Lưu trữ bền vững** | DO SQLite (tối đa 10 GB mỗi DO trên gói Paid) | Cụm Postgres / Redis bên ngoài |
+| **Cold Start & Mở rộng** | Edge isolate tức thì, không quản trị cụm | Autoscaling container & warmup pod |
+| **Tác vụ chạy dài** | Đẩy sang Cloudflare Queues hoặc Workflows | Worker nền trực tiếp / Celery |
+| **Tính di động** | Gắn với binding DO & KV của Cloudflare | Dễ di chuyển giữa mọi cloud / Kubernetes |
 
-## Những vấn đề và cách khắc phục trong sản xuất
+---
 
-1.  **Khởi động lạnh Durable Object:** Yêu cầu đầu tiên đến một ID Durable Object sau một thời gian không hoạt động có thể gặp độ trễ cao hơn khi thể hiện DO được khởi tạo.
-    *   **Cách khắc phục:** Đối với các tác nhân quan trọng, hãy cân nhắc "làm nóng" DO bằng cách gửi một yêu cầu giả định định kỳ. Thiết kế máy khách để chịu được các đợt tăng độ trễ ban đầu.
-2.  **Tính nhất quán cuối cùng của KV:** Mặc dù KV nhanh, nhưng nó có tính nhất quán cuối cùng. Nếu bạn ghi vào KV và đọc ngay lập tức từ một thể hiện Worker khác, bạn có thể nhận được dữ liệu cũ.
-    *   **Cách khắc phục:** Đối với dữ liệu yêu cầu tính nhất quán mạnh mẽ, hãy lưu trữ trực tiếp trong bộ nhớ của Durable Object. KV tốt nhất cho dữ liệu giống như bộ nhớ đệm mà độ cũ có thể chấp nhận được.
-3.  **Quản lý kết nối SSE:** Các máy khách SSE của trình duyệt tự động kết nối lại. Các máy khách tùy chỉnh cần logic kết nối lại mạnh mẽ với thời gian chờ tăng dần.
-    *   **Cách khắc phục:** Triển khai kết nối lại phía máy khách với `Last-Event-ID` để tiếp tục luồng từ sự kiện cuối cùng được biết. Durable Object nên lưu trữ lịch sử các sự kiện để phát lại nếu `Last-Event-ID` có mặt.
-4.  **Lạm dụng `blockConcurrencyWhile` của Durable Object:** Lạm dụng `blockConcurrencyWhile` hoặc thực hiện các hoạt động chạy dài trong đó có thể dẫn đến tắc nghẽn hoặc tăng độ trễ cho các yêu cầu tiếp theo đến cùng một DO.
-    *   **Cách khắc phục:** Chỉ sử dụng `blockConcurrencyWhile` cho việc khởi tạo hoặc khôi phục trạng thái quan trọng. Thực hiện các tác vụ chạy dài (ví dụ: gọi API bên ngoài) bên ngoài nó, hoặc sử dụng `Promise.all` với `state.waitUntil` cho các tác vụ nền đồng thời.
-5.  **Xoay vòng chứng chỉ mTLS:** Chứng chỉ máy khách có ngày hết hạn.
-    *   **Cách khắc phục:** Triển khai chiến lược xoay vòng chứng chỉ mạnh mẽ cho các tác nhân của bạn. Cloudflare Access có thể giúp quản lý danh tính máy khách, giảm gánh nặng quản lý chứng chỉ trực tiếp.
-6.  **Xác thực JWT của Cloudflare Access:** Xác thực JWT thủ công rất phức tạp.
-    *   **Cách khắc phục:** Sử dụng thư viện JWT đã được kiểm chứng (ví dụ: `jose`) và đảm bảo bạn lấy JWKS từ điểm cuối Cloudflare Access chính xác và xác thực tất cả các yêu cầu (`aud`, `iss`, `exp`, `nbf`).
+## Những lỗi vận hành cần tránh
 
-## Bạn cũng có thể thích
+1. **Không coi Workers KV là nhất quán mạnh:** Dữ liệu ghi có thể mất vài chục giây để đồng bộ toàn cầu. Chỉ dùng KV cho cache chỉ đọc.
+2. **Tránh gọi mạng nặng bên trong `blockConcurrencyWhile`:** Chỉ dùng `blockConcurrencyWhile` cho bước khởi tạo nhẹ; đặt lời gọi `fetch()` trong handler bình thường để không khóa hàng đợi request.
+3. **Không trả stack trace thô cho LLM:** Bắt lỗi bên trong tool handler và trả `{ isError: true, content: [{ type: 'text', text: 'Service temporarily unavailable' }] }` để tránh lộ cấu trúc nội bộ.
+4. **Kiểm tra nghiêm ngặt tham số bằng Zod:** Luôn coi tham số do LLM tạo ra là dữ liệu không đáng tin.
 
-- [AI biên không máy chủ với Cloudflare Workers: Hướng dẫn D1, Vectorize & Streaming RAG (2026)](/vi/blog/cloudflare-workers-d1-vectorize-edge-ai)
-- [Tìm hiểu về Tạo sinh tăng cường truy xuất (RAG)](/vi/blog/understanding-rag)
-- [Cơ sở dữ liệu Vector cho RAG sản xuất (2026): Pinecone vs Qdrant vs Milvus vs pgvector](/vi/blog/vector-databases-rag)
-- [Xây dựng RAG sản xuất với pgvector & Hybrid Search](/vi/blog/pgvector-hybrid-search-rag-guide)
+---
 
+## Câu hỏi thường gặp
 
-## Các câu hỏi thường gặp
+<FAQ>
+  <Question>Máy chủ MCP từ xa mới nên dùng Streamable HTTP hay HTTP+SSE cũ?</Question>
+  <Answer>
+    Hãy dùng **Streamable HTTP** (`/mcp`), chuẩn vận chuyển thay thế HTTP+SSE kể từ đặc tả MCP 2025-03-26. Nó dùng một endpoint duy nhất, đi qua CDN và proxy doanh nghiệp ổn định hơn, hỗ trợ cả phản hồi JSON lẫn nâng cấp SSE.
+  </Answer>
 
-1.  **Làm cách nào để xử lý các tác vụ thực thi công cụ chạy dài vượt quá giới hạn của Worker?**
-    Durable Objects có giới hạn thời gian CPU là 30 giây cho mỗi lần gọi, nhưng có thể giữ kết nối mở trong tối đa 5 phút. Đối với các tác vụ thực sự chạy dài (ví dụ: hàng giờ), hãy chuyển chúng sang một dịch vụ bên ngoài (ví dụ: hệ thống xử lý hàng đợi như Cloudflare Queues hoặc một backend chuyên dụng) và sử dụng Durable Object để thăm dò kết quả hoặc nhận webhook. DO sau đó có thể đẩy kết quả qua SSE.
+  <Question>Một Cloudflare Durable Object lưu được tối đa bao nhiêu dữ liệu?</Question>
+  <Answer>
+    Durable Object dùng SQLite (`new_sqlite_classes`) hỗ trợ tới **10 GB mỗi Durable Object** trên gói Workers Paid (giới hạn 2 MB mỗi dòng). Với tệp nhị phân hoặc log dung lượng lớn, hãy lưu trên Cloudflare R2 và giữ khóa tham chiếu trong DO SQLite.
+  </Answer>
 
-2.  **Tôi có thể sử dụng WebSockets thay vì SSE để truyền tải luồng không?**
-    Có, Cloudflare Workers hỗ trợ đầy đủ WebSockets. Bạn sẽ thiết lập một kết nối WebSocket đến Durable Object, và DO sẽ quản lý danh sách các đối tượng `WebSocket` được kết nối để phát các thông báo. SSE đơn giản hơn cho việc truyền tải luồng một chiều từ máy chủ đến máy khách, trong khi WebSockets tốt hơn cho giao tiếp hai chiều, độ trễ thấp.
+  <Question>Xử lý các công cụ chạy lâu hơn giới hạn CPU của Worker bằng cách nào?</Question>
+  <Answer>
+    Kích hoạt **Cloudflare Workflows** hoặc đẩy tác vụ vào **Cloudflare Queues**, trả ngay `jobId` ở lần gọi công cụ đầu tiên và cung cấp thêm công cụ `check_job_status` để kiểm tra tiến độ.
+  </Answer>
+</FAQ>
 
-3.  **Làm cách nào để quản lý nhiều yêu cầu đồng thời đến một Durable Object duy nhất?**
-    Durable Objects xử lý các yêu cầu nối tiếp theo mặc định, đảm bảo tính nhất quán mạnh mẽ. Nếu một yêu cầu liên quan đến một cuộc gọi `await`, các yêu cầu khác có thể được xử lý đồng thời cho đến `await` đó. Đối với các tác vụ bị giới hạn bởi CPU, chúng thực sự được nối tiếp. Điều này đơn giản hóa việc quản lý trạng thái nhưng có thể là một nút thắt cổ chai nếu các yêu cầu không được thiết kế để nhường quyền. Thiết kế các phương thức DO của bạn hiệu quả và tránh các hoạt động chặn.
-
-4.  **Cách tốt nhất để lưu trữ các ngữ cảnh tác nhân lớn hoặc trạng thái mô hình là gì?**
-    Bộ nhớ Durable Object có giới hạn (hiện tại là 128KB mỗi khóa, tổng cộng 1MB cho một giao dịch duy nhất, tổng cộng 10MB cho một DO duy nhất). Đối với các trạng thái lớn hơn, hãy cân nhắc:
-    *   **Phân đoạn:** Chia các đối tượng lớn thành nhiều khóa.
-    *   **Bộ nhớ ngoài:** Lưu trữ các blob lớn trong R2 (bộ nhớ tương thích S3 của Cloudflare) và lưu trữ các con trỏ đối tượng R2 trong Durable Object.
-    *   **Nén:** Nén dữ liệu trước khi lưu trữ.
-
-5.  **Làm cách nào để kiểm tra Durable Objects cục bộ?**
-    `wrangler dev` hỗ trợ Durable Objects, cho phép bạn kiểm tra logic DO và tương tác với Worker cục bộ. Nó mô phỏng môi trường DO, giúp phát triển cục bộ hiệu quả.
+---
 
 ## Kiểm tra kiến thức
 
 <Quiz questions={
   [
     {
-      "question": "Trong một máy chủ MCP production được xây dựng trên Cloudflare Workers, tại sao Cloudflare Durable Objects được chọn để quản lý trạng thái agent, đặc biệt là cho ngữ cảnh hội thoại và vòng đời thực thi tool, thay vì chỉ lưu trữ trạng thái trong Cloudflare KV?",
+      "question": "Tại sao trạng thái phiên MCP có thể thay đổi nên lưu trong Cloudflare Durable Object, còn kết quả công cụ lũy đẳng chỉ đọc có thể đệm bằng Workers KV?",
       "options": [
-        "Durable Objects cung cấp độ trễ thấp hơn cho việc truy cập trạng thái so với KV, điều này rất quan trọng đối với các tương tác agent theo thời gian thực.",
-        "Durable Objects cung cấp các singleton nhất quán mạnh mẽ, duy nhất trên toàn cầu, đảm bảo rằng tất cả các yêu cầu cho một phiên agent cụ thể tương tác với cùng một instance có trạng thái, điều này cần thiết để duy trì luồng hội thoại và ngăn chặn race condition.",
-        "KV chủ yếu được thiết kế để lưu trữ các đối tượng lớn, khiến nó kém hiệu quả hơn đối với trạng thái nhỏ, được cập nhật thường xuyên điển hình của các phiên agent.",
-        "Durable Objects tự động xử lý việc duy trì trạng thái giữa các lần gọi Worker, trong khi KV yêu cầu các thao tác đọc/ghi rõ ràng cho mọi thay đổi trạng thái."
+        "Workers KV không thể lưu chuỗi JSON.",
+        "Durable Objects đảm bảo thực thi đơn luồng nhất quán mạnh theo từng session ID, còn Workers KV nhất quán cuối cùng và tối ưu cho cache đọc nhiều với TTL tối thiểu 60 giây.",
+        "Durable Objects tự động bỏ qua xác thực JWT.",
+        "Workers KV chỉ đọc được tại một vùng duy nhất."
       ],
       "correctAnswer": 1,
-      "explanation": "Durable Objects được chọn để quản lý trạng thái agent vì chúng cung cấp các singleton nhất quán mạnh mẽ, duy nhất trên toàn cầu. Điều này rất quan trọng để duy trì ngữ cảnh hội thoại và quản lý vòng đời thực thi tool, vì nó đảm bảo rằng tất cả các tương tác cho một phiên agent nhất định được định tuyến và xử lý bởi cùng một instance có trạng thái, ngăn chặn sự không nhất quán và race condition vốn có trong các hệ thống phân tán. Mặc dù KV có thể lưu trữ trạng thái, nhưng nó thiếu tính nhất quán mạnh mẽ và các đảm bảo singleton mà Durable Objects cung cấp để quản lý trạng thái phiên hoạt động, có thể thay đổi."
+      "explanation": "Durable Objects tuần tự hóa các cập nhật trạng thái theo session ID để tránh race condition. Workers KV nhất quán cuối cùng trên toàn cầu, phù hợp cho cache kết quả công cụ chỉ đọc thay vì điều phối trạng thái khả biến."
     },
     {
-      "question": "hệ thống đề cập đến việc sử dụng cả SSE để streaming phản hồi của agent và JSON-RPC 2.0 qua HTTP cho các yêu cầu và phản hồi có cấu trúc. Đâu là một đánh đổi production hoặc cân nhắc kiến trúc chính khi quyết định triển khai cả hai lớp transport này trong một máy chủ MCP?",
+      "question": "Cách đáng tin cậy để xác minh chứng chỉ mTLS của client bên trong Cloudflare Worker là gì?",
       "options": [
-        "Việc triển khai cả SSE và JSON-RPC 2.0 làm tăng đáng kể độ phức tạp của việc tích hợp phía client, vì client phải quản lý hai giao thức giao tiếp riêng biệt.",
-        "Sử dụng SSE cho phản hồi và JSON-RPC cho yêu cầu tối ưu hóa cho các mẫu tương tác khác nhau: SSE lý tưởng cho các cập nhật liên tục, đơn hướng từ máy chủ, trong khi JSON-RPC cung cấp cơ chế yêu cầu/phản hồi có cấu trúc, hai chiều, mang lại sự linh hoạt cho các nhu cầu giao tiếp agent-to-model khác nhau.",
-        "Chi phí duy trì hai triển khai lớp transport riêng biệt trên Cloudflare Worker có thể dẫn đến chi phí vận hành cao hơn và thời gian cold start tăng lên.",
-        "JSON-RPC 2.0 vốn an toàn hơn SSE, làm cho sự kết hợp này cần thiết để đáp ứng các yêu cầu tuân thủ bảo mật nghiêm ngặt cho tất cả các hoạt động truyền dữ liệu."
+        "Kiểm tra chuỗi `mTLS` trong header `User-Agent`.",
+        "Kiểm tra `request.cf.tlsClientAuth.certVerified === 'SUCCESS'` do tầng kết thúc TLS của Cloudflare điền vào.",
+        "Đọc một HTTP header tùy chỉnh chưa được xác thực do trình duyệt gửi.",
+        "Tự giải mã bắt tay TLS bằng JavaScript."
       ],
       "correctAnswer": 1,
-      "explanation": "Đánh đổi chính là việc triển khai cả SSE và JSON-RPC 2.0 cho phép máy chủ MCP tối ưu hóa cho các mẫu tương tác khác nhau. SSE rất xuất sắc trong việc đẩy các cập nhật liên tục, thời gian thực (như streaming phản hồi của agent) từ máy chủ đến client mà không yêu cầu client phải thăm dò. Mặt khác, JSON-RPC 2.0 cung cấp cơ chế yêu cầu/phản hồi có cấu trúc, đồng bộ hoặc bất đồng bộ phù hợp cho các lệnh rõ ràng, gọi tool và trao đổi dữ liệu có cấu trúc. Cách tiếp cận kép này mang lại sự linh hoạt và hiệu quả cao hơn cho các nhu cầu giao tiếp đa dạng của máy chủ MCP, thay vì là một mối quan tâm chính về sự phức tạp hoặc chi phí gia tăng."
+      "explanation": "Cloudflare tự điền đối tượng `request.cf.tlsClientAuth` sau khi xác thực chứng chỉ client với CA đã cấu hình, tránh rủi ro giả mạo HTTP header."
     }
   ]
 } />
 
+## Bạn cũng có thể thích
+
+- [Xây dựng Remote MCP Server với Streamable HTTP & OAuth 2.1 trong Production](/vi/blog/remote-mcp-server-streamable-http-production)
+- [AI biên không máy chủ với Cloudflare Workers: Hướng dẫn D1, Vectorize & Streaming RAG (2026)](/vi/blog/cloudflare-workers-d1-vectorize-edge-ai)
+- [Xây dựng tác nhân AI đáng tin cậy với MCP: Hướng dẫn toàn diện](/vi/blog/building-reliable-ai-agents-with-mcp)
+- [Kiến trúc Claude Code CLI (2026): MCP Tools, Subagents, Hooks & Headless CI](/vi/blog/claude-code-cli-architecture-custom-tools)

@@ -2,17 +2,19 @@
 title: "Cloudflare WorkersによるServerless Edge AI: D1、Vectorize、Streaming RAGガイド (2026)"
 images: ['/static/images/cloudflare-workers-d1-vectorize-edge-ai.webp']
 date: '2026-10-01'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["ai", "cloudflare", "vectorize", "architecture"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "TypeScript"
-summary: "Cloudflare Workersを用いたServerless Edge AIの包括的なガイドで、D1、Vectorize、Streaming RAGのプロダクションレベルのアーキテクチャとコード例を紹介します。"
+summary: "Cloudflare Workers、D1、Vectorize、Workers AIで本番Streaming RAGを構築する実践ガイド。768次元Embeddingの整合、テナント分離、fetchによるSSEストリーミングを解説します。"
 ---
 
-このガイドでは、Cloudflare Workers、D1、Vectorize を活用した、コールドスタートゼロのサーバーレスエッジ AI アプリケーションの構築について詳しく説明します。Workers AI と Gemini を利用し、リアルタイムの検索拡張生成（RAG）システムを実装し、50ms 未満のレイテンシーでクライアントブラウザに直接ストリーミング応答を行います。本番環境レベルのアーキテクチャ、スキーマ移行、パフォーマンスに関する考慮事項に焦点を当てます。
+オリジンサーバー上で Retrieval-Augmented Generation（RAG）API を動かすと、最初の1トークンが生成され始める前に4回のネットワーク往復が積み上がります（クライアント→API→Embedding API→ベクトルDB→RDB）。オーケストレーション層を **Cloudflare Workers**、**Vectorize**、**D1**、**Workers AI** へ統合すると、コールドスタートほぼゼロのエッジアイソレート内でこれらを一括処理できます。
+
+レイテンシは現実的に見積もる必要があります。エッジでの Worker 起動、クエリ埋め込み、Vectorize 検索、D1 からの本文取得は 50〜120 ms 程度で完了しますが、LLM 自体の **Time to First Token（TTFT）** はモデルとプロンプト長に応じて 150〜400 ms 程度かかります。Server-Sent Events（SSE）でトークンを逐次ストリーミングすることで、全生成完了を待たずに体感速度を大きく改善できます。
 
 <AudioPlayer src="/static/audio/cloudflare-workers-d1-vectorize-edge-ai-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -34,567 +36,436 @@ summary: "Cloudflare Workersを用いたServerless Edge AIの包括的なガイ�
   ]}
 />
 
-## アーキテクチャの概要
+---
 
-提案するアーキテクチャは、Cloudflare のグローバルネットワークを統合し、低レイテンシーの AI 推論とデータアクセスを実現します。
+## アーキテクチャ概要
 
-1.  **クライアントリクエスト**: ユーザーがブラウザからクエリを開始します。
-2.  **Cloudflare Worker**: リクエストはエッジにある Cloudflare Worker に到達します。
-3.  **埋め込み生成**: Worker は Workers AI を使用して、ユーザーのクエリの埋め込みを生成します。
-4.  **ベクトル検索 (Vectorize)**: クエリの埋め込みを使用して、Cloudflare Vectorize で意味的に類似したドキュメントチャンクを検索します。
-5.  **メタデータ取得 (D1)**: 取得されたベクトル ID に関連付けられたメタデータ（例：ドキュメント ID、チャンクテキスト、アクセス権限）は、Cloudflare D1 からフェッチされます。
-6.  **コンテキストの組み立て**: Worker は、元のクエリと取得されたコンテキストを使用してプロンプトを組み立てます。
-7.  **LLM 推論 (Workers AI / Gemini)**: プロンプトは、リアルタイムの回答生成のために Workers AI（または Workers 経由で直接 Google Gemini）に送信されます。
-8.  **ストリーミング応答**: LLM の応答はクライアントブラウザにストリーミングされ、体感レイテンシーを最小限に抑えます。
+エッジ RAG の設計では、**ベクトル類似検索**と**本文ストレージ**を明確に分離します。
 
-この設計により、データの局所性が確保され、ネットワークホップが最小限に抑えられ、Cloudflare のサーバーレスサービスを活用してスケーラビリティとコスト効率が向上します。
-
-## Cloudflare 環境のセットアップ
-
-`wrangler` がインストールされ、設定されていることを確認してください。
-
-```bash
-npm install -g wrangler
-wrangler login
+```mermaid
+flowchart LR
+    Client["ブラウザ / APIクライアント<br/>(POST /ask)"] --> Worker["Cloudflare Worker<br/>(Hono Router)"]
+    Worker -->|"1. クエリ埋め込み (768d)"| Embed["Workers AI<br/>bge-base-en-v1.5"]
+    Worker -->|"2. Top-K + tenantIdフィルタ"| Vec["Cloudflare Vectorize"]
+    Worker -->|"3. チャンク本文取得"| D1[("Cloudflare D1<br/>SQLite")]
+    Worker -->|"4. 応答ストリーミング"| LLM["Workers AI<br/>Llama 3.1 8B / Gemini 2.5"]
+    LLM -->|"SSE ReadableStream"| Client
 ```
 
-### D1 データベースのセットアップ
+Vectorize のメタデータにチャンク本文を直接詰め込まない理由は次の3点です。
 
-ドキュメントのメタデータを保存するための D1 データベースを作成します。
+1. **インデックス容量とコスト:** Vectorize メタデータは `tenantId` や `documentId` のような軽量フィルタキー向けであり、数 KB の本文を載せる設計ではありません。
+2. **リレーショナル管理:** D1 を使えばテナント単位の ACL チェック、タイトル更新、論理削除、さらに `WHERE tenant_id = ? AND id IN (...)` による安全な取得が可能です。
+3. **スコア順の復元:** SQL の `IN (...)` は結果順序を保証しないため、Worker 側で D1 の取得行を Vectorize のコサイン類似度順へ並べ替えてからプロンプトを組み立てます。
+
+---
+
+## 1. D1・Vectorize・メタデータインデックスの作成
+
+最も多い構築ミスは、Vectorize インデックスと Embedding モデルの**次元数不一致**です。
+
+| Workers AI Embedding モデル | 出力次元数 | 推奨メトリック |
+|---|---|---|
+| `@cf/baai/bge-small-en-v1.5` | `384` | `cosine` |
+| `@cf/baai/bge-base-en-v1.5` | `768` | `cosine` |
+| `@cf/baai/bge-large-en-v1.5` | `1024` | `cosine` |
+
+ここでは CLI 作成からランタイムまで **`@cf/baai/bge-base-en-v1.5`（768次元）** で統一します。
 
 ```bash
-wrangler d1 create my-rag-metadata
-# Output will include a binding name, e.g., D1_BINDING_NAME
+# 1. D1 データベース作成
+npx wrangler d1 create rag-metadata
+
+# 2. bge-base-en-v1.5 と一致する 768 次元の Vectorize インデックス作成
+npx wrangler vectorize create rag-vectors --dimensions=768 --metric=cosine
+
+# 3. テナント分離フィルタ用のメタデータインデックスを upsert 前に作成
+npx wrangler vectorize create-metadata-index rag-vectors \
+  --property-name=tenantId \
+  --type=string
 ```
 
-D1 バインディングを `wrangler.toml` に追加します。
+`wrangler.toml` に3つのバインディングを設定します。
 
 ```toml
-# wrangler.toml
 name = "edge-rag-worker"
 main = "src/index.ts"
-compatibility_date = "2024-10-27"
+compatibility_date = "2026-06-01"
 compatibility_flags = ["nodejs_compat"]
 
 [[d1_databases]]
-binding = "DB" # This is the binding name you'll use in your Worker
-database_name = "my-rag-metadata"
-database_id = "<YOUR_D1_DATABASE_ID>" # From `wrangler d1 create` output
+binding = "DB"
+database_name = "rag-metadata"
+database_id = "<YOUR_D1_DATABASE_ID>"
+
+[[vectorize]]
+binding = "VECTORIZE"
+index_name = "rag-vectors"
+
+[ai]
+binding = "AI"
 ```
 
-### D1 スキーマ移行
-
-ドキュメントチャンクにはシンプルなスキーマを使用します。
+`migrations/0001_initial_schema.sql` を作成します。
 
 ```sql
--- migrations/0001_initial_schema.sql
 CREATE TABLE IF NOT EXISTS document_chunks (
-    id TEXT PRIMARY KEY,
-    document_id TEXT NOT NULL,
-    chunk_text TEXT NOT NULL,
-    metadata JSON,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  document_id TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  chunk_text TEXT NOT NULL,
+  source_url TEXT,
+  created_at TEXT DEFAULT (datetime('now'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_document_id ON document_chunks (document_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_tenant_doc
+  ON document_chunks (tenant_id, document_id);
 ```
 
-移行を適用します。
+マイグレーションはローカル開発と本番リモートで明示的に分けて適用します（本番対象に `--local` を混ぜないでください）。
 
 ```bash
-wrangler d1 migrations apply my-rag-metadata --local --env production
+# ローカル wrangler dev 用
+npx wrangler d1 migrations apply rag-metadata --local
+
+# Cloudflare 本番 D1 用
+npx wrangler d1 migrations apply rag-metadata --remote
 ```
 
-### Vectorize インデックスのセットアップ
+---
 
-埋め込みを保存するための Vectorize インデックスを作成します。
+## 2. バッチインジェストパイプライン（Workers AI + Vectorize + D1）
 
-```bash
-wrangler vectorize create my-rag-vectors --dimensions=768 --metric=cosine
-# Output will include a binding name, e.g., VECTORIZE_BINDING_NAME
+`for` ループでチャンクを1件ずつ埋め込むとサブリクエスト数が膨らみます。配列をバッチで `AI.run()` に渡すことで往復回数を削減できます。
+
+```typescript
+// src/types.ts
+export interface Env {
+  DB: D1Database;
+  VECTORIZE: VectorizeIndex;
+  AI: Ai;
+  GEMINI_API_KEY?: string;
+}
+
+export interface ChunkRow {
+  id: string;
+  chunk_text: string;
+  source_url: string | null;
+}
 ```
-
-Vectorize バインディングを `wrangler.toml` に追加します。
-
-```toml
-# wrangler.toml (continued)
-[[vectorize]]
-binding = "VECTORIZE_INDEX" # This is the binding name you'll use in your Worker
-index_name = "my-rag-vectors"
-```
-
-## Worker の実装: インジェストパイプライン
-
-まず、ドキュメントとその埋め込みを追加するためのインジェストロジックを定義しましょう。これは通常、内部エンドポイントまたは別の Worker になります。
 
 ```typescript
 // src/ingest.ts
 import { Hono } from 'hono';
-import { env } from 'hono/adapter';
-import { Bindings } from './types'; // Define your Bindings interface
+import type { Env } from './types';
 
-const ingestApp = new Hono();
+const EMBEDDING_MODEL = '@cf/baai/bge-base-en-v1.5';
+const EMBED_BATCH_SIZE = 32;
 
-// Helper to chunk text (simplified for brevity)
-function chunkText(text: string, chunkSize: number = 512, overlap: number = 50): string[] {
+function chunkText(text: string, size = 1000, overlap = 150): string[] {
+  const step = Math.max(1, size - overlap);
   const chunks: string[] = [];
-  let i = 0;
-  while (i < text.length) {
-    const end = Math.min(i + chunkSize, text.length);
-    chunks.push(text.substring(i, end));
-    i += chunkSize - overlap;
-    if (i < 0) i = 0; // Prevent negative index if overlap > chunkSize
+  for (let start = 0; start < text.length; start += step) {
+    const slice = text.slice(start, start + size).trim();
+    if (slice.length > 0) chunks.push(slice);
+    if (start + size >= text.length) break;
   }
   return chunks;
 }
 
+export const ingestApp = new Hono<{ Bindings: Env }>();
+
 ingestApp.post('/ingest', async (c) => {
-  const { DB, VECTORIZE_INDEX, AI } = env<Bindings>(c);
-  const { documentId, text, metadata } = await c.req.json();
+  const body = await c.req.json<{
+    tenantId: string;
+    documentId: string;
+    sourceUrl?: string;
+    text: string;
+  }>();
 
-  if (!documentId || !text) {
-    return c.json({ error: 'documentId and text are required' }, 400);
+  if (!body.tenantId || !body.documentId || !body.text) {
+    return c.json({ error: 'tenantId, documentId, and text are required' }, 400);
   }
 
-  const chunks = chunkText(text);
-  const vectorsToInsert: { id: string; values: number[]; metadata: Record<string, any> }[] = [];
-  const dbInserts: { id: string; document_id: string; chunk_text: string; metadata: string }[] = [];
+  const chunks = chunkText(body.text);
+  const vectors: VectorizeVector[] = [];
+  const statements: D1PreparedStatement[] = [];
 
-  for (const chunk of chunks) {
-    // Generate embedding using Workers AI
-    const { data } = await AI.run('@cf/baai/bge-small-en-v1.5', { text: chunk });
-    const embedding = data[0];
-
-    const chunkId = crypto.randomUUID(); // Unique ID for each chunk
-    vectorsToInsert.push({
-      id: chunkId,
-      values: embedding,
-      metadata: { documentId, ...metadata }, // Store relevant metadata with vector
-    });
-    dbInserts.push({
-      id: chunkId,
-      document_id: documentId,
-      chunk_text: chunk,
-      metadata: JSON.stringify({ documentId, ...metadata }),
-    });
-  }
-
-  // Insert into Vectorize
-  const vectorizeResult = await VECTORIZE_INDEX.upsert(vectorsToInsert);
-
-  // Insert into D1
-  const stmt = DB.prepare(
-    'INSERT INTO document_chunks (id, document_id, chunk_text, metadata) VALUES (?, ?, ?, ?)'
+  const insertStmt = c.env.DB.prepare(
+    `INSERT OR REPLACE INTO document_chunks
+     (id, tenant_id, document_id, chunk_index, chunk_text, source_url)
+     VALUES (?, ?, ?, ?, ?, ?)`
   );
-  const dbResult = await DB.batch(dbInserts.map((d) => stmt.bind(d.id, d.document_id, d.chunk_text, d.metadata)));
+
+  for (let offset = 0; offset < chunks.length; offset += EMBED_BATCH_SIZE) {
+    const batch = chunks.slice(offset, offset + EMBED_BATCH_SIZE);
+    const embedResult = (await c.env.AI.run(EMBEDDING_MODEL, {
+      text: batch,
+    })) as { data: number[][] };
+
+    batch.forEach((chunk, i) => {
+      const chunkIndex = offset + i;
+      const chunkId = `${body.tenantId}:${body.documentId}:${chunkIndex}`;
+
+      vectors.push({
+        id: chunkId,
+        values: embedResult.data[i],
+        metadata: {
+          tenantId: body.tenantId,
+          documentId: body.documentId,
+        },
+      });
+
+      statements.push(
+        insertStmt.bind(
+          chunkId,
+          body.tenantId,
+          body.documentId,
+          chunkIndex,
+          chunk,
+          body.sourceUrl ?? null
+        )
+      );
+    });
+  }
+
+  // D1 へ先に書き込むことで、検索されたベクトル ID が必ず本文を引けるようにする
+  await c.env.DB.batch(statements);
+  const mutation = await c.env.VECTORIZE.upsert(vectors);
 
   return c.json({
-    message: `Ingested ${chunks.length} chunks for document ${documentId}`,
-    vectorizeResult,
-    dbResult,
+    ingestedChunks: chunks.length,
+    mutationId: mutation.mutationId,
   });
 });
-
-export default ingestApp;
 ```
 
-## Worker の実装: RAG クエリパイプライン
+本番向けの重要ポイントは2つです。決定的な ID（`tenantId:documentId:chunkIndex`）を使うことで再取り込みを冪等にし、D1 への書き込みを Vectorize より先に完了させることで参照不整合を防ぎます。
 
-これは、クライアントリクエストを処理するコア RAG Worker です。
+---
+
+## 3. Streaming RAG クエリエンドポイント（`POST /ask`）
+
+Workers AI の注意点として、`c.env.AI.run(model, { messages, stream: true })` は `.body` を持つ `Response` ではなく、**SSE 形式の `ReadableStream` を直接返します**。
 
 ```typescript
 // src/index.ts
 import { Hono } from 'hono';
-import { streamText, streamSSE } from 'hono/streaming';
-import { env } from 'hono/adapter';
-import { Bindings } from './types'; // Define your Bindings interface
+import { ingestApp } from './ingest';
+import type { ChunkRow, Env } from './types';
 
-const app = new Hono();
+const EMBEDDING_MODEL = '@cf/baai/bge-base-en-v1.5';
+const CHAT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 
-// Define the Bindings interface for better type safety
-export interface Bindings {
-  DB: D1Database;
-  VECTORIZE_INDEX: VectorizeIndex;
-  AI: Ai;
-  GOOGLE_GEMINI_API_KEY?: string; // Optional for Gemini direct access
-}
-
-app.get('/', (c) => c.text('Edge RAG Worker is running!'));
+const app = new Hono<{ Bindings: Env }>();
+app.route('/', ingestApp);
 
 app.post('/ask', async (c) => {
-  const { DB, VECTORIZE_INDEX, AI, GOOGLE_GEMINI_API_KEY } = env<Bindings>(c);
-  const { query } = await c.req.json();
+  const { tenantId, query } = await c.req.json<{
+    tenantId: string;
+    query: string;
+  }>();
 
-  if (!query) {
-    return c.json({ error: 'Query is required' }, 400);
+  if (!tenantId || !query?.trim()) {
+    return c.json({ error: 'tenantId and query are required' }, 400);
   }
 
-  return streamSSE(c, async (stream) => {
-    try {
-      await stream.writeSSE({ event: 'status', data: 'Generating query embedding...' });
-      // 1. Generate embedding for the query
-      const { data: queryEmbedding } = await AI.run('@cf/baai/bge-small-en-v1.5', { text: query });
-      const embedding = queryEmbedding[0];
+  const embedRes = (await c.env.AI.run(EMBEDDING_MODEL, {
+    text: [query],
+  })) as { data: number[][] };
 
-      await stream.writeSSE({ event: 'status', data: 'Searching Vectorize...' });
-      // 2. Search Vectorize for similar document chunks
-      const searchResults = await VECTORIZE_INDEX.query(embedding, { topK: 5, returnMetadata: true });
+  const matches = await c.env.VECTORIZE.query(embedRes.data[0], {
+    topK: 5,
+    filter: { tenantId },
+    returnMetadata: 'indexed',
+  });
 
-      if (!searchResults.matches || searchResults.matches.length === 0) {
-        await stream.writeSSE({ event: 'error', data: 'No relevant documents found.' });
-        await stream.close();
-        return;
-      }
+  const ids = matches.matches
+    .filter((m) => m.score >= 0.45)
+    .map((m) => m.id);
 
-      await stream.writeSSE({ event: 'status', data: 'Retrieving context from D1...' });
-      // 3. Retrieve full chunk text from D1 using the IDs
-      const chunkIds = searchResults.matches.map((match) => match.id);
-      const { results: dbResults } = await DB.prepare(
-        `SELECT chunk_text FROM document_chunks WHERE id IN (${chunkIds.map(() => '?').join(',')})`
-      )
-        .bind(...chunkIds)
-        .all<{ chunk_text: string }>();
+  if (ids.length === 0) {
+    return c.json({ answer: 'No relevant context found for this tenant.', sources: [] });
+  }
 
-      const context = dbResults.map((row) => row.chunk_text).join('\n\n');
+  const placeholders = ids.map(() => '?').join(', ');
+  const { results } = await c.env.DB.prepare(
+    `SELECT id, chunk_text, source_url
+     FROM document_chunks
+     WHERE tenant_id = ? AND id IN (${placeholders})`
+  )
+    .bind(tenantId, ...ids)
+    .all<ChunkRow>();
 
-      await stream.writeSSE({ event: 'status', data: 'Generating answer with LLM...' });
-      // 4. Assemble prompt for LLM
-      const prompt = `You are a helpful AI assistant. Use the following context to answer the question. If you don't know the answer, state that you don't know.
+  // Vectorize の類似度スコア順に並べ直す
+  const rowMap = new Map(results.map((r) => [r.id, r]));
+  const orderedChunks = ids
+    .map((id) => rowMap.get(id))
+    .filter((row): row is ChunkRow => Boolean(row));
 
-      Context:
-      ${context}
+  const contextBlock = orderedChunks
+    .map((row, idx) => `[Source ${idx + 1}] ${row.chunk_text}`)
+    .join('\n\n');
 
-      Question: ${query}
+  const aiStream = (await c.env.AI.run(CHAT_MODEL, {
+    stream: true,
+    max_tokens: 768,
+    messages: [
+      {
+        role: 'system',
+        content:
+          'Answer strictly from the provided sources. Cite source numbers like [Source 1]. If the sources do not contain the answer, say so clearly.',
+      },
+      {
+        role: 'user',
+        content: `Sources:\n${contextBlock}\n\nQuestion: ${query}`,
+      },
+    ],
+  })) as ReadableStream;
 
-      Answer:`;
-
-      // 5. Stream LLM response
-      // Option A: Workers AI (recommended for simplicity and edge performance)
-      const response = await AI.run('@cf/mistral/mistral-7b-instruct-v0.1', {
-        prompt,
-        stream: true,
-      });
-
-      // Option B: Google Gemini (requires API key and direct fetch)
-      // if (GOOGLE_GEMINI_API_KEY) {
-      //   const geminiResponse = await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:streamGenerateContent', {
-      //     method: 'POST',
-      //     headers: {
-      //       'Content-Type': 'application/json',
-      //       'x-goog-api-key': GOOGLE_GEMINI_API_KEY,
-      //     },
-      //     body: JSON.stringify({
-      //       contents: [{ parts: [{ text: prompt }] }],
-      //       generationConfig: {
-      //         stream: true,
-      //       },
-      //     }),
-      //   });
-
-      //   if (!geminiResponse.ok) {
-      //     throw new Error(`Gemini API error: ${geminiResponse.statusText}`);
-      //   }
-
-      //   // Parse and stream Gemini's SSE-like response
-      //   const reader = geminiResponse.body?.getReader();
-      //   if (!reader) throw new Error('Failed to get reader from Gemini response');
-
-      //   const decoder = new TextDecoder();
-      //   while (true) {
-      //     const { done, value } = await reader.read();
-      //     if (done) break;
-      //     const chunk = decoder.decode(value, { stream: true });
-      //     // Gemini's streaming format is complex, often JSON objects per line.
-      //     // This is a simplified parse. Production code needs robust parsing.
-      //     const lines = chunk.split('\n').filter(Boolean);
-      //     for (const line of lines) {
-      //       try {
-      //         const json = JSON.parse(line);
-      //         if (json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts) {
-      //           const textPart = json.candidates[0].content.parts[0].text;
-      //           await stream.writeSSE({ event: 'data', data: textPart });
-      //         }
-      //       } catch (e) {
-      //         console.error('Failed to parse Gemini stream chunk:', e, chunk);
-      //       }
-      //     }
-      //   }
-      //   await stream.writeSSE({ event: 'status', data: 'Stream complete.' });
-      //   await stream.close();
-      //   return;
-      // }
-
-      // Workers AI streaming
-      const reader = response.body?.getReader();
-      if (!reader) throw new Error('Failed to get reader from AI response');
-
-      const decoder = new TextDecoder();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        const chunk = decoder.decode(value, { stream: true });
-        await stream.writeSSE({ event: 'data', data: chunk });
-      }
-
-      await stream.writeSSE({ event: 'status', data: 'Stream complete.' });
-      await stream.close();
-    } catch (error: any) {
-      console.error('RAG stream error:', error);
-      await stream.writeSSE({ event: 'error', data: `An error occurred: ${error.message}` });
-      await stream.close();
-    }
+  return new Response(aiStream, {
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Retrieved-Chunks': String(orderedChunks.length),
+    },
   });
 });
 
 export default app;
 ```
 
-`ingestApp` と `app` を単一の Worker で使用するには、`Hono` の `app.route()` を使用して結合するか、個別の Worker としてエクスポートできます。簡潔にするために、`src/index.ts` に RAG クエリロジックが含まれており、`src/ingest.ts` が個別の Worker または内部エンドポイントであると仮定します。
+生成モデルに外部の **Gemini 2.5 Flash** を使いたい場合は、`npx wrangler secret put GEMINI_API_KEY` でシークレットを登録し、`gemini-2.5-flash:streamGenerateContent?alt=sse` へ `fetch()` してストリームを中継します。
 
-`src/index.ts` Worker の場合、`wrangler.toml` に `AI` バインディングがあることを確認してください。
+---
 
-```toml
-# wrangler.toml (continued)
-[ai]
-binding = "AI" # This is the binding name you'll use in your Worker
+## 4. ブラウザ側で `POST` SSE ストリームを正しく受信する
+
+ブラウザ標準の `EventSource` は **`GET` リクエスト専用** であり、JSON ボディや `Authorization` ヘッダーを送れません。`new EventSource('/ask')` と別立ての `fetch('/ask', { method: 'POST' })` を組み合わせても、Cloudflare Workers では別リクエストとして処理されるため連携できません。
+
+代わりに `fetch()` と `response.body.getReader()` で SSE フレームを直接デコードします。
+
+```typescript
+// client/ask.ts
+export async function streamRagAnswer(
+  tenantId: string,
+  query: string,
+  onToken: (token: string) => void
+): Promise<void> {
+  const res = await fetch('/ask', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tenantId, query }),
+  });
+
+  if (!res.ok || !res.body) {
+    throw new Error(`RAG request failed: ${res.status}`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      if (!line.startsWith('data:')) continue;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+
+      const parsed = JSON.parse(payload) as { response?: string };
+      if (parsed.response) {
+        onToken(parsed.response);
+      }
+    }
+  }
+}
 ```
 
-Gemini を直接使用する場合：
+---
 
-```toml
-# wrangler.toml (continued)
-[vars]
-GOOGLE_GEMINI_API_KEY = "<YOUR_GEMINI_API_KEY>" # Set this in production via `wrangler secret put`
-```
+## アーキテクチャ比較：エッジネイティブ vs. オリジン構成
 
-## クライアント側の消費
+| 比較項目 | Cloudflare Workers + Vectorize + D1 | セルフホスト `pgvector` + FastAPI | マネージド Vector DB + Cloud API |
+|---|---|---|---|
+| **コールドスタート** | ~0〜5 ms（V8 アイソレート） | 100〜500 ms（コンテナ起動） | 50〜200 ms（API ゲートウェイ） |
+| **検索レイテンシ（Embed + Search + D1）** | 最寄り PoP で ~50〜120 ms | 40〜180 ms（リージョン距離依存） | 80〜250 ms（サービス間ホップ） |
+| **LLM TTFT（ストリーミング）** | ~150〜400 ms（Workers AI） | GPU / 外部 LLM API に依存 | 外部 LLM API に依存 |
+| **一貫性** | D1 は強一貫性、Vectorize は結果整合 | 単一 Postgres トランザクションで ACID | ベクトルインデックスは結果整合 |
+| **ハイブリッド検索** | D1 FTS5 + Vectorize + RRF を自前統合 | 1クエリで `tsvector` + HNSW | Qdrant / Weaviate 等で標準対応 |
+| **適した用途** | グローバル低遅延 Q&A、SaaS ドキュメント検索 | 複雑な SQL 結合・厳密な ACID 要件 | 数十億規模の高次元ベクトル検索 |
 
-クライアント側では、`EventSource` を使用して SSE ストリームを消費します。
+---
 
-```html
-<!-- public/index.html -->
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Edge RAG Chat</title>
-    <style>
-        body { font-family: sans-serif; margin: 20px; }
-        #chat-container { max-width: 800px; margin: auto; border: 1px solid #ccc; padding: 15px; border-radius: 8px; }
-        #messages { height: 400px; overflow-y: scroll; border: 1px solid #eee; padding: 10px; margin-bottom: 10px; background-color: #f9f9f9; }
-        .message { margin-bottom: 8px; }
-        .user-message { text-align: right; color: blue; }
-        .ai-message { text-align: left; color: green; }
-        #query-input { width: calc(100% - 80px); padding: 8px; border: 1px solid #ccc; border-radius: 4px; }
-        #send-button { width: 70px; padding: 8px; margin-left: 5px; background-color: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; }
-        #send-button:disabled { background-color: #cccccc; cursor: not-allowed; }
-    </style>
-</head>
-<body>
-    <div id="chat-container">
-        <h1>Edge RAG Chat</h1>
-        <div id="messages"></div>
-        <input type="text" id="query-input" placeholder="Ask me anything...">
-        <button id="send-button">Send</button>
-    </div>
+## 本番運用の落とし穴と対策
 
-    <script>
-        const queryInput = document.getElementById('query-input');
-        const sendButton = document.getElementById('send-button');
-        const messagesDiv = document.getElementById('messages');
+1. **Vectorize のメタデータインデックスは遡及適用されない:** ベクトルを upsert した*後*に `create-metadata-index` を作っても既存ベクトルにはフィルタが効きません。必ず初回構築時に作成してください。
+2. **D1（SQLite）のバインドパラメータ上限:** `topK` は 5〜20 程度に抑え、大量ドキュメントの取り込みはバッチ分割して実行します。
+3. **ドキュメント短縮時の孤立チャンク:** 更新後にチャンク数が 12 から 8 に減った場合、決定的な ID だけでは `8..11` が残ります。D1 で旧 ID を確認し、`VECTORIZE.deleteByIds(staleIds)` と `DELETE FROM document_chunks` で清掃してください。
+4. **取得チャンク経由のプロンプトインジェクション:** D1 本文は信頼できない入力として扱い、Vectorize と D1 の**両方**で `tenant_id` フィルタを強制します。
 
-        async function sendMessage() {
-            const query = queryInput.value.trim();
-            if (!query) return;
+---
 
-            appendMessage('user', query);
-            queryInput.value = '';
-            sendButton.disabled = true;
+## よくある質問
 
-            const aiMessageDiv = appendMessage('ai', 'Thinking...');
-            let fullResponse = '';
+<FAQ>
+  <Question>チャンク本文を Vectorize メタデータではなく D1 に保存する理由は何ですか？</Question>
+  <Answer>
+    Vectorize メタデータにはサイズ制限があり、`tenantId` や `documentId` のような軽量フィルタ項目に最適化されています。本文を D1 に逃がすことでインデックス肥大化を防ぎ、更新や論理削除、さらに SQLite FTS5 によるキーワード検索の併用が可能になります。
+  </Answer>
 
-            try {
-                const eventSource = new EventSource('/ask'); // Adjust endpoint if needed
-                eventSource.onopen = () => {
-                    console.log('SSE connection opened.');
-                    // Send the query immediately after connection opens
-                    fetch('/ask', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ query }),
-                    }).catch(error => {
-                        console.error('Error sending query:', error);
-                        eventSource.close();
-                        aiMessageDiv.textContent = `Error: ${error.message}`;
-                        sendButton.disabled = false;
-                    });
-                };
+  <Question>`AI.run(..., { stream: true })` の戻り値に `.body.getReader()` を使うと失敗するのはなぜですか？</Question>
+  <Answer>
+    Cloudflare Workers AI では `stream: true` を指定すると `Response` ではなく `ReadableStream` そのものが返ります。`new Response(aiStream, ...)` に直接渡すか、`aiStream.getReader()` を呼び出してください。
+  </Answer>
 
-                eventSource.onmessage = (event) => {
-                    const data = JSON.parse(event.data);
-                    if (data.event === 'data') {
-                        fullResponse += data.data;
-                        aiMessageDiv.textContent = fullResponse;
-                        messagesDiv.scrollTop = messagesDiv.scrollHeight; // Scroll to bottom
-                    } else if (data.event === 'status') {
-                        console.log('Status:', data.data);
-                        // Optionally update a status indicator
-                    } else if (data.event === 'error') {
-                        console.error('Worker Error:', data.data);
-                        aiMessageDiv.textContent = `Error: ${data.data}`;
-                        eventSource.close();
-                    } else if (data.event === 'stream_complete') {
-                        console.log('Stream complete.');
-                        eventSource.close();
-                    }
-                };
+  <Question>Cloudflare 上でハイブリッド検索（キーワード＋セマンティック）を実装できますか？</Question>
+  <Answer>
+    D1 に `FTS5` 仮想テーブルを追加し、`Promise.all()` で FTS5 検索と `VECTORIZE.query()` を並列実行した後、Worker 内で Reciprocal Rank Fusion（RRF）により順位統合するのが定番パターンです。
+  </Answer>
+</FAQ>
 
-                eventSource.onerror = (error) => {
-                    console.error('SSE Error:', error);
-                    eventSource.close();
-                    if (aiMessageDiv.textContent === 'Thinking...') {
-                        aiMessageDiv.textContent = 'Error: Failed to connect or stream.';
-                    }
-                    sendButton.disabled = false;
-                };
+---
 
-                // Note: EventSource doesn't support POST directly.
-                // The above `fetch` call is a workaround to send the initial POST data.
-                // For a true SSE POST, you'd need a custom fetch-based streaming solution
-                // or pass the query in the URL for GET (less secure/flexible).
-                // Cloudflare Workers can handle the POST and then initiate SSE.
-                // The current setup assumes the Worker will process the POST and then
-                // use the established SSE connection for streaming. This is a common pattern.
-
-            } catch (error) {
-                console.error('Fetch error:', error);
-                aiMessageDiv.textContent = `Error: ${error.message}`;
-            } finally {
-                sendButton.disabled = false;
-            }
-        }
-
-        function appendMessage(sender, text) {
-            const messageDiv = document.createElement('div');
-            messageDiv.classList.add('message', `${sender}-message`);
-            messageDiv.textContent = text;
-            messagesDiv.appendChild(messageDiv);
-            messagesDiv.scrollTop = messagesDiv.scrollHeight;
-            return messageDiv; // Return the div to update it later
-        }
-
-        sendButton.addEventListener('click', sendMessage);
-        queryInput.addEventListener('keypress', (e) => {
-            if (e.key === 'Enter') {
-                sendMessage();
-            }
-        });
-    </script>
-</body>
-</html>
-```
-
-**クライアント側の SSE と POST に関する重要な注意点:** `EventSource` API は本質的に GET リクエストを使用します。クエリを伴う POST リクエストを送信し、その後 SSE を受信するには、上記のクライアント側コードは一般的な回避策を使用します。つまり、`EventSource` を開始し（GET を行います）、その後すぐにクエリを伴う `fetch` POST リクエストを送信します。Cloudflare Worker はこれを処理するように設計されている必要があります。POST を受信し、クエリを処理し、*既存の* `EventSource` 接続（クライアントの接続によって識別されます）を使用してデータをストリーミングバックします。これには、Worker 側での慎重な状態管理、またはより高度なストリーミングライブラリが必要です。
-
-`EventSource` のよりシンプルで堅牢なアプローチは、GET リクエストのクエリを URL パラメータとして渡すか、POST とストリーミングを完全に制御するために `ReadableStream` を `fetch` と直接使用することです。このガイドでは、Worker が POST と SSE 接続を関連付けることができると仮定します。
-
-## パフォーマンスベンチマーク
-
-Cloudflare のエッジネイティブな Vectorize と D1 を、従来のオリジンホスト型ソリューションと比較します。
-
-| 機能 / メトリック         | Cloudflare Vectorize + D1 (エッジ)                               | 自己ホスト型 Faiss/PgVector + PostgreSQL (オリジン)                               | マネージドベクトル DB (例: Pinecone) + マネージド SQL (オリジン)                      |
-| :----------------------- | :------------------------------------------------------------- | :----------------------------------------------------------------------------- | :----------------------------------------------------------------------------- |
-| **デプロイモデル**     | サーバーレス、エッジネイティブ                                        | 自己管理、オリジンホスト型                                                    | マネージドサービス、オリジンホスト型                                                 |
-| **コールドスタートレイテンシー**   | **~0ms** (Workers)                                             | 100ms - 500ms (コンテナ起動、DB 接続)                               | 50ms - 200ms (API ゲートウェイ、DB 接続)                                      |
-| **クエリレイテンシー (P95)**  | **< 50ms** (LLM 推論を含むグローバル平均)           | 150ms - 500ms (オリジンへのネットワーク、DB クエリ、LLM 推論)                     | 100ms - 400ms (オリジンへのネットワーク、API コール、LLM 推論)                     |
-| **データ局所性**        | グローバル分散、最寄りの PoP からデータを提供              | 単一リージョン (マルチリージョン設定でない限り)                                | 単一リージョン (マルチリージョン設定でない限り)                                |
-| **スケーラビリティ**          | 自動、弾力的                                        | 手動スケーリング、複雑                                                    | 自動、ただし階層化/高価な場合が多い                                             |
-| **コストモデル**           | 使用量ベース (リクエスト、データストレージ)                           | 固定インフラストラクチャ + 使用量                                                   | 使用量ベース (ベクトル、クエリ、ポッド)                                           |
-| **開発者体験** | Workers と統合、`wrangler` CLI                        | 手動セットアップ、インフラストラクチャ管理                                        | API 駆動、個別のサービス管理                                        |
-| **データ一貫性**     | 結果整合性 (Vectorize)、強力 (D1)                 | 強力                                                                         | 強力 (通常)                                                             |
-| **ベクトル次元**    | 最大 768 (`@cf/baai/bge-small-en-v1.5` の現在の制限)     | 柔軟                                                                       | 柔軟                                                                       |
-| **最大ベクトル数**          | 数十億 (スケーラブル)                                            | インスタンスサイズによって制限される                                                       | 数十億 (スケーラブル、ただしコストが増加)                                        |
-
-## 本番環境での落とし穴とトラブルシューティング
-
-1.  **D1 スキーマの不一致**:
-    *   **症状**: `Error: D1_ERROR: no such column: ...` または `D1_ERROR: table document_chunks has no column named ...`
-    *   **原因**: Worker コードがデプロイされた D1 スキーマに存在しないカラムを期待しているか、その逆。これは、本番環境に移行を適用せずにローカル開発を行った後によく発生します。
-    *   **修正**: すべての D1 移行が本番データベースに適用されていることを確認します。`wrangler d1 migrations apply <DB_NAME> --env production` を使用します。ローカル開発には `--local` を使用します。手動で変更を加えた場合は、`wrangler d1 reset`（危険: すべてのデータを削除します）を検討し、再適用します。
-2.  **Vectorize インデックスが見つからない / 権限**:
-    *   **症状**: `Error: Vectorize index 'my-rag-vectors' not found` または `Unauthorized to access Vectorize index`。
-    *   **原因**: `wrangler.toml` の `index_name` が実際のインデックス名と一致しないか、Worker トークンに権限がありません。
-    *   **修正**: `wrangler.toml` と `wrangler vectorize list` の出力を再確認します。Cloudflare API トークン（`wrangler` で使用）に「Workers KV Storage Write」と「Workers AI」の権限があることを確認します。これには Vectorize が暗黙的に含まれます。
-3.  **Workers AI レート制限 / モデルが見つからない**:
-    *   **症状**: `Error: Workers AI: Rate limit exceeded` または `Error: Workers AI: Model '@cf/baai/bge-small-en-v1.5' not found`。
-    *   **原因**: Workers AI への過剰なリクエスト、または非推奨のモデルや、お住まいの地域/プランで利用できないモデルを使用している。
-    *   **修正**: クライアント側のレート制限またはバックオフを実装します。Cloudflare の Workers AI ドキュメントで、利用可能なモデルと地域制限を確認してください。本番環境では、レート制限が頻繁に発生する場合は、Cloudflare プランのアップグレードを検討してください。
-4.  **ストリーミングの問題 (クライアント側の `EventSource` vs. Worker `streamSSE`)**:
-    *   **症状**: クライアントが不完全なデータを受信する、接続が切断される、または `EventSource` が `onmessage` をトリガーしない。
-    *   **原因**: `EventSource` は GET リクエストのみをサポートします。Worker が初期クエリに POST を期待している場合、`EventSource` 接続が POST データと正しく関連付けられない可能性があります。また、Worker からの不適切な `Content-Type` または `Transfer-Encoding` ヘッダーが SSE を破損する可能性があります。
-    *   **修正**:
-        *   **`EventSource` の場合**: Worker を設計して、GET リクエストの URL パラメータ（例: `/ask?query=...`）を介してクエリを受け入れるようにします。これは `EventSource` を使用する最も堅牢な方法です。
-        *   **ストリーミングを伴う POST の場合**: クライアントで `fetch` を `ReadableStream` とともに使用します。Worker は `new ReadableStream()` を伴う `Response` を返します。これにより完全な制御が可能になりますが、より多くのクライアント側コードが必要です。
-        *   Worker が `Content-Type: text/event-stream` と `Cache-Control: no-cache` を設定していることを確認します。`hono/streaming` はこれを正しく処理します。
-5.  **D1 クエリのパフォーマンス**:
-    *   **症状**: D1 クエリが遅い、特に `SELECT ... WHERE id IN (...)`。
-    *   **原因**: `IN` 句の ID が多すぎる、またはインデックスがない。
-    *   **修正**: 適切なインデックス（例: `CREATE INDEX IF NOT EXISTS idx_document_id ON document_chunks (document_id);`）が作成されていることを確認します。非常に大きな `IN` 句の場合は、D1 ルックアップをバッチ処理するか、より少なく、より関連性の高い結果を返すようにベクトル検索を最適化することを検討してください。
-
-
-## こちらもおすすめ
-
-- [Retrieval-Augmented Generation (RAG)を理解する](/ja/blog/understanding-rag)
-- [本番RAG向けVectorDatabase (2026): Pinecone vs Qdrant vs Milvus vs pgvector](/ja/blog/vector-databases-rag)
-- [pgvectorとハイブリッド検索でプロダクションRAGを構築する](/ja/blog/pgvector-hybrid-search-rag-guide)
-- [sqlite-vec対pgvector：デスクトップおよびエッジアプリケーション向け組み込みローカルベクトル検索](/ja/blog/sqlite-vec-vs-pgvector-embedded-semantic-search)
-
-
-## 知識を確認する（インタラクティブクイズ）
+## 知識を確認する
 
 <Quiz questions={
   [
     {
-      "question": "記述されたServerless Edge AIアーキテクチャにおいて、Vectorizeでベクトル検索を実行した*後*にCloudflare D1からメタデータをフェッチする主な理由は何ですか？Vectorize内に必要なすべてのメタデータを直接保存するのではなく。",
+      "question": "`--dimensions=768` で作成した Cloudflare Vectorize インデックスに対し、ランタイムで `@cf/baai/bge-small-en-v1.5` を呼び出すと何が起こりますか？",
       "options": [
-        "D1はVectorizeと比較して、ベクトル類似性検索において優れたクエリパフォーマンスを提供します。",
-        "Vectorizeは生のベクトル埋め込みを保存するためだけに設計されており、関連するメタデータをサポートしていません。",
-        "大規模で複雑なメタデータをVectorizeに直接保存すると、ストレージコストが大幅に増加し、ベクトル検索のパフォーマンスが低下する可能性があります。一方、D1は構造化データ取得に最適化されています。",
-        "Cloudflare D1はベクトルデータに対してより強力な一貫性保証を提供し、これはRAGシステムにとって重要です。"
+        "Vectorize が 384 次元ベクトルを自動的にゼロ埋めして 768 次元に拡張する。",
+        "`bge-small-en-v1.5` は 384 次元、`bge-base-en-v1.5` は 768 次元のため、次元数不一致で upsert がエラーになる。",
+        "D1 が `DB.batch()` 実行時に次元数を自動変換する。",
+        "コサイン類似度計算が余分な次元を暗黙に無視する。"
       ],
-      "correctAnswer": 2,
-      "explanation": "主な理由は効率とコストです。Vectorizeは高性能なベクトル類似性検索に最適化されています。大規模で潜在的に複雑なメタデータ（完全なドキュメントテキスト、アクセス権限など）をVectorizeのエントリ内に直接保存すると、ベクトルインデックスが肥大化し、ストレージコストが増加し、検索パフォーマンスが低下する可能性があります。D1はリレーショナルデータベースとして、ベクトル検索から得られたIDに基づいて構造化メタデータを効率的に保存および取得するのに適しており、RAGパイプライン全体にとってより費用対効果が高く、パフォーマンスの高いソリューションを提供します。"
+      "correctAnswer": 1,
+      "explanation": "Vectorize ではインデックス作成時に指定した次元数と完全に一致するベクトルしか upsert・検索できません。768 次元インデックスには `@cf/baai/bge-base-en-v1.5`、384 次元インデックスには `@cf/baai/bge-small-en-v1.5` を組み合わせてください。"
     },
     {
-      "question": "LLM出力を50ms未満のレイテンシでクライアントブラウザに直接ストリーミングするアプローチにおいて、このストリーミングアプローチをServerless Edge AI RAGシステムで実装することによって生じる、最も重要な本番環境でのトレードオフまたは課題は何ですか？",
+      "question": "`POST /ask` の Streaming RAG エンドポイントに対し、ブラウザ側で `new EventSource('/ask')` ではなく `fetch()` と `response.body.getReader()` を使うべき理由は何ですか？",
       "options": [
-        "各ストリーミング接続のサーバーサイドの状態管理の複雑さが増すこと。",
-        "継続的なデータ処理により、Cloudflare Workerの計算コストが高くなること。",
-        "ストリームが中断した場合の、クライアントサイドでのエラー処理と部分的なレスポンス回復がより困難になること。",
-        "LLMの完全なレスポンスがユーザーに届く前に、後処理やモデレーションを実行する能力が低下すること。"
+        "`EventSource` は UTF-8 文字列をデコードできないため。",
+        "`EventSource` は `GET` リクエスト専用で JSON ボディやカスタム認証ヘッダーを送れないのに対し、`fetch()` は `POST`・ヘッダー送信・レスポンスストリーム読み取りのすべてに対応しているため。",
+        "Cloudflare Workers がデフォルトで `EventSource` をブロックしているため。",
+        "`fetch()` は CORS プリフライトを自動的に省略するため。"
       ],
-      "correctAnswer": 3,
-      "explanation": "すべての選択肢が有効な考慮事項を提示していますが、LLMレスポンスをストリーミングする上での最も重要な本番環境でのトレードオフは、包括的な後処理やモデレーションを実行する能力が低下することです。レスポンスがトークンごとにストリーミングされる場合、生成された*全体*のレスポンスを、安全性、品質、またはガイドラインへの準拠について、ユーザーに送信される*前*に分析する機会がありません。これにより、LLM固有の安全メカニズムにより多くの責任が移り、潜在的な問題に対する堅牢なクライアントサイドの処理が必要になるか、望ましくないコンテンツが部分的に表示されるリスクを受け入れることになります。選択肢AとBは、サーバーレスでステートレスなWorker環境ではそれほど重要ではなく、クライアントサイドのエラー処理（C）はより複雑ですが、完全なレスポンスを前処理できないこと（D）は、リアルタイムストリーミングにとってより根本的なアーキテクチャ上の制約です。"
+      "correctAnswer": 1,
+      "explanation": "標準の `EventSource` API は HTTP `GET` に限定され、JSON リクエストボディや `Authorization` ヘッダーを付与できません。`fetch()` で `POST` を送り、`response.body.getReader()` で SSE フレームを解析することで単一リクエストで安全にストリーミングできます。"
     }
   ]
 } />
 
+## こちらもおすすめ
 
-## よくある質問
-
-1.  **Cloudflare Vectorize は Pinecone や Weaviate のような専用のベクトルデータベースと比較してどうですか？**
-    Vectorize は、Cloudflare ネットワークに直接統合されたエッジネイティブなサーバーレスベクトルデータベースです。その主な利点は、コールドスタートゼロのレイテンシーとデータの局所性であり、最寄りの PoP からクエリを提供します。専用サービスは、より高度な機能（例: フィルタリング、複雑なインデックスアルゴリズム、ハイブリッド検索）や、非常に大規模なデータセット向けのより高い次元/スケールを提供することがよくありますが、通常、オリジンホスティングとネットワークホップのためにレイテンシーが高くなります。ほとんどの RAG アプリケーションにとって、Vectorize のパフォーマンスと Workers AI との統合は魅力的です。
-
-2.  **Workers AI で `@cf/baai/bge-small-en-v1.5` 以外の埋め込みモデルを使用できますか？**
-    はい、Workers AI は増え続ける埋め込みモデルのリストをサポートしています。最新の利用可能なモデルとその次元については、[Cloudflare Workers AI ドキュメント](https://developers.cloudflare.com/workers-ai/models/)を確認できます。選択した埋め込みモデルと一致する正しい `dimensions` で Vectorize インデックスが作成されていることを確認してください。
-
-3.  **RAG コンテキストを保存するための Cloudflare D1 の制限は何ですか？**
-    D1 はサーバーレス SQLite データベースです。強力な一貫性を提供し、構造化されたメタデータには優れていますが、従来のリレーショナルデータベースと比較して制限があります。非常に大規模で複雑な結合や、ペタバイト規模のデータに対する分析クエリ向けには設計されていません。RAG の場合、チャンクテキストとメタデータの保存は、その機能の範囲内です。非常に大規模なアプリケーションの場合、最大データベースサイズとクエリの複雑さを考慮する必要があります。非常に大きなテキストブロブの場合は、R2 に保存し、D1 には R2 キーのみを保存することを検討してください。
-
-4.  **RAG システムが常に最新のデータを提供することをどのように保証できますか？**
-    インジェストパイプラインが鍵です。ドキュメントを定期的に更新または再インジェストするための堅牢なプロセスを実装してください。リアルタイム更新の場合、ソースデータが変更されるたびに、Webhook またはメッセージキューを介してインジェスト Worker をトリガーすることができます。Vectorize は `upsert` 操作をサポートしており、ID で既存のベクトルを更新できます。D1 もメタデータに `UPSERT` または `INSERT OR REPLACE` をサポートしています。
-
-5.  **Workers AI の外部でホストされているカスタム LLM を使用することは可能ですか？**
-    はい。Gemini の例で示したように、Cloudflare Worker から外部 LLM API に `fetch` リクエストを行うことができます。これにより柔軟性が得られますが、外部ネットワークのレイテンシーと依存関係が発生します。最適なパフォーマンスとエッジの利点を得るには、利用可能でユースケースに適している場合は、Workers AI モデルを使用することが一般的に推奨されます。本番環境では、`wrangler secret put` を使用して API キーを安全に処理するようにしてください。
+- [検索拡張生成（RAG）の仕組みと設計](/ja/blog/understanding-rag)
+- [本番RAG向けベクトルデータベース（2026）: Pinecone vs Qdrant vs Milvus vs pgvector](/ja/blog/vector-databases-rag)
+- [pgvectorとハイブリッド検索で本番RAGを構築する](/ja/blog/pgvector-hybrid-search-rag-guide)
+- [sqlite-vec vs pgvector: デスクトップ・エッジ向け組み込みローカルベクトル検索](/ja/blog/sqlite-vec-vs-pgvector-embedded-semantic-search)
