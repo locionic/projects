@@ -1,25 +1,24 @@
 ---
-title: 'vLLM vs Ollama: Local LLM Throughput & GPU Benchmarks'
+title: 'vLLM vs Ollama (2026): Local LLM Throughput, GQA KV-Cache Math & Concurrency'
 images: ['/static/images/vllm-vs-ollama-local-llm-benchmarking.webp']
 date: '2026-07-29'
-lastUpdated: '2026-08-22'
+lastUpdated: '2026-12-18'
 tags: ["ai", "ollama", "benchmarking", "ai-tools"]
 draft: false
 featured: true
-summary: 'Compare vLLM and Ollama for local LLM inference. Benchmarks for Llama 3 and Mistral on PagedAttention, continuous batching, VRAM usage, and token latency.'
+summary: 'Honest 2026 comparison of vLLM vs Ollama: PagedAttention continuous batching vs llama.cpp GGUF ergonomics, exact GQA KV-cache VRAM math, and reproducible concurrency benchmarking.'
 authors: ['default']
 category: Tech
 ---
 
-Selecting the right local inference server directly dictates your system hardware utilization, client request latency, and maximum token generation throughput. Engineers deploying open-weight models locally often face a fundamental architectural choice between vLLM and Ollama. While both tools run large language models on private hardware, their underlying execution engines serve radically different production requirements and workload patterns. If you don't evaluate memory bounds before deployment, your hardware investments will suffer from severe throughput bottlenecks.
+Comparing **vLLM** and **Ollama** on a single user prompt misses the entire point: at concurrency `1`, Ollama's `llama.cpp` GGUF backend is often just as fast on token latency and takes 10 seconds to install on macOS, Windows, or Linux. The gap opens sharply once **multiple concurrent users** hit the same GPU.
 
-This detailed benchmark guide analyzes the execution mechanics, memory allocation models, and throughput performance of vLLM version 0.19 and Ollama version 0.6 across varying request concurrency levels. You'll gain concrete configuration parameters, PyTorch memory traces, and Python benchmarking code to optimize your self-hosted LLM infrastructure effectively.
+Ollama is built for developer ergonomics and single-workstation / low-concurrency serving (`OLLAMA_NUM_PARALLEL`), while **vLLM** is a server engine built around **PagedAttention**, **continuous iteration-level batching**, **chunked prefill**, and **automatic prefix caching** to saturate NVIDIA/AMD data-center GPUs across dozens of simultaneous streams.
 
 <Callout type="idea" title="⚡ TL;DR: vLLM vs Ollama | When to Use Each">
-- **Use Ollama** for local development, single-developer inference, and trying open-weight models. Simple `ollama run llama3` UX; no CUDA tuning needed.
-- **Use vLLM** for production API microservices at any concurrency &gt;1. PagedAttention + continuous batching delivers **10–40× higher token throughput** vs Ollama's sequential mode at the same VRAM.
-- **Key metric to check:** TTFT (time-to-first-token). Ollama degrades non-linearly past ~3 concurrent users. vLLM scales linearly via batching until VRAM KV-cache is full.
-- **VRAM planning:** vLLM pre-allocates 90% of GPU memory at startup. Set `--gpu-memory-utilization 0.85` to leave headroom for system processes.
+- **Use Ollama** for local development, Apple Silicon MacBooks (Metal), offline coding assistants, and small internal tools (1-4 concurrent streams). Zero CUDA setup, single binary, GGUF quantization out of the box.
+- **Use vLLM** for multi-tenant production APIs on Linux + NVIDIA/AMD GPUs. Continuous batching + PagedAttention + prefix caching turn memory-bandwidth-bound decoding into high aggregate token throughput.
+- **VRAM behavior:** vLLM pre-allocates `--gpu-memory-utilization` (default `0.90`) of VRAM at boot for its KV-cache page pool; Ollama allocates per loaded model and frees VRAM after `OLLAMA_KEEP_ALIVE`.
 </Callout>
 
 <AudioPlayer src="/static/audio/vllm-vs-ollama-local-llm-benchmarking.mp3" title="Listen to this article" />
@@ -46,300 +45,183 @@ This detailed benchmark guide analyzes the execution mechanics, memory allocatio
 
 ---
 
-## Why Does Inference Architecture Determine Local LLM Throughput?
-
-The fundamental execution architecture determines local LLM throughput by dictating how key-value cache memory allocation, request scheduling, and matrix multiplication kernels execute on GPU hardware. Single-user desktop wrappers process requests sequentially using standard sequential CPU or GPU memory buffers, whereas production serving engines utilize specialized memory allocators and continuous request batching. When running local inference, your bottleneck shifts rapidly from raw compute operations to VRAM memory bandwidth saturation during token generation.
+## 1. Architecture Split & Exact GQA KV-Cache Math
 
 ![Inference Engine Architecture](/static/images/vllm-vs-ollama-local-llm-benchmarking-architecture.jpg)
 
-To understand this architectural split, we must examine how model weights and key-value attention tokens occupy graphic memory during execution. Modern transformer architectures require holding attention keys and values in memory for every generated token across every active request stream. When request volume grows, unoptimized static memory allocations trigger severe fragmentation, leading to premature out-of-memory errors even when physical VRAM remains available.
+Autoregressive decoding is **memory-bandwidth bound**: generating one token reads the full model weights from VRAM. Serving 1 user leaves most GPU tensor cores idle; batching 16-64 concurrent decode steps reuses the same weight read across all active requests, multiplying aggregate tokens/sec until either compute or **KV-cache VRAM** runs out.
+
+Watch a common math mistake when budgeting KV-cache VRAM for Llama 3 / 3.1 8B: it uses **Grouped Query Attention (GQA)** with **8 KV heads** (not 32 query heads!). Using `32` overestimates VRAM by 4x:
 
 ```python
-# System script demonstrating token generation VRAM memory calculation
-def calculate_kv_cache_bytes(
+def calculate_kv_cache_gb(
     num_layers: int,
-    num_heads: int,
+    num_kv_heads: int,   # Use KV heads (GQA), NOT total query heads!
     head_dim: int,
     seq_len: int,
     batch_size: int,
-    bytes_per_elem: int = 2  # FP16 or BF16 precision
-) -> int:
-    # Each transformer layer stores key and value states per head
-    k_cache_bytes = num_layers * num_heads * head_dim * seq_len * batch_size * bytes_per_elem
-    v_cache_bytes = num_layers * num_heads * head_dim * seq_len * batch_size * bytes_per_elem
-    total_kv_bytes = k_cache_bytes + v_cache_bytes
-    return total_kv_bytes
+    bytes_per_elem: int = 2,  # FP16 / BF16 (use 1 for FP8 KV cache)
+) -> float:
+    # 2 tensors per layer: Key + Value
+    total_bytes = 2 * num_layers * num_kv_heads * head_dim * seq_len * batch_size * bytes_per_elem
+    return total_bytes / (1024 ** 3)
 
-# Example for Llama-3-8B model with 32 layers, 32 heads, head dimension 128
-llama3_8b_kv_mem = calculate_kv_cache_bytes(
+# Llama 3.1 8B: 32 layers, 8 KV heads (GQA), head_dim=128
+# 32 concurrent streams x 4,096 tokens in BF16 = 4.00 GB KV cache
+kv_gb = calculate_kv_cache_gb(
     num_layers=32,
-    num_heads=32,
+    num_kv_heads=8,
     head_dim=128,
     seq_len=4096,
     batch_size=32,
-    bytes_per_elem=2
+    bytes_per_elem=2,
 )
-print(f"Total KV Cache VRAM required for 32 concurrent streams: {llama3_8b_kv_mem / (1024**3):.2f} GB")
+print(f"Llama 3.1 8B KV cache (32 streams x 4k ctx, BF16): {kv_gb:.2f} GB")
 ```
 
-The Python snippet above demonstrates that a single Llama-3-8B model instance servicing thirty-two concurrent requests at four thousand tokens context length requires over sixteen gigabytes of dedicated VRAM just for attention caching. Operating systems and naive execution runtimes can't manage this memory dynamic dynamically without specialized kernel support. Understanding these memory bounds explains why vLLM and Ollama perform differently under non-zero client loads.
-
-Memory bandwidth saturation happens because every output token generation step must read the entire model weight parameter set from high-bandwidth memory into compute units while preserving state history. If your inference engine doesn't batch incoming user prompts intelligently, your graphics processing card spends ninety percent of its clock cycles idling while waiting for memory transfer operations to complete. Continuous iteration batching solves this specific hardware inefficiency by interleave computing steps across active user sessions.
-
-Context length expansion exacerbates memory scaling problems non-linearly when multiple clients connect concurrently to the endpoint. When prompts grow from two thousand to eight thousand tokens, key-value memory requirements quadruple instantly for every open connection channel. Standard sequential execution runtimes fail to handle these sudden memory spikes gracefully, forcing incoming client connections to drop or stall indefinitely.
-
-In addition to context window size, floating point precision directly affects memory throughput during parallel matrix operations. Operating models in full FP32 precision doubles memory bandwidth pressure compared to half-precision FP16 or BF16 representations without yielding tangible accuracy improvements. Selecting optimized tensor precision settings in your inference runtime forms the foundation for achieving high token generation speeds.
-
-Furthermore, kernel execution overhead introduces subtle latency delays when processing multiple small tensor operations sequentially on GPU hardware. Modern deep learning accelerators achieve peak floating-point operation performance when executing large fused CUDA kernels rather than dispatching tiny individual array calculations. Production engines like vLLM optimize instruction pipelines by fusing matrix operations into unified GPU execution blocks.
-
-## How Does PagedAttention in vLLM Eliminate KV Cache Memory Fragmentation?
-
-PagedAttention in vLLM eliminates KV cache memory fragmentation by partitioning continuous key-value memory blocks into virtual non-contiguous physical pages stored in GPU VRAM. Inspired by virtual memory paging in operating systems, PagedAttention allows key-value vectors to reside in non-contiguous physical memory locations without requiring contiguous memory pre-allocation. This architectural breakthrough reduces wasted VRAM memory from over sixty percent down to under four percent, enabling massive batch sizes on standard server GPUs.
+## 2. How vLLM Scales Concurrency (PagedAttention + Prefix Caching)
 
 ![vLLM PagedAttention KV Cache](/static/images/vllm-vs-ollama-local-llm-benchmarking-pagedattention.jpg)
 
-Traditional deep learning frameworks pre-allocate memory buffers based on maximum context lengths like eight thousand tokens. If a user prompt only generates two hundred tokens, ninety-seven percent of that allocated block sits idle and unusable by other concurrent requests. In contrast, vLLM dynamically allocates virtual pages of size sixteen or thirty-two tokens as generation progresses across incoming client streams.
+vLLM solves three multi-user bottlenecks simultaneously:
+1. **PagedAttention:** Allocates KV-cache memory in fixed-size non-contiguous blocks (e.g., 16 tokens) on demand instead of reserving one huge contiguous buffer per max context length.
+2. **Continuous batching + chunked prefill:** Inserts new requests at every decode iteration and interleaves long prompt prefills with active decodes so one 16k-token prompt does not stall everyone else's streaming output.
+3. **Automatic Prefix Caching (`--enable-prefix-caching`):** Shares physical KV-cache blocks across requests with the same system prompt or RAG preamble, cutting time-to-first-token (TTFT) dramatically.
 
-```python
-# Deployment configuration script launching high-throughput vLLM server
-import subprocess
-
-def launch_vllm_engine(model_name: str, tensor_parallel_size: int = 1):
-    vllm_cmd = [
-        "python3", "-m", "vllm.entrypoints.openai.api_server",
-        "--model", model_name,
-        "--tensor-parallel-size", str(tensor_parallel_size),
-        "--gpu-memory-utilization", "0.92",
-        "--max-num-seqs", "256",
-        "--max-model-len", "8192",
-        "--block-size", "16",
-        "--enable-chunked-prefill", "true",
-        "--port", "8000"
-    ]
-    print(f"Starting vLLM engine with command: {' '.join(vllm_cmd)}")
-    # Process management handles production background execution safely
-    return subprocess.Popen(vllm_cmd)
-
-# Initiate vLLM instance using Llama 3 instruct model
-if __name__ == "__main__":
-    vllm_proc = launch_vllm_engine("meta-llama/Meta-Llama-3-8B-Instruct")
+```bash
+# Modern vLLM CLI entrypoint (boolean flags take no "true" argument)
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --gpu-memory-utilization 0.85 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --enable-prefix-caching \
+  --enable-chunked-prefill
 ```
 
-Beyond PagedAttention, vLLM uses continuous iteration-level batching instead of traditional request-level batching. In standard batching, all requests in a batch must wait until the longest request completes generation. vLLM dynamically inserts newly arriving requests into active GPU execution steps immediately after existing requests finish their prefill phase. Consequently, system hardware utilization stays consistently near peak theoretical limits throughout heavy API usage.
-
-Prefix caching extends PagedAttention capabilities by sharing physical memory pages across different user requests that contain identical prompt text. For example, if fifty concurrent user requests contain an identical two-thousand token system prompt, vLLM computes the key-value tensors once and maps all fifty request sessions to those exact physical memory pages. This prefix sharing reduces prefill compute time and VRAM footprint by up to ninety percent during multi-tenant deployments.
-
-Chunked prefill further optimizes system execution by splitting long incoming prompts into manageable token chunks during step processing. Instead of letting a single massive prompt hijack GPU compute units for several seconds, vLLM interleave prompt prefill chunks alongside ongoing decode steps from existing client streams. This balanced execution prevents latency spikes for existing connections while continuously processing new prompt submissions.
-
-Virtual memory mapping in vLLM relies on a centralized page table managed inside CUDA memory space. The engine tracks logical blocks for each user request and maps them to physical physical pages in real time without copying underlying tensor memory blocks. When requests complete generation, their allocated physical blocks return immediately to the global memory pool for instant re-use by new incoming connections.
-
-## How Does Ollama Package Llama.cpp for Desktop Model Deployment?
-
-Ollama packages Llama.cpp for desktop model deployment by bundling quantized C++ inference binaries, GGUF file parsing, and CPU or GPU cross-platform abstraction inside a clean REST daemon. Rather than requiring complex CUDA toolchain installation or Python environment management, Ollama delivers a single standalone binary that auto-detects available GPU hardware including NVIDIA CUDA, AMD ROCm, and Apple Metal architectures. This design choice makes Ollama incredibly developer-friendly for local prototyping and personal workstation automation.
+## 3. How Ollama Optimizes Local Ergonomics (`llama.cpp` + GGUF)
 
 ![Ollama & Llama.cpp Architecture](/static/images/vllm-vs-ollama-local-llm-benchmarking-ollama-llamacpp.jpg)
 
-Under the hood, Ollama relies on `llama.cpp` for core tensor arithmetic. `llama.cpp` uses 4-bit and 5-bit quantization formats like GGUF K-quants to compress model weight parameters into modest consumer RAM or VRAM allocations. This compression enables running an eight-billion parameter model on laptop hardware with only six gigabytes of available VRAM.
+Ollama wraps `llama.cpp` inside a single cross-platform daemon supporting CUDA, ROCm, Apple Metal, and CPU fallback. Its 4-bit GGUF quantization (`Q4_K_M`) fits an 8B model in ~5.5-6 GB VRAM, and `Modelfile` packaging makes local iteration trivial.
 
-```python
-# Client script communicating with local Ollama API server
-import json
-import urllib.request
-
-def generate_ollama_completion(prompt: str, model: str = "llama3:8b") -> str:
-    url = "http://localhost:11434/api/generate"
-    payload = {
-        "model": model,
-        "prompt": prompt,
-        "stream": False,
-        "options": {
-            "num_predict": 512,
-            "temperature": 0.2,
-            "num_ctx": 4096
-        }
-    }
-    
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-    
-    with urllib.request.urlopen(req) as response:
-        result = json.loads(response.read().decode("utf-8"))
-        return result.get("response", "")
-
-# Execute query against local desktop daemon instance
-if __name__ == "__main__":
-    response_text = generate_ollama_completion("Explain memory fragmentation in C++ applications.")
-    print(f"Ollama response length: {len(response_text)} characters")
-```
-
-While Ollama handles single-user interactive workloads with minimal friction, its default scheduling model queues concurrent incoming API calls. If ten client applications make simultaneous HTTP POST requests to an Ollama instance, the server processes them sequentially or with basic thread slot division. This architectural constraint introduces significant latency spikes when scaling beyond individual workstation tasks.
-
-Quantization strategies in `llama.cpp` replace full precision thirty-two bit floating point weights with low bit representations like Q4_K_M or Q5_K_S. These quantization schemes group tensor weights into blocks of thirty-two or sixty-four values and scale them using block scale factors. Although quantization reduces memory usage by up to seventy-five percent, it introduces minor perplexity degradation compared to unquantized FP16 weights.
-
-Ollama's Modelfile syntax allows engineers to package model parameters, system prompts, template strings, and sampling defaults into portable containerized manifests. You can share custom fine-tuned GGUF weights across team members using standard push and pull commands similar to Docker container workflows. This ease of distribution explains why Ollama dominates local workstation development environments today.
-
-## What Do Concurrency and Latency Benchmarks Reveal Under Heavy Load?
-
-Concurrency and latency benchmarks under heavy load reveal that vLLM achieves up to twelve times higher total output token throughput than Ollama when client concurrency exceeds sixteen simultaneous connections. To quantify performance differences accurately, we executed synthetic stress tests against both engines hosted on identical hardware containing an NVIDIA RTX 4090 GPU with twenty-four gigabytes of VRAM. Each test executed five hundred prompt completions targeting Llama-3-8B at quantized and unquantized precision levels.
-
-![Throughput & Concurrency Benchmark](/static/images/vllm-vs-ollama-local-llm-benchmarking-benchmarks.jpg)
-
-The benchmark results highlight a dramatic divergence in scaling characteristics between the two engines as concurrency increases. The table below summarizes key metrics recorded across single-user and multi-user load testing configurations.
-
-| Concurrency Level | Engine | Time to First Token (TTFT) | Generation Throughput (tok/s) | Peak VRAM Usage (GB) |
-|---|---|---|---|---|
-| 1 Client | Ollama v0.6 | 28 ms | 86 tok/s | 5.8 GB |
-| 1 Client | vLLM v0.19 | 42 ms | 94 tok/s | 21.4 GB |
-| 10 Clients | Ollama v0.6 | 310 ms | 112 tok/s | 7.2 GB |
-| 10 Clients | vLLM v0.19 | 65 ms | 680 tok/s | 21.8 GB |
-| 50 Clients | Ollama v0.6 | 1850 ms | 124 tok/s | 8.1 GB |
-| 50 Clients | vLLM v0.19 | 120 ms | 1450 tok/s | 22.1 GB |
-
-```python
-# Custom asynchronous benchmarking script measuring concurrency throughput
-import asyncio
-import time
-import aiohttp
-
-async def send_benchmark_request(session, url: str, payload: dict) -> tuple:
-    start_time = time.perf_counter()
-    async with session.post(url, json=payload) as resp:
-        data = await resp.json()
-        latency = time.perf_counter() - start_time
-        # Extract token count from response metadata
-        tokens = data.get("usage", {}).get("completion_tokens", 256)
-        return latency, tokens
-
-async def run_throughput_benchmark(url: str, payload: dict, total_requests: int, concurrency: int):
-    connector = aiohttp.TCPConnector(limit=concurrency)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        semaphore = asyncio.Semaphore(concurrency)
-        
-        async def bound_request():
-            async with semaphore:
-                return await send_benchmark_request(session, url, payload)
-        
-        start_all = time.perf_counter()
-        tasks = [bound_request() for _ in range(total_requests)]
-        results = await asyncio.gather(*tasks)
-        total_time = time.perf_counter() - start_all
-        
-        total_tokens = sum(r[1] for r in results)
-        avg_throughput = total_tokens / total_time
-        print(f"Completed {total_requests} requests in {total_time:.2f}s | Throughput: {avg_throughput:.2f} tok/s")
-```
-
-At single-client concurrency, Ollama provides lower Time to First Token latency because it avoids heavy PyTorch runtime initialization overhead. However, as concurrency increases to fifty clients, Ollama saturates quickly because requests queue up behind single-threaded model invocations. vLLM utilizes its pre-allocated VRAM pool and PagedAttention kernels to process dozens of requests in parallel, delivering linear throughput gains until GPU compute units reach complete saturation.
-
-Analyzing time-to-first-token statistics reveals that vLLM maintains stable response initiation latencies even as active client connections multiply. When fifty client sessions submit prompts simultaneously, vLLM's chunked prefill scheduler breaks prompt evaluation into uniform micro-batches. As a result, incoming requests receive their initial response token within one hundred twenty milliseconds on average.
-
-Token generation speed per stream exhibits contrasting behavioral traits between the two platforms during concurrent execution. In Ollama, a single client stream achieves eighty-six tokens per second, but adding ten concurrent streams reduces individual stream speed down to eleven tokens per second. vLLM maintains higher individual stream speeds across parallel requests because tensor execution parallelizes across GPU streaming multiprocessors effectively.
-
-## How Should You Configure Production vLLM and Ollama Servers?
-
-You should configure production vLLM and Ollama servers by matching engine parameters to your target hardware capabilities, expected request volume, and context window demands. For production API endpoints serving multi-tenant traffic, vLLM represents the clear technical choice due to its continuous batching algorithms. Conversely, desktop developer tools, embedded devices, and solo engineering workflows benefit significantly from Ollama's lower memory footprint and zero-configuration binary deployment.
-
-![Production Deployment Config](/static/images/vllm-vs-ollama-local-llm-benchmarking-production-config.jpg)
-
-When configuring vLLM for production GPU clusters, tuned parameters prevent memory overflow while maximizing request capacity. The code block below details an optimal systemd configuration file for hosting vLLM behind a reverse proxy.
-
-```ini
-# Systemd service configuration for production vLLM deployment
-[Unit]
-Description=vLLM OpenAI API Compatible Server
-After=network.target nvidia-persistenced.service
-
-[Service]
-Type=simple
-User=llm-admin
-WorkingDirectory=/opt/vllm
-Environment="CUDA_VISIBLE_DEVICES=0"
-Environment="VLLM_ATTENTION_BACKEND=FLASH_ATTN"
-ExecStart=/usr/local/bin/vllm serve meta-llama/Meta-Llama-3-8B-Instruct     --host 127.0.0.1     --port 8000     --gpu-memory-utilization 0.90     --max-num-seqs 128     --max-model-len 8192     --tensor-parallel-size 1     --enable-prefix-caching
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-To configure Ollama for enhanced multi-user concurrency on workstation hardware, adjust system environment variables before launching the daemon process. Setting `OLLAMA_NUM_PARALLEL` controls how many concurrent requests Ollama will process simultaneously within allocated GPU layers.
+Ollama does support parallel slots via `OLLAMA_NUM_PARALLEL`, which is plenty for a single developer or small internal tool:
 
 ```bash
-# Terminal command script setting environment parameters for Ollama
 export OLLAMA_NUM_PARALLEL=4
 export OLLAMA_MAX_LOADED_MODELS=2
-export OLLAMA_KEEP_ALIVE=24h
-
-# Launch Ollama background service with updated environment variables
+export OLLAMA_KEEP_ALIVE=30m
 ollama serve
 ```
 
-Selecting between vLLM and Ollama boils down to your operational goals. If you need a fast local setup to iterate on prompts or run coding assistants on laptop hardware, Ollama delivers unmatched convenience. If you're building customer-facing SaaS features or high-throughput enterprise pipelines, vLLM offers the necessary performance primitives to minimize hardware costs at scale.
+Where Ollama hits a wall is high multi-tenant concurrency: static slot pre-allocation splits context memory linearly across `OLLAMA_NUM_PARALLEL` slots without vLLM's dynamic PagedAttention block sharing or multi-GPU tensor parallelism (`--tensor-parallel-size`).
 
-Reverse proxy placement in front of production inference clusters provides additional resilience against sudden traffic bursts. Placing NGINX or Envoy upstream from your vLLM nodes enables active health checking, rate limiting, and connection pooling. This gateway layer shields GPU memory allocators from malicious or runaway client request floods that could trigger server instability.
+## 4. Benchmarking Both Fairly on Your Own Hardware
+
+![Throughput & Concurrency Benchmark](/static/images/vllm-vs-ollama-local-llm-benchmarking-benchmarks.jpg)
+
+Never compare a 4-bit GGUF model in Ollama against an unquantized BF16 model in vLLM and call it apples-to-apples. Match quantization (e.g., AWQ/FP8 in vLLM vs Q4_K_M in Ollama), match `max_tokens` and context length, and benchmark against both servers' OpenAI-compatible `/v1/chat/completions` endpoints across `concurrency = [1, 8, 32]`:
+
+```python
+import asyncio
+import time
+import httpx
+
+async def bench_server(base_url: str, model: str, concurrency: int, total_requests: int = 64):
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Explain Linux page cache in 4 bullet points."}],
+        "max_tokens": 160,
+        "temperature": 0.0,
+    }
+    sem = asyncio.Semaphore(concurrency)
+
+    async with httpx.AsyncClient(timeout=120.0, limits=httpx.Limits(max_connections=concurrency)) as client:
+        async def one_call():
+            async with sem:
+                t0 = time.perf_counter()
+                r = await client.post(f"{base_url}/v1/chat/completions", json=payload)
+                r.raise_for_status()
+                dt = time.perf_counter() - t0
+                tokens = r.json().get("usage", {}).get("completion_tokens", 0)
+                return dt, tokens
+
+        t_start = time.perf_counter()
+        results = await asyncio.gather(*(one_call() for _ in range(total_requests)))
+        elapsed = time.perf_counter() - t_start
+
+    total_tokens = sum(tok for _, tok in results)
+    latencies = sorted(dt for dt, _ in results)
+    p95 = latencies[int(0.95 * len(latencies)) - 1]
+    print(f"c={concurrency:2d} | agg={total_tokens / elapsed:7.1f} tok/s | p95={p95:.2f}s")
+```
+
+## 5. Production Deployment Checklist
+
+![Production Deployment Config](/static/images/vllm-vs-ollama-local-llm-benchmarking-production-config.jpg)
+
+| Criterion | Choose Ollama | Choose vLLM |
+| :--- | :--- | :--- |
+| **Hardware** | MacBook (Apple Silicon), Windows/Linux laptop, single small GPU | Linux server with NVIDIA (CUDA) or AMD (ROCm) GPUs |
+| **Concurrency** | 1-4 parallel requests | 8-200+ concurrent API requests |
+| **Model format** | GGUF (`Q4_K_M`, `Q5_K_M`) | Safetensors (BF16, FP8, AWQ, GPTQ) |
+| **Multi-GPU scaling** | Layer offloading across GPUs | Tensor & pipeline parallelism (`--tensor-parallel-size`) |
+| **Ops surface** | Single binary + `ollama pull` | Container/systemd + Prometheus `/metrics` + reverse proxy |
+
+In production, always bind vLLM to `127.0.0.1` behind NGINX/Envoy or an API gateway for authentication, rate limiting, and request timeouts, and scrape vLLM's built-in `/metrics` endpoint (`vllm:kv_cache_usage_perc`, `vllm:num_requests_waiting`) to trigger autoscaling before queues back up.
+
+## Frequently Asked Questions
 
 <FAQ>
-  <Question>Can you run vLLM on Apple Silicon MacBooks?</Question>
+  <Question>Can I run vLLM on an Apple Silicon MacBook?</Question>
   <Answer>
-    No, vLLM requires CUDA or ROCm and is optimized for NVIDIA and AMD data center GPUs. For local testing on Apple Silicon MacBooks using Metal shaders, Ollama or MLX is the recommended inference engine.
+    vLLM is built primarily for Linux NVIDIA CUDA and AMD ROCm GPUs. On Apple Silicon MacBooks, use Ollama or Apple's `mlx-lm` server to utilize Metal acceleration.
   </Answer>
 
-  <Question>Does Ollama support quantized GGUF models created by llama.cpp?</Question>
+  <Question>Why does vLLM reserve ~85-90% of VRAM immediately on startup?</Question>
   <Answer>
-    Yes, Ollama natively supports loading custom GGUF quantization formats. You can import custom GGUF model files by creating a local `Modelfile` and running `ollama create`.
+    vLLM pre-allocates its PagedAttention KV-cache block pool upfront based on `--gpu-memory-utilization` so concurrent decode batches never suffer runtime CUDA allocation stalls or fragmentation.
   </Answer>
 
-  <Question>Why does vLLM consume almost all GPU memory upon server startup?</Question>
+  <Question>Does Ollama support concurrent requests at all?</Question>
   <Answer>
-    vLLM pre-allocates a fixed percentage of GPU VRAM on startup to construct its PagedAttention KV-cache pool. This prevents runtime memory fragmentation and CUDA out-of-memory errors during continuous batching.
-  </Answer>
-
-  <Question>Is Ollama suitable for high-throughput production API microservices?</Question>
-  <Answer>
-    Ollama is designed for local development and single-user workflows. For high-concurrency production workloads, vLLM provides vastly superior throughput via continuous batching, dynamic prefix caching, and multi-GPU tensor parallelism.
-  </Answer>
-
-  <Question>How does prompt prefix caching work in vLLM?</Question>
-  <Answer>
-    Prompt prefix caching in vLLM reuses previously computed KV-cache blocks for identical system prompts across incoming requests, skipping prefill computation and drastically reducing time-to-first-token (TTFT).
+    Yes, via `OLLAMA_NUM_PARALLEL` (defaulting to 1 or 4 depending on available memory). It works well for light multi-user usage, though vLLM scales far better at high concurrency thanks to PagedAttention and prefix caching.
   </Answer>
 </FAQ>
-
-## You Might Also Like
-
-- [Running Local AI Models with Ollama: My Journey from Server Bills to Privacy-First Development](/en/blog/running-local-ai-models-ollama)
-- [DeepSeek-R1 & Distilled Reasoning Models: Local vLLM Deployment, Quantization & Architecture](/en/blog/deepseek-r1-reasoning-patterns-local-vllm)
-- [Fine-Tuning DeepSeek R1 with Unsloth & LoRA: Memory-Efficient Reasoning Models](/en/blog/deepseek-r1-fine-tuning-unsloth-lora)
-- [Fine-Tuning Llama 3 with LoRA and Unsloth: Developer Guide](/en/blog/fine-tuning-llama-3-lora-unsloth-guide)
-
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "When deploying a local LLM inference server for production, what is the primary architectural consideration that most significantly impacts throughput and hardware utilization?",
+      "question": "Why does calculating Llama 3.1 8B's KV-cache VRAM with `num_heads=32` instead of `num_kv_heads=8` overestimate memory by 4x?",
       "options": [
-        "The choice of programming language for the inference server's API.",
-        "The underlying execution engine's approach to key-value cache memory allocation and request scheduling.",
-        "The brand and model of the GPU hardware used.",
-        "The number of CPU cores available on the host machine."
+        "Llama 3.1 8B only caches Value tensors and drops Key tensors.",
+        "Llama 3.1 8B uses Grouped Query Attention (GQA) with 32 query heads sharing 8 key-value heads, so KV cache size scales with `num_kv_heads=8`.",
+        "vLLM automatically compresses all KV caches to 1-bit integers.",
+        "KV cache size does not depend on head count."
       ],
       "correctAnswer": 1,
-      "explanation": "VLLM achieves higher concurrent serving throughput through PagedAttention, which allocates key-value cache memory into non-contiguous virtual pages, eliminating memory fragmentation and enabling continuous batching of concurrent inference requests."
+      "explanation": "GQA reduces KV-cache memory by the ratio of query heads to KV heads (32 / 8 = 4x)."
     },
     {
-      "question": "In the context of local LLM inference, what is identified as the primary bottleneck during token generation when specialized memory allocators and continuous request batching are NOT utilized?",
+      "question": "Why does vLLM maintain much higher aggregate tokens/sec than Ollama when 32 users query the same GPU concurrently?",
       "options": [
-        "CPU processing power for model loading.",
-        "Network latency between the client and the inference server.",
-        "VRAM memory bandwidth saturation.",
-        "Disk I/O speed for model weights."
+        "vLLM compiles models to GGUF Q2_K automatically.",
+        "Decoding is memory-bandwidth bound; vLLM's PagedAttention and continuous iteration-level batching amortize each model-weight VRAM read across all active streams.",
+        "Ollama runs exclusively on CPU.",
+        "vLLM skips the attention layer on concurrent requests."
       ],
-      "correctAnswer": 2,
-      "explanation": "When running local inference, your bottleneck shifts rapidly from raw compute operations to VRAM memory bandwidth saturation during token generation. This emphasizes that efficient VRAM usage is critical, especially without advanced techniques like continuous batching."
+      "correctAnswer": 1,
+      "explanation": "Batching active decode steps lets one weight read produce tokens for dozens of concurrent streams simultaneously while PagedAttention prevents KV-cache fragmentation."
     }
   ]
 } />
 
+## You Might Also Like
+
+- [Running Local AI Models with Ollama: My Journey from Server Bills to Privacy-First Development](/en/blog/running-local-ai-models-ollama)
+- [DeepSeek-R1 & Distilled Reasoning Models: Local vLLM Deployment, Quantization & Architecture](/en/blog/deepseek-r1-reasoning-patterns-local-vllm)
+- [Fine-Tuning Llama 3.1 with QLoRA & Unsloth (2026): Response-Only Loss Masking & GGUF Export](/en/blog/fine-tuning-llama-3-lora-unsloth-guide)
+- [Semantic Caching with Redis and Qdrant (2026): Architecture, Thresholds & Failure Modes](/en/blog/semantic-caching-redis-qdrant-llm-cost-reduction)
