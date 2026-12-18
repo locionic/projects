@@ -2,443 +2,356 @@
 title: 'Stateful Agentic RAG: Graph State Machines, Self-Correction Loops & Fallback Routing'
 images: ['/static/images/agentic-rag-router-graph-state-machine.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "rag", "agents", "python", "architecture"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
-programmingLanguage: "TypeScript"
-summary: 'Architecting stateful agentic RAG with LangGraph: cyclical state machines, fallback query rewriting, and self-correction routing for zero-hallucination pipelines.'
+programmingLanguage: "Python"
+summary: 'Production stateful Agentic RAG with LangGraph: TypedDict reducers, structured-output relevance grading, bounded query-rewrite loops, and PostgresSaver checkpointing.'
 ---
 
-This guide details the construction of resilient, stateful Agentic RAG systems leveraging graph state machines. We will contrast naive single-shot retrieval pipelines with dynamic multi-hop routing, query decomposition, and iterative evaluation. The core implementation features a self-corrective retrieval node that validates document relevance with an LLM grader, triggers web-search fallbacks on hallucination, and maintains conversational state checkpoints using Postgres and LangGraph.
+Single-shot RAG ("embed query -> top-k chunks -> stuff into prompt") works well when users ask clean lookup questions against a well-curated corpus. It falls apart the moment a user asks a vague follow-up ("what about the pricing tier we discussed?"), uses phrasing that misses your vector index, or asks something your internal docs simply do not cover.
+
+Turning RAG into a **stateful graph** (using LangGraph) lets you insert explicit checkpoints: rewrite ambiguous queries, grade retrieved chunks before generation, fall back to web search or an honest "I don't know" when internal docs miss, and persist thread state in Postgres. The catch is latency and cost: every extra LLM gate adds 300-800 ms, so you need structured outputs, small fast grader models, and strict retry caps so the graph cannot spin forever.
 
 <AudioPlayer src="/static/audio/agentic-rag-router-graph-state-machine.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
+## When You Actually Need Agentic RAG (and When You Don't)
 
-## The Limitations of Naive RAG
+Do not add a 5-node state machine before fixing basic retrieval. Adding **hybrid search (BM25 + dense vectors) and a cross-encoder reranker** solves ~70% of naive RAG failures in under 150 ms with zero extra LLM calls.
 
-Traditional RAG implementations often follow a simplistic pattern:
-1. User query received.
-2. Embed query.
-3. Retrieve top-k documents from vector store.
-4. Concatenate documents with query.
-5. Generate response using an LLM.
+Move to a stateful graph when you hit at least one of these:
+- **Multi-turn conversations** where follow-up queries depend on earlier turns and need query rewriting before embedding.
+- **Multiple retrieval sources** (internal docs, SQL/API tools, web fallback) that must be chosen dynamically per question.
+- **High hallucination cost** where you would rather pay +600 ms for a relevance gate and return a refusal than invent a confident wrong answer.
 
-This approach is brittle. It assumes:
-*   The initial query is perfectly formulated for retrieval.
-*   The vector store contains all necessary information.
-*   Retrieved documents are always relevant and sufficient.
-*   The LLM will not hallucinate if information is missing or irrelevant.
+## 1. Defining Immutable Graph State with Reducers
 
-Real-world scenarios invalidate these assumptions. Complex queries require decomposition. Missing information necessitates external tool use. Irrelevant documents lead to poor responses or hallucinations. Stateful agentic RAG addresses these shortcomings by introducing dynamic control flow, iterative refinement, and explicit self-correction mechanisms.
-
-## Architecture Overview: Graph State Machine
-
-Our architecture is centered around a graph state machine, implemented using LangGraph. Each node in the graph represents a distinct processing step or decision point. The state is explicitly passed between nodes, allowing for complex, multi-turn interactions and iterative refinement.
-
-The key components include:
-*   **State Definition**: A Pydantic model defining the conversational and processing state.
-*   **Router Node**: Determines the next action based on the current query and state (e.g., direct retrieval, query decomposition, web search).
-*   **Retrieval Node**: Executes vector store lookup.
-*   **LLM Grader Node**: Evaluates the relevance of retrieved documents to the query.
-*   **Web Search Node**: Performs external web searches as a fallback.
-*   **Response Generation Node**: Synthesizes the final answer.
-*   **State Persistence**: Postgres for checkpointing the graph state, enabling long-running conversations and recovery.
+A common LangGraph bug is mutating a Pydantic object in place inside nodes (`state.documents.append(...)`). LangGraph expects nodes to return **partial state updates** (`dict`), letting reducers merge updates cleanly across branches and checkpoints.
 
 ```python
 # rag_graph/state.py
-from typing import List, Optional, Literal
+from typing import Annotated, Literal, TypedDict
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
-from langgraph.graph import StateGraph, END
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
-class AgentState(BaseModel):
-    """
-    Represents the state of our RAG agent.
-    This state is passed between nodes in the graph.
-    """
-    query: str = Field(description="The original user query.")
-    chat_history: List[BaseMessage] = Field(default_factory=list, description="Full chat history.")
-    documents: List[Document] = Field(default_factory=list, description="Retrieved documents.")
-    generation: Optional[str] = Field(None, description="Generated LLM response.")
-    retrieval_attempts: int = Field(0, description="Number of retrieval attempts.")
-    web_search_performed: bool = Field(False, description="Flag indicating if web search was performed.")
-    # Add a field to track the current decision path for debugging/logging
-    current_path: List[str] = Field(default_factory=list, description="Path taken through the graph.")
+class RAGState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    query: str
+    search_query: str
+    documents: list[Document]
+    generation: str
+    retries: int
+    web_searched: bool
+    trace: list[str]
 
-    class Config:
-        arbitrary_types_allowed = True # Allow BaseMessage
+# Structured output schemas for deterministic routing (never parse "yes"/"no" substrings)
+class RouteDecision(BaseModel):
+    destination: Literal["retrieve", "web_search", "direct"] = Field(
+        description="Use 'retrieve' for internal product/engineering docs, 'web_search' for live external info, 'direct' for greetings or pure conversation."
+    )
+
+class RelevanceGrade(BaseModel):
+    relevant: bool = Field(description="True only if the chunk directly helps answer the question.")
+
+class GroundednessGrade(BaseModel):
+    grounded: bool = Field(description="True only if every factual claim in the answer is supported by the provided context.")
 ```
 
-## Core Components & Self-Correction Loops
+Using `.with_structured_output(...)` eliminates the fragile `if "yes" in response.lower()` parsing bug where a model replies `"No, yes-or-no is unclear here"` and accidentally triggers the wrong branch.
 
-### 1. Query Router
+## 2. Implementing Nodes with Fast Graders and Bounded Retries
 
-The router is the entry point for dynamic behavior. It analyzes the user's query and decides the initial action. This can involve:
-*   **Direct Retrieval**: If the query is simple and likely covered by the internal knowledge base.
-*   **Query Decomposition**: For complex, multi-part questions, breaking them down into sub-queries. (Not fully implemented in this example for brevity, but a common extension).
-*   **Web Search**: If the query is clearly outside the scope of the internal knowledge base (e.g., "What's the weather in London?").
+Split models by role: run routing and relevance grading on a fast, cheap model (`gpt-4o-mini` or `claude-haiku-4-5`) and reserve your flagship model for final synthesis.
 
 ```python
 # rag_graph/nodes.py
+from langchain_core.documents import Document
+from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
 from langchain_openai import ChatOpenAI
-from langchain_community.vectorstores import FAISS
-from langchain_openai import OpenAIEmbeddings
-from langchain_community.tools import DuckDuckGoSearchRun
-from langchain_core.output_parsers import StrOutputParser
-from typing import List, Dict, Any
+from rag_graph.state import GroundednessGrade, RAGState, RelevanceGrade, RouteDecision
 
-# Assume these are initialized globally or passed in
-# For production, use environment variables for API keys and proper vector store setup
-llm = ChatOpenAI(model="gpt-4o", temperature=0)
-embeddings = OpenAIEmbeddings()
-vectorstore = FAISS.from_texts(["LangGraph is a library for building stateful, multi-actor applications with LLMs.",
-                                "RAG stands for Retrieval Augmented Generation.",
-                                "Self-correction in RAG improves accuracy.",
-                                "Postgres can be used for state persistence."], embeddings)
-retriever = vectorstore.as_retriever()
-web_search_tool = DuckDuckGoSearchRun()
+grader_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+generator_llm = ChatOpenAI(model="gpt-4o", temperature=0)
 
-# --- Prompts ---
-ROUTER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are a smart routing agent. Your goal is to determine the best next step for a user query."),
-    ("human", """Given the user query and chat history, decide whether to:
-    1. 'retrieve': Perform a standard RAG retrieval from our internal knowledge base.
-    2. 'web_search': Perform a web search for external information.
-    3. 'generate': Directly generate a response if the query is simple and doesn't require retrieval or search.
+router_chain = (
+    ChatPromptTemplate.from_messages([
+        ("system", "Classify the user's request into retrieve, web_search, or direct."),
+        ("human", "Recent history: {history}\nQuestion: {query}"),
+    ])
+    | grader_llm.with_structured_output(RouteDecision)
+)
 
-    Respond with only one of the keywords: 'retrieve', 'web_search', 'generate'.
+relevance_chain = (
+    ChatPromptTemplate.from_messages([
+        ("system", "Grade whether the retrieved chunk is relevant to answering the question."),
+        ("human", "Question: {query}\n\nChunk:\n{chunk}"),
+    ])
+    | grader_llm.with_structured_output(RelevanceGrade)
+)
 
-    Chat History: {chat_history}
-    User Query: {query}
-    """)
-])
+rewrite_chain = ChatPromptTemplate.from_messages([
+    ("system", "Rewrite the user's question into a standalone keyword-rich search query using conversation history. Output only the query."),
+    ("human", "History: {history}\nOriginal question: {query}"),
+]) | grader_llm
 
-RETRIEVAL_GRADER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are a document relevance grader. Your task is to assess if the retrieved documents are relevant to the user's query."),
-    ("human", """User Query: {query}
-    Retrieved Documents: {documents}
+grounded_chain = (
+    ChatPromptTemplate.from_messages([
+        ("system", "Check whether every factual claim in the draft answer is supported by the context."),
+        ("human", "Context:\n{context}\n\nDraft answer:\n{answer}"),
+    ])
+    | grader_llm.with_structured_output(GroundednessGrade)
+)
 
-    Are the retrieved documents relevant to the user's query?
-    Respond with 'yes' or 'no'.
-    """)
-])
+def _recent_history(state: RAGState, limit: int = 4) -> str:
+    return "\n".join(f"{m.type}: {m.content}" for m in state["messages"][-limit:])
 
-HALLUCINATION_GRADER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are a hallucination grader. Your task is to assess if the generated answer is grounded in the provided documents."),
-    ("human", """User Query: {query}
-    Retrieved Documents: {documents}
-    Generated Answer: {generation}
-
-    Is the generated answer fully supported by the retrieved documents?
-    Respond with 'yes' or 'no'.
-    """)
-])
-
-ANSWER_GENERATION_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are an AI assistant. Use the following retrieved context to answer the user's question. If the context does not contain the answer, state that you don't know."),
-    ("human", """Context: {documents}
-    Chat History: {chat_history}
-    Question: {query}
-    """)
-])
-
-# --- Nodes ---
-def route_query(state: AgentState) -> str:
-    """Decides the next step based on the query."""
-    print("---ROUTE QUERY---")
-    state.current_path.append("route_query")
-    router_chain = ROUTER_PROMPT | llm | StrOutputParser()
-    decision = router_chain.invoke({"query": state.query, "chat_history": state.chat_history})
-    print(f"Router decision: {decision}")
-    if "web_search" in decision.lower():
-        return "web_search"
-    elif "retrieve" in decision.lower():
-        return "retrieve"
-    else: # Default to generate if not explicitly retrieve or web_search
-        return "generate"
-
-def retrieve(state: AgentState) -> AgentState:
-    """Retrieves documents from the vector store."""
-    print("---RETRIEVE DOCUMENTS---")
-    state.current_path.append("retrieve")
-    state.retrieval_attempts += 1
-    documents = retriever.invoke(state.query)
-    state.documents = documents
-    return state
-
-def grade_documents(state: AgentState) -> str:
-    """Grades the relevance of retrieved documents."""
-    print("---GRADE DOCUMENTS---")
-    state.current_path.append("grade_documents")
-    if not state.documents:
-        print("No documents retrieved, initiating web search.")
-        return "no_documents"
-
-    grader_chain = RETRIEVAL_GRADER_PROMPT | llm | StrOutputParser()
-    decision = grader_chain.invoke({"query": state.query, "documents": state.documents})
-    print(f"Document relevance decision: {decision}")
-    if "yes" in decision.lower():
-        print("Documents are relevant.")
-        return "relevant"
-    else:
-        print("Documents are not relevant, initiating web search.")
-        return "not_relevant"
-
-def web_search(state: AgentState) -> AgentState:
-    """Performs a web search and adds results to documents."""
-    print("---WEB SEARCH---")
-    state.current_path.append("web_search")
-    state.web_search_performed = True
-    web_results = web_search_tool.invoke({"query": state.query})
-    # Convert web results to Document objects
-    state.documents.extend([Document(page_content=web_results, metadata={"source": "web_search"})])
-    return state
-
-def generate_response(state: AgentState) -> AgentState:
-    """Generates a final answer based on retrieved documents and query."""
-    print("---GENERATE RESPONSE---")
-    state.current_path.append("generate_response")
-    # Format documents for the prompt
-    docs_content = "\n\n".join([doc.page_content for doc in state.documents])
-
-    generation_chain = ANSWER_GENERATION_PROMPT | llm | StrOutputParser()
-    response = generation_chain.invoke({
-        "query": state.query,
-        "documents": docs_content,
-        "chat_history": state.chat_history
+def route_entry(state: RAGState) -> str:
+    decision: RouteDecision = router_chain.invoke({
+        "history": _recent_history(state),
+        "query": state["query"],
     })
-    state.generation = response
-    return state
+    return decision.destination
 
-def grade_generation_for_hallucination(state: AgentState) -> str:
-    """Grades the generated answer for hallucination against retrieved documents."""
-    print("---GRADE GENERATION FOR HALLUCINATION---")
-    state.current_path.append("grade_generation_for_hallucination")
-    if not state.documents: # If no documents were used, we can't grade against them
-        print("No documents to grade against, assuming no hallucination for now.")
-        return "no_hallucination"
+def make_retrieve_node(retriever):
+    def retrieve(state: RAGState) -> dict:
+        q = state.get("search_query") or state["query"]
+        docs = retriever.invoke(q)
+        return {
+            "documents": docs,
+            "trace": [*state.get("trace", []), f"retrieve({len(docs)})"],
+        }
+    return retrieve
 
-    grader_chain = HALLUCINATION_GRADER_PROMPT | llm | StrOutputParser()
-    decision = grader_chain.invoke({
-        "query": state.query,
-        "documents": state.documents,
-        "generation": state.generation
-    })
-    print(f"Hallucination decision: {decision}")
-    if "yes" in decision.lower():
-        print("Generation is grounded in documents.")
-        return "no_hallucination"
-    else:
-        print("Generation contains hallucination, attempting web search fallback.")
-        return "hallucination"
+def grade_documents(state: RAGState) -> dict:
+    # Batch grade all chunks in parallel instead of sequential LLM calls
+    inputs = [{"query": state["query"], "chunk": d.page_content} for d in state["documents"]]
+    grades = relevance_chain.batch(inputs, config={"max_concurrency": 5}) if inputs else []
+    kept = [doc for doc, g in zip(state["documents"], grades) if g.relevant]
+    return {
+        "documents": kept,
+        "trace": [*state.get("trace", []), f"grade({len(kept)}/{len(inputs)})"],
+    }
 
-def update_chat_history(state: AgentState) -> AgentState:
-    """Updates the chat history with the latest query and response."""
-    print("---UPDATE CHAT HISTORY---")
-    state.current_path.append("update_chat_history")
-    state.chat_history.append(HumanMessage(content=state.query))
-    if state.generation:
-        state.chat_history.append(AIMessage(content=state.generation))
-    return state
+def rewrite_query(state: RAGState) -> dict:
+    rewritten = rewrite_chain.invoke({
+        "history": _recent_history(state),
+        "query": state["query"],
+    }).content.strip()
+    return {
+        "search_query": rewritten,
+        "retries": state.get("retries", 0) + 1,
+        "trace": [*state.get("trace", []), f"rewrite:{rewritten}"],
+    }
+
+def make_web_search_node(search_tool):
+    def web_search(state: RAGState) -> dict:
+        q = state.get("search_query") or state["query"]
+        raw = search_tool.invoke({"query": q})
+        doc = Document(page_content=str(raw), metadata={"source": "web_search"})
+        return {
+            "documents": [*state.get("documents", []), doc],
+            "web_searched": True,
+            "trace": [*state.get("trace", []), "web_search"],
+        }
+    return web_search
+
+def generate(state: RAGState) -> dict:
+    context = "\n\n---\n\n".join(d.page_content for d in state.get("documents", []))
+    prompt = (
+        f"Use only the context below to answer. If the context does not contain the answer, say so clearly.\n\n"
+        f"Context:\n{context or '(none)'}\n\nQuestion: {state['query']}"
+    )
+    reply = generator_llm.invoke([*state["messages"][-4:], ("human", prompt)])
+    return {
+        "generation": reply.content,
+        "trace": [*state.get("trace", []), "generate"],
+    }
+
+def finalize(state: RAGState) -> dict:
+    return {"messages": [AIMessage(content=state["generation"])]}
+
+def refuse(state: RAGState) -> dict:
+    msg = "I could not find grounded documentation to answer that reliably."
+    return {
+        "generation": msg,
+        "messages": [AIMessage(content=msg)],
+        "trace": [*state.get("trace", []), "refuse"],
+    }
 ```
 
-### 2. Self-Corrective Retrieval Node
+Notice `relevance_chain.batch(inputs, config={"max_concurrency": 5})`: grading 5 chunks sequentially adds ~2.5 seconds; batching them concurrently keeps the step around ~500 ms.
 
-This is a critical component. After initial retrieval, an LLM acts as a "grader" to assess the relevance of the documents.
+## 3. Wiring the Graph with Hard Loop Caps and Postgres Checkpointing
 
-*   **If relevant**: Proceed to response generation.
-*   **If not relevant**: Trigger a fallback mechanism, such as a web search. This prevents the LLM from generating answers based on poor or missing internal data.
-
-This loop can be extended: if web search also fails, the system could ask for clarification from the user or escalate to a human.
-
-### 3. Hallucination Detection & Fallback
-
-Post-generation, another LLM grader evaluates the generated response against the *retrieved documents*. This is a crucial self-correction step.
-
-*   **If grounded**: The response is considered valid and returned to the user.
-*   **If hallucinated**: The system can trigger a web search (if not already performed) or re-attempt retrieval with a modified query. This iterative refinement significantly boosts reliability.
-
-### 4. State Persistence with Postgres
-
-LangGraph provides built-in support for state persistence. We use Postgres for robust, scalable checkpointing. This allows:
-*   **Long-running conversations**: Users can return to a conversation days later.
-*   **Recovery from failures**: If the agent process crashes, the state can be reloaded.
-*   **Debugging and auditing**: The full state history is available.
+Every conditional edge must make progress toward `END`. In the graph below:
+- If `grade_documents` filters out every chunk, we rewrite and retry at most **once** (`retries < 1`).
+- If the second retrieval still misses and we have not run web search yet, we try `web_search` once (`not web_searched`).
+- If the groundedness check fails after both retries and web search are exhausted, we route to `refuse` instead of looping back into `web_search`.
 
 ```python
 # rag_graph/graph.py
-from langgraph.checkpoint.sqlite import SqliteSaver # For local testing
-from langgraph.checkpoint.postgres import PostgresSaver # For production
-from langgraph.graph import StateGraph, END
-from rag_graph.state import AgentState
-from rag_graph.nodes import (
-    route_query, retrieve, grade_documents, web_search,
-    generate_response, grade_generation_for_hallucination, update_chat_history
-)
 import os
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import END, START, StateGraph
+from rag_graph.nodes import (
+    finalize,
+    generate,
+    grade_documents,
+    grounded_chain,
+    make_retrieve_node,
+    make_web_search_node,
+    refuse,
+    rewrite_query,
+    route_entry,
+)
+from rag_graph.state import RAGState
 
-# For production, configure PostgresSaver
-# memory = PostgresSaver.from_conn_string(os.environ["POSTGRES_CONNECTION_STRING"])
-# For local testing, use SqliteSaver
-memory = SqliteSaver.from_conn_string(":memory:") # In-memory SQLite for quick testing
+MAX_RETRIES = 1
 
-def build_graph():
-    workflow = StateGraph(AgentState)
+def after_grade(state: RAGState) -> str:
+    if state["documents"]:
+        return "generate"
+    if state.get("retries", 0) < MAX_RETRIES:
+        return "rewrite"
+    if not state.get("web_searched", False):
+        return "web_search"
+    return "refuse"
 
-    # Define nodes
-    workflow.add_node("retrieve", retrieve)
-    workflow.add_node("grade_documents", grade_documents)
-    workflow.add_node("web_search", web_search)
-    workflow.add_node("generate_response", generate_response)
-    workflow.add_node("grade_generation_for_hallucination", grade_generation_for_hallucination)
-    workflow.add_node("update_chat_history", update_chat_history)
+def check_groundedness(state: RAGState) -> str:
+    if not state.get("documents"):
+        return "finalize"
+    context = "\n\n".join(d.page_content for d in state["documents"])
+    verdict = grounded_chain.invoke({"context": context, "answer": state["generation"]})
+    if verdict.grounded:
+        return "finalize"
+    if not state.get("web_searched", False):
+        return "web_search"
+    return "refuse"
 
-    # Set entry point
-    workflow.set_entry_point("route_query")
+def compile_rag_graph(retriever, search_tool, checkpointer):
+    g = StateGraph(RAGState)
+    g.add_node("retrieve", make_retrieve_node(retriever))
+    g.add_node("grade_documents", grade_documents)
+    g.add_node("rewrite", rewrite_query)
+    g.add_node("web_search", make_web_search_node(search_tool))
+    g.add_node("generate", generate)
+    g.add_node("finalize", finalize)
+    g.add_node("refuse", refuse)
 
-    # Define edges
-    workflow.add_conditional_edges(
-        "route_query",
-        route_query,
-        {
-            "retrieve": "retrieve",
-            "web_search": "web_search",
-            "generate": "generate_response" # Direct generation for simple queries
-        }
+    # Conditional routing directly from START (no dummy entry node needed)
+    g.add_conditional_edges(
+        START,
+        route_entry,
+        {"retrieve": "retrieve", "web_search": "web_search", "direct": "generate"},
     )
-
-    workflow.add_edge("retrieve", "grade_documents")
-
-    workflow.add_conditional_edges(
+    g.add_edge("retrieve", "grade_documents")
+    g.add_conditional_edges(
         "grade_documents",
-        grade_documents,
+        after_grade,
         {
-            "relevant": "generate_response",
-            "not_relevant": "web_search",
-            "no_documents": "web_search" # If retrieval yielded nothing, try web search
-        }
+            "generate": "generate",
+            "rewrite": "rewrite",
+            "web_search": "web_search",
+            "refuse": "refuse",
+        },
     )
-
-    workflow.add_edge("web_search", "generate_response") # After web search, always try to generate
-
-    workflow.add_edge("generate_response", "grade_generation_for_hallucination")
-
-    workflow.add_conditional_edges(
-        "grade_generation_for_hallucination",
-        grade_generation_for_hallucination,
-        {
-            "no_hallucination": "update_chat_history",
-            "hallucination": "web_search" # If hallucination, try web search (if not already done)
-        }
+    g.add_edge("rewrite", "retrieve")
+    g.add_edge("web_search", "generate")
+    g.add_conditional_edges(
+        "generate",
+        check_groundedness,
+        {"finalize": "finalize", "web_search": "web_search", "refuse": "refuse"},
     )
+    g.add_edge("finalize", END)
+    g.add_edge("refuse", END)
 
-    workflow.add_edge("update_chat_history", END)
+    return g.compile(checkpointer=checkpointer)
 
-    # Compile the graph
-    app = workflow.compile(checkpointer=memory)
-    return app
-
-# Example usage (in a separate script or main block)
-if __name__ == "__main__":
-    app = build_graph()
-
-    # Example 1: Simple RAG query
-    print("\n--- Running Example 1: Simple RAG ---")
-    config = {"configurable": {"thread_id": "1"}}
-    inputs = {"query": "What is LangGraph?", "chat_history": []}
-    for s in app.stream(inputs, config=config):
-        print(s)
-    final_state = app.get_state(config)
-    print(f"\nFinal Answer (Thread 1): {final_state.values['generation']}")
-    print(f"Path taken (Thread 1): {final_state.values['current_path']}")
-
-    # Example 2: Query requiring web search (e.g., current events)
-    print("\n--- Running Example 2: Web Search Fallback ---")
-    config = {"configurable": {"thread_id": "2"}}
-    inputs = {"query": "What is the capital of France?", "chat_history": []} # Assume internal KB doesn't have this
-    for s in app.stream(inputs, config=config):
-        print(s)
-    final_state = app.get_state(config)
-    print(f"\nFinal Answer (Thread 2): {final_state.values['generation']}")
-    print(f"Path taken (Thread 2): {final_state.values['current_path']}")
-
-    # Example 3: Query that might lead to hallucination or irrelevant docs
-    print("\n--- Running Example 3: Hallucination/Irrelevant Docs ---")
-    config = {"configurable": {"thread_id": "3"}}
-    inputs = {"query": "Tell me about the latest advancements in quantum computing, specifically related to cold fusion.", "chat_history": []}
-    for s in app.stream(inputs, config=config):
-        print(s)
-    final_state = app.get_state(config)
-    print(f"\nFinal Answer (Thread 3): {final_state.values['generation']}")
-    print(f"Path taken (Thread 3): {final_state.values['current_path']}")
+# Production startup: PostgresSaver manages its own checkpoint tables via .setup()
+def run_turn(retriever, search_tool, thread_id: str, question: str) -> str:
+    conn_str = os.environ["POSTGRES_CONNECTION_STRING"]
+    with PostgresSaver.from_conn_string(conn_str) as checkpointer:
+        checkpointer.setup()  # Run once at app boot / migration, not per request
+        app = compile_rag_graph(retriever, search_tool, checkpointer)
+        result = app.invoke(
+            {
+                "messages": [("human", question)],
+                "query": question,
+                "search_query": "",
+                "documents": [],
+                "retries": 0,
+                "web_searched": False,
+                "trace": [],
+            },
+            config={"configurable": {"thread_id": thread_id}, "recursion_limit": 12},
+        )
+        return result["generation"]
 ```
+
+Always pass `"recursion_limit": 12` in the invoke config as a belt-and-suspenders guard on top of your state counters.
 
 ## Architectural Tradeoffs
 
-| Feature                  | Naive RAG                                  | Stateful Agentic RAG (Graph State Machine)                                |
-|--------------------------|--------------------------------------------|---------------------------------------------------------------------------|
-| **Complexity**           | Low                                        | High (graph definition, state management, multiple LLM calls)             |
-| **Robustness**           | Low (prone to hallucination, poor retrieval) | High (self-correction, fallbacks, iterative refinement)                   |
-| **Flexibility**          | Low (fixed pipeline)                       | High (dynamic routing, easily add/remove nodes, custom logic)             |
-| **Cost (LLM Calls)**     | Low (1-2 calls per query)                  | High (multiple LLM calls for routing, grading, generation, potentially loops) |
-| **Latency**              | Low                                        | Higher (multiple sequential LLM calls, tool use)                          |
-| **State Management**     | None (stateless per query)                 | Explicit (persisted state, multi-turn conversations)                      |
-| **Debugging**            | Simple                                     | Complex (tracing graph execution, state transitions)                      |
-| **Scalability**          | Easier to scale stateless components       | State persistence requires robust database, graph execution can be parallelized per thread |
+| Dimension | Single-Shot Hybrid RAG | Stateful Agentic RAG (LangGraph) |
+| :--- | :--- | :--- |
+| **Typical p95 latency** | 1.0 - 2.0 s (1 LLM call) | 2.5 - 5.0 s (router + batched grader + generator) |
+| **Token cost per query** | 1x baseline | 1.5x - 3x (mitigated with small grader models) |
+| **Multi-turn follow-ups** | Weak (raw follow-up embeds poorly) | Strong (rewrites standalone query from thread state) |
+| **Unanswerable queries** | Often hallucinates from noisy top-k | Grades chunks, falls back or explicitly refuses |
+| **Operational complexity** | Stateless HTTP service | Requires Postgres checkpointer + schema versioning + trace telemetry |
 
-## Production Gotchas & Troubleshooting
+## Production Failure Modes to Watch
 
-1.  **LLM Grader Drift**: The performance of LLM graders (for relevance, hallucination) can degrade with new LLM versions or prompt changes.
-    *   **Fix**: Implement continuous evaluation. Maintain a golden dataset of queries, documents, and expected grader outputs. Run nightly tests and alert on significant deviations. Pin LLM model versions.
-2.  **Infinite Loops in Graph**: A poorly designed conditional edge can lead to nodes repeatedly calling each other (e.g., `grade_documents` -> `web_search` -> `grade_documents` if web search doesn't help).
-    *   **Fix**: Implement loop detection and maximum retry counts within the state. For example, `state.retrieval_attempts` or `state.web_search_performed` flags prevent redundant actions. LangGraph's `max_steps` can also be set.
-3.  **State Schema Evolution**: As your `AgentState` Pydantic model evolves, existing checkpoints in Postgres might become incompatible.
-    *   **Fix**: Plan for schema migrations. Use tools like Alembic for database schema changes. For LangGraph checkpoints, consider versioning your state or having a migration strategy for older checkpoints (e.g., loading, transforming, saving).
-4.  **Tool Latency & Rate Limits**: Web search or other external tools can introduce significant latency or hit API rate limits.
-    *   **Fix**: Implement caching for frequently searched terms. Use asynchronous calls for external tools. Implement robust retry mechanisms with exponential backoff. Monitor tool usage and set appropriate rate limits.
-5.  **Context Window Overflow**: Concatenating too many documents (especially after web search) can exceed the LLM's context window.
-    *   **Fix**: Implement intelligent document summarization or re-ranking before passing to the final generation step. Prioritize documents based on relevance scores. Truncate documents gracefully.
-6.  **Cost Overruns**: Multiple LLM calls per query can quickly escalate costs.
-    *   **Fix**: Optimize prompts for token efficiency. Use cheaper models for simpler tasks (e.g., `gpt-3.5-turbo` for routing/grading if sufficient). Implement caching for LLM responses where appropriate. Monitor token usage per conversation.
-7.  **Debugging Complex Graph Paths**: Tracing the execution flow through a multi-node graph can be challenging.
-    *   **Fix**: Enhance `AgentState` with a `current_path: List[str]` field to log the sequence of nodes visited. Integrate with observability tools (e.g., LangSmith, OpenTelemetry) to visualize graph execution. Add verbose logging within each node.
-
+1. **Per-turn state bleed across Postgres checkpoints:** Fields like `retries`, `web_searched`, and `documents` persist in the checkpoint unless you explicitly reset them in the turn's input payload (as shown in `run_turn` above). Only `messages` should accumulate across turns.
+2. **Stale checkpoint schema after deploys:** If you rename a key in `RAGState` while old threads exist in Postgres, resuming an old `thread_id` will read missing keys. Use `.get(...)` defaults in nodes and version your `thread_id` namespace or archive old checkpoints on breaking changes.
+3. **Grader drift:** Pin snapshot model IDs (not floating aliases) and run an offline eval set of 50-100 labeled `(query, chunk, expected_relevant)` triples before upgrading grader models.
+4. **External web-search rate limits & latency:** Cache web search queries in Redis for 15-60 minutes with a strict per-call timeout (3-5 s) so a slow search API does not stall your whole FastAPI worker pool.
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "In a stateful agentic RAG system, why is explicit state persistence (e.g., using Postgres) crucial for production deployments, especially when compared to a stateless, single-shot RAG pipeline?",
+      "question": "In a stateful LangGraph RAG pipeline backed by PostgresSaver, what happens if you omit `retries: 0` and `web_searched: False` from the input dict on turn 2 of an existing `thread_id`?",
       "options": [
-        "It primarily improves the speed of document retrieval by caching embeddings.",
-        "It allows the system to recover from failures, maintain conversational context across multiple turns, and enable iterative refinement.",
-        "It reduces the computational cost of LLM inference by pre-generating responses.",
-        "It's mainly used for A/B testing different retrieval algorithms in real-time."
+        "LangGraph automatically resets all non-message fields to zero on every invoke.",
+        "Turn 2 inherits turn 1's `retries` and `web_searched` values from the saved checkpoint, prematurely skipping rewrites and fallbacks.",
+        "PostgresSaver rejects the invoke with a schema validation error.",
+        "Only `messages` is ever stored in Postgres checkpoints."
       ],
       "correctAnswer": 1,
-      "explanation": "Explicit state persistence, as highlighted by the use of Postgres for checkpointing, is vital for production agentic RAG. It enables the system to maintain conversational state over long interactions, recover gracefully from unexpected failures, and support the iterative refinement processes (like self-correction loops) that define advanced RAG. Options A, C, and D describe benefits not directly tied to the core purpose of state persistence in this context."
+      "explanation": "Checkpointers persist the entire graph state dictionary per `thread_id`. Per-turn control flags (`retries`, `web_searched`, `documents`, `search_query`) must be explicitly reset when invoking a new turn, while `messages` accumulates via the `add_messages` reducer."
     },
     {
-      "question": "A key challenge in naive RAG is the LLM hallucinating when information is missing or irrelevant. How does the described stateful agentic RAG architecture specifically address this production-critical issue?",
+      "question": "Why should document relevance grading run with `.batch(..., max_concurrency=5)` and `.with_structured_output(...)` instead of looping sequentially and checking `if 'yes' in text.lower()`?",
       "options": [
-        "By increasing the `top-k` value during vector store retrieval to ensure more documents are always fetched.",
-        "By implementing an LLM Grader Node to validate document relevance and a Web Search Node for fallback, enabling self-correction and external information gathering.",
-        "By exclusively using a larger, more capable LLM for response generation, which inherently reduces hallucination.",
-        "By pre-filtering user queries to only accept those that can be perfectly answered by the existing vector store."
+        "LangGraph does not allow `for` loops inside node functions.",
+        "Parallel batching cuts grading latency from N sequential round-trips to ~1 round-trip, and structured output prevents substring-matching bugs from misrouting the graph.",
+        "Structured output removes the need for a `recursion_limit`.",
+        "Batching automatically caches embeddings inside Postgres."
       ],
       "correctAnswer": 1,
-      "explanation": "The architecture includes an 'LLM Grader Node' to 'validates document relevance' and 'triggers web-search fallbacks on hallucination.' This self-correction loop and external tool use (web search) directly combat the problem of missing or irrelevant information leading to hallucinations, which is a significant production concern. Increasing `top-k` (A) can introduce more noise. Relying solely on a larger LLM (C) doesn't guarantee against hallucination if information is truly missing. Pre-filtering queries (D) severely limits the system's utility."
+      "explanation": "Grading 5 chunks sequentially multiplies latency by 5x, while substring matching on free-form text misroutes on replies like 'No, yes-or-no is ambiguous'. Parallel batched structured output fixes both."
     }
   ]
 } />
 
+## Frequently Asked Questions
+
+### How do I keep multi-turn chat history from blowing up the context window?
+Slice only the last 4-6 messages when prompting the router and generator (`state["messages"][-4:]`), or add a lightweight summarization node that trims older `RemoveMessage` entries once history exceeds your token budget.
+
+### Which models should I assign to each node?
+Use a small, low-latency model with native JSON/structured output (e.g., `gpt-4o-mini`, `claude-haiku-4-5`, or a local quantized 8B model) for routing, relevance grading, and query rewriting. Reserve larger reasoning models only for the final `generate` node.
+
+### Should I always run a post-generation groundedness check?
+Not on every endpoint. If you stream tokens directly to a chat UI, a post-generation grader blocks time-to-first-token because you have to buffer the full response before checking it. Use post-generation grading on high-stakes workflows (support automation, compliance Q&A, async reports) and rely on pre-generation chunk grading for interactive streaming chat.
 
 ## You Might Also Like
 
@@ -446,21 +359,3 @@ if __name__ == "__main__":
 - [Semantic Caching with Redis and Qdrant for LLM Cost Reduction](/en/blog/semantic-caching-redis-qdrant-llm-cost-reduction)
 - [vLLM vs Ollama: Local LLM Throughput & GPU Benchmarks](/en/blog/vllm-vs-ollama-local-llm-benchmarking)
 - [Running Local AI Models with Ollama: My Journey from Server Bills to Privacy-First Development](/en/blog/running-local-ai-models-ollama)
-
-
-## Frequently Asked Questions
-
-### Q1: How do I handle multi-turn conversations and maintain context effectively?
-A1: The `chat_history` field in `AgentState` is crucial. Each turn, the user's query and the AI's response are appended. When generating a response, the LLM is prompted with this history, allowing it to understand the ongoing conversation. LangGraph's state persistence ensures this history is maintained across sessions.
-
-### Q2: What's the best strategy for selecting the right LLM for different nodes (e.g., router vs. generator)?
-A2: Use a tiered approach. For simple, low-stakes tasks like routing or initial grading, a faster, cheaper model (e.g., `gpt-3.5-turbo`, Llama 3 8B) might suffice. For complex reasoning, summarization, or final answer generation, a more capable but expensive model (e.g., `gpt-4o`, Claude 3 Opus) is often preferred. Benchmark different models for each node's specific task.
-
-### Q3: How can I integrate more complex tools beyond web search, like internal APIs or databases?
-A3: Each tool can be encapsulated within its own LangGraph node. The `route_query` node can be extended to decide which tool to invoke. For instance, if a query asks for "customer order status," the router could direct to an `order_lookup` node that calls an internal API. Ensure tools return data in a format (e.g., `Document` objects) that can be easily consumed by subsequent nodes.
-
-### Q4: Is LangGraph suitable for high-throughput, low-latency production environments?
-A4: LangGraph provides a robust framework for complex agentic workflows. Its performance depends heavily on the underlying LLM calls and external tool latencies. For high-throughput, optimize LLM calls (caching, smaller models), use asynchronous operations, and ensure your state persistence layer (Postgres) is highly performant. The graph execution itself is efficient, but the I/O operations are typically the bottleneck. Consider batching requests where possible.
-
-### Q5: How do I ensure the RAG system doesn't leak sensitive information from retrieved documents?
-A5: Implement robust PII detection and redaction *before* documents are passed to the LLM for generation. This can be a dedicated node in your graph. Additionally, ensure your vector store and retrieval mechanisms are configured with appropriate access controls. For highly sensitive data, consider fine-tuning a smaller, private LLM or using techniques like differential privacy.

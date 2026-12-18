@@ -1,27 +1,22 @@
 ---
 title: "Các mô hình đồng thời Go nâng cao"
 date: 2026-08-21
-summary: "Nắm vững các mô hình đồng thời Go nâng cao: worker pool goroutine, fan-in/fan-out channel, hủy context và các chiến lược ngăn chặn race condition."
+lastUpdated: 2026-12-18
+summary: "Các mẫu đồng thời Go dùng cho production: errgroup.SetLimit, pipeline an toàn khi hủy context, fan-in/fan-out dùng generics và bắt leak goroutine bằng -race."
 tags: ["tech", "go", "concurrency"]
 images: ["/static/images/advanced-go-concurrency.webp"]
 draft: false
 ---
 
+Khởi tạo một goroutine chỉ tốn khoảng 2 KB stack và một từ khóa `go`. Làm rò rỉ (leak) một goroutine cũng dễ y hệt: chỉ cần một lệnh gửi vào channel bị block mà không có nhánh thoát theo `context`, goroutine đó sẽ nằm mãi trong RAM cho đến khi container bị OOM-kill.
 
-Mô hình đồng thời của Go, được xây dựng xung quanh goroutine và channel, cung cấp một cách mạnh mẽ và tinh tế để xây dựng các hệ thống có tính đồng thời cao. Mặc dù những điều cơ bản về việc khởi tạo một goroutine (`go func()`) và giao tiếp qua channel đã được hầu hết các nhà phát triển Go hiểu rõ, việc nắm vững các mẫu đồng thời nâng cao là rất quan trọng để xây dựng các ứng dụng mạnh mẽ, có khả năng mở rộng và hiệu suất cao. Trong bài viết chuyên sâu này, chúng ta sẽ khám phá một số mẫu đồng thời Go nâng cao, phân tích cách triển khai và thảo luận về thời điểm cũng như lý do sử dụng chúng.
+Hầu hết backend Go không cần những kỹ thuật channel phức tạp. Thứ bạn cần là bốn điểm làm thật chắc: giới hạn mức độ đồng thời, hủy tác vụ sạch sẽ, truyền lỗi rõ ràng và không rò rỉ goroutine khi tắt service. Dưới đây là các pattern theo Go hiện đại (1.22+) chạy ổn định trên production, bắt đầu từ công cụ bạn nên dùng trong 80% trường hợp.
 
 <AudioPlayer src="/static/audio/advanced-go-concurrency-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
-## 1. Mẫu Pipeline
+## 1. Giới hạn đồng thời bằng `errgroup.SetLimit` (Lựa chọn mặc định)
 
-Mẫu pipeline là nền tảng của xử lý dữ liệu đồng thời trong Go. Nó bao gồm một chuỗi các giai đoạn được kết nối bằng channel, trong đó mỗi giai đoạn là một nhóm goroutine chạy cùng một hàm. Trong mỗi giai đoạn, các goroutine:
-- Nhận giá trị từ upstream qua các channel đầu vào.
-- Thực hiện một số chức năng trên dữ liệu đó, thường tạo ra các giá trị mới.
-- Gửi giá trị downstream qua các channel đầu ra.
-
-### Triển khai một Pipeline
-
-Một pipeline mạnh mẽ đòi hỏi phải quản lý goroutine cẩn thận, đặc biệt là liên quan đến việc hủy bỏ và xử lý lỗi. Hãy cùng xây dựng một pipeline đa giai đoạn để tạo số, bình phương chúng, sau đó lọc ra các kết quả chẵn.
+Trước khi tự viết worker pool với task channel, result channel và `sync.WaitGroup`, hãy xem `golang.org/x/sync/errgroup` đã đủ chưa. Từ khi có `SetLimit`, `errgroup` giải quyết gọn cả giới hạn song song, gom lỗi lẫn hủy các goroutine còn lại chỉ trong khoảng 25 dòng:
 
 ```go
 package main
@@ -29,17 +24,64 @@ package main
 import (
 	"context"
 	"fmt"
-	"sync"
+	"net/http"
+	"time"
+
+	"golang.org/x/sync/errgroup"
 )
 
-// Stage 1: Generator
-func generator(ctx context.Context, nums ...int) <-chan int {
-	out := make(chan int)
+func fetchAll(ctx context.Context, urls []string) ([]int, error) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(8) // Tối đa 8 request chạy song song
+
+	statuses := make([]int, len(urls))
+
+	for i, url := range urls {
+		// Từ Go 1.22+, biến vòng lặp được cấp phạm vi riêng cho từng vòng; không cần `url := url`.
+		g.Go(func() error {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			if err != nil {
+				return err
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				return err
+			}
+			defer resp.Body.Close()
+
+			statuses[i] = resp.StatusCode // Ghi theo index riêng: không cần mutex
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return nil, fmt.Errorf("fetch batch failed: %w", err)
+	}
+	return statuses, nil
+}
+```
+
+Hai chi tiết giúp tránh lỗi trên production:
+- **Cấp phát sẵn slice kết quả và ghi theo index (`statuses[i]`)** thay vì `append` kèm mutex. Mỗi goroutine chỉ ghi vào một ô riêng nên không tranh chấp khóa và giữ nguyên thứ tự đầu vào.
+- **`g.Go` tự động block khi chạm trần `SetLimit`**, tạo backpressure tự nhiên cho caller. Nếu muốn từ chối tác vụ thay vì chờ, hãy dùng `g.TryGo`.
+
+Nếu bạn muốn mọi tác vụ đều chạy hết dù có một tác vụ lỗi (gom toàn bộ lỗi thay vì hủy sớm), bỏ `WithContext` và dùng `errgroup.Group` thường kết hợp `errors.Join` hoặc mảng lỗi theo index.
+
+## 2. Pipeline an toàn khi hủy Context
+
+Chỉ dùng channel pipeline khi xử lý dữ liệu dạng luồng không chứa hết trong RAM (log stream, object S3, cursor database) thay vì một slice cố định.
+
+Quy tắc chống rò rỉ goroutine trong pipeline: **mọi thao tác gửi và nhận trên channel trong từng stage đều phải `select` với `ctx.Done()`, và bên gửi luôn chịu trách nhiệm `defer close(out)`**.
+
+```go
+func generate[T any](ctx context.Context, items ...T) <-chan T {
+	out := make(chan T)
 	go func() {
 		defer close(out)
-		for _, n := range nums {
+		for _, item := range items {
 			select {
-			case out <- n:
+			case out <- item:
 			case <-ctx.Done():
 				return
 			}
@@ -48,31 +90,20 @@ func generator(ctx context.Context, nums ...int) <-chan int {
 	return out
 }
 
-// Stage 2: Squarer
-func squarer(ctx context.Context, in <-chan int) <-chan int {
-	out := make(chan int)
+func mapStage[In, Out any](ctx context.Context, in <-chan In, fn func(In) Out) <-chan Out {
+	out := make(chan Out)
 	go func() {
 		defer close(out)
-		for n := range in {
+		for {
 			select {
-			case out <- n * n:
 			case <-ctx.Done():
 				return
-			}
-		}
-	}()
-	return out
-}
-
-// Stage 3: Filter
-func filterEven(ctx context.Context, in <-chan int) <-chan int {
-	out := make(chan int)
-	go func() {
-		defer close(out)
-		for n := range in {
-			if n%2 == 0 {
+			case v, ok := <-in:
+				if !ok {
+					return
+				}
 				select {
-				case out <- n:
+				case out <- fn(v):
 				case <-ctx.Done():
 					return
 				}
@@ -81,189 +112,21 @@ func filterEven(ctx context.Context, in <-chan int) <-chan int {
 	}()
 	return out
 }
-
-func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	nums := []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
-	genChan := generator(ctx, nums...)
-	sqChan := squarer(ctx, genChan)
-	filterChan := filterEven(ctx, sqChan)
-
-	for val := range filterChan {
-		fmt.Println(val)
-	}
-}
 ```
 
-Pipeline này đảm bảo rằng nếu context bị hủy, tất cả các goroutine sẽ thoát một cách duyên dáng, ngăn chặn rò rỉ tài nguyên. Việc sử dụng rõ ràng `context.Context` là một phương pháp hay nhất cho tính đồng thời Go nâng cao.
+Lý do dùng `select` thay cho `for v := range in`: nếu stage phía trước bị treo khi đọc từ nguồn chậm và caller hủy `ctx`, vòng `for range` sẽ kẹt cứng cho tới khi `in` đóng, còn `select` thoát ngay lập tức.
 
-## 2. Fan-Out và Fan-In
+## 3. Fan-Out và Fan-In với Generics (`merge`)
 
-Khi một giai đoạn duy nhất trong pipeline tốn nhiều tính toán, nó có thể trở thành nút thắt cổ chai. Mẫu fan-out/fan-in giải quyết vấn đề này bằng cách phân phối công việc trên nhiều goroutine (fan-out) và sau đó ghép nối kết quả của chúng trở lại một channel duy nhất (fan-in).
-
-### Fan-Out
-
-Fan-out đơn giản là khởi tạo nhiều goroutine để đọc từ cùng một channel. Channel hoạt động như một hàng đợi công việc, phân phối các mục giữa các worker.
-
-### Fan-In
-
-Fan-in yêu cầu một hàm multiplexer nhận nhiều channel và trả về một channel duy nhất. Nó sử dụng một `sync.WaitGroup` để theo dõi khi tất cả các channel đầu vào đã được đóng.
+Khi một stage nặng CPU hoặc I/O làm nghẽn cả pipeline, hãy cho nhiều goroutine cùng đọc từ một channel đầu vào (fan-out) rồi gộp các channel đầu ra về một luồng duy nhất (fan-in):
 
 ```go
-func merge(ctx context.Context, cs ...<-chan int) <-chan int {
+func merge[T any](ctx context.Context, channels ...<-chan T) <-chan T {
 	var wg sync.WaitGroup
-	out := make(chan int)
+	out := make(chan T)
 
-	output := func(c <-chan int) {
+	forward := func(c <-chan T) {
 		defer wg.Done()
-		for n := range c {
-			select {
-			case out <- n:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}
-
-	wg.Add(len(cs))
-	for _, c := range cs {
-		go output(c)
-	}
-
-	go func() {
-		wg.Wait()
-		close(out)
-	}()
-	return out
-}
-```
-
-Bằng cách kết hợp các giai đoạn pipeline với fan-out/fan-in, chúng ta có thể tăng đáng kể thông lượng cho các tác vụ bị giới hạn bởi CPU.
-
-## 3. Mẫu Worker Pool
-
-Mẫu worker pool rất cần thiết để giới hạn tính đồng thời, điều này rất quan trọng khi tương tác với các tài nguyên có giới hạn tốc độ nghiêm ngặt hoặc khi cố gắng tránh tiêu thụ bộ nhớ không giới hạn.
-
-Không giống như việc tạo goroutine không giới hạn, một worker pool duy trì một số lượng goroutine cố định tiêu thụ các tác vụ từ một channel dùng chung.
-
-```go
-type Task struct {
-	ID    int
-	Value string
-}
-
-type Result struct {
-	TaskID int
-	Output string
-}
-
-func worker(id int, tasks <-chan Task, results chan<- Result) {
-	for t := range tasks {
-		// Simulate work
-		output := fmt.Sprintf("Worker %d processed Task %d: %s", id, t.ID, t.Value)
-		results <- Result{TaskID: t.ID, Output: output}
-	}
-}
-
-func main() {
-	numWorkers := 3
-	numTasks := 10
-
-	tasks := make(chan Task, numTasks)
-	results := make(chan Result, numTasks)
-
-	// Start workers
-	for w := 1; w <= numWorkers; w++ {
-		go worker(w, tasks, results)
-	}
-
-	// Send tasks
-	for j := 1; j <= numTasks; j++ {
-		tasks <- Task{ID: j, Value: fmt.Sprintf("Data %d", j)}
-	}
-	close(tasks)
-
-	// Collect results
-	for a := 1; a <= numTasks; a++ {
-		<-results
-	}
-}
-```
-
-Mẫu này kiểm soát số lượng hoạt động đồng thời tối đa, cung cấp sự ổn định và hiệu suất dự đoán được dưới tải.
-
-## 4. Context để Hủy bỏ và Hết thời gian
-
-Trong bất kỳ hệ thống đồng thời phức tạp nào, khả năng hủy bỏ các hoạt động đang diễn ra là rất quan trọng. Gói `context` là cách tiêu chuẩn để truyền tín hiệu hủy bỏ và thời hạn qua các ranh giới API và giữa các goroutine.
-
-Khi một hoạt động vượt quá thời gian chờ được chỉ định hoặc khi người dùng hủy một yêu cầu, context sẽ bị hủy. Mọi goroutine liên quan đến hoạt động phải định kỳ kiểm tra `ctx.Done()` hoặc sử dụng câu lệnh `select` bao gồm `<-ctx.Done()`.
-
-```go
-func fetchResource(ctx context.Context, url string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
-	}
-
-	client := http.DefaultClient
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	// process response...
-	return "Success", nil
-}
-```
-
-Điều này đảm bảo rằng các yêu cầu mạng không bị treo vô thời hạn và tài nguyên được giải phóng kịp thời khi không còn cần thiết.
-
-## 5. Mẫu Semaphore
-
-Đôi khi bạn cần kiểm soát quyền truy cập vào một tài nguyên cụ thể, giới hạn số lượng goroutine có thể truy cập đồng thời, độc lập với số lượng worker đang hoạt động. Trong khi một `sync.Mutex` chỉ cho phép một goroutine truy cập tài nguyên tại một thời điểm, một semaphore cho phép tối đa `N` goroutine.
-
-Trong Go, một channel có bộ đệm thường được sử dụng làm semaphore.
-
-```go
-func main() {
-	concurrencyLimit := 5
-	semaphore := make(chan struct{}, concurrencyLimit)
-
-	var wg sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			
-			// Acquire semaphore
-			semaphore <- struct{}{}
-			
-			// Critical section
-			fmt.Printf("Goroutine %d executing\n", id)
-			time.Sleep(time.Second) // Simulate work
-			
-			// Release semaphore
-			<-semaphore
-		}(i)
-	}
-	wg.Wait()
-}
-```
-
-Mẫu này rất hiệu quả để điều tiết các yêu cầu đến các API của bên thứ ba hoặc quản lý các kết nối đến các cơ sở dữ liệu cũ không thể xử lý tính đồng thời cao.
-
-## 6. Mẫu Or-Done Channel
-
-Khi xử lý nhiều channel hoặc khi gói các hàm mà bạn không kiểm soát, bạn thường cần một cách để đảm bảo rằng bạn không làm rò rỉ goroutine nếu việc hủy bỏ xảy ra trước khi một hoạt động channel hoàn tất. Mẫu `or-done` giải quyết vấn đề này một cách thanh lịch bằng cách gói hoạt động đọc.
-
-```go
-func orDone(ctx context.Context, c <-chan interface{}) <-chan interface{} {
-	valStream := make(chan interface{})
-	go func() {
-		defer close(valStream)
 		for {
 			select {
 			case <-ctx.Done():
@@ -273,102 +136,98 @@ func orDone(ctx context.Context, c <-chan interface{}) <-chan interface{} {
 					return
 				}
 				select {
-				case valStream <- v:
+				case out <- v:
 				case <-ctx.Done():
+					return
 				}
 			}
 		}
+	}
+
+	wg.Add(len(channels))
+	for _, c := range channels {
+		go forward(c)
+	}
+
+	go func() {
+		wg.Wait()
+		close(out)
 	}()
-	return valStream
+
+	return out
 }
 ```
 
-Điều này cho phép bạn viết các vòng lặp sạch hơn khi tiêu thụ channel, trừu tượng hóa phần mã lặp đi lặp lại của việc kiểm tra `ctx.Done()` trên mỗi lần đọc.
+Lưu ý hợp đồng vòng đời: nếu một sender phía trên quên đóng channel `c` và `ctx` không bị hủy, goroutine `forward` tương ứng sẽ treo mãi mãi, `wg.Wait()` không bao giờ kết thúc và `out` không bao giờ đóng. Luôn gắn pipeline chạy dài với một `context.Context` có thể hủy.
 
-## 7. Mẫu Tee Channel
+## 4. Worker Pool chạy dài (Khi cần giữ trạng thái theo Worker)
 
-Đôi khi bạn cần chia một luồng dữ liệu bắt nguồn từ một channel duy nhất thành hai luồng riêng biệt, cho phép các đường xử lý độc lập. Đây được gọi là tee channel (tương tự như lệnh `tee` trong Unix).
+Khác với `errgroup.SetLimit` (tạo goroutine mới cho từng task), worker pool cố định phù hợp khi mỗi worker giữ một tài nguyên tốn kém (stream gRPC riêng, prepared statement hoặc buffer dùng lại) hoặc tiêu thụ hàng đợi liên tục suốt vòng đời service:
 
 ```go
-func tee(ctx context.Context, in <-chan interface{}) (<-chan interface{}, <-chan interface{}) {
-	out1 := make(chan interface{})
-	out2 := make(chan interface{})
-	
-	go func() {
-		defer close(out1)
-		defer close(out2)
-		
-		for val := range orDone(ctx, in) {
-			// Create local copies of channels to track which ones we've sent to
-			var out1Local, out2Local = out1, out2
-			
-			for i := 0; i < 2; i++ {
+type Job struct {
+	ID      int
+	Payload []byte
+}
+
+func startWorkerPool(ctx context.Context, workers int, jobs <-chan Job, handle func(context.Context, Job) error) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for id := range workers {
+		go func() {
+			defer wg.Done()
+			for {
 				select {
 				case <-ctx.Done():
 					return
-				case out1Local <- val:
-					out1Local = nil // Prevent sending to this channel again
-				case out2Local <- val:
-					out2Local = nil // Prevent sending to this channel again
+				case job, ok := <-jobs:
+					if !ok {
+						return
+					}
+					if err := handle(ctx, job); err != nil {
+						// Ghi log hoặc đẩy sang dead-letter queue; không bỏ qua lỗi âm thầm
+						fmt.Printf("worker %d job %d failed: %v\n", id, job.ID, err)
+					}
 				}
 			}
-		}
-	}()
-	
-	return out1, out2
+		}()
+	}
+	return &wg
 }
 ```
 
-Tee channel đảm bảo rằng mỗi giá trị nhận được từ channel `in` được gửi đến cả `out1` và `out2` trước khi giá trị tiếp theo được xử lý. Đặt tham chiếu channel cục bộ thành `nil` sau khi gửi thành công là một thủ thuật thông minh trong Go; gửi đến một channel nil sẽ chặn mãi mãi, nghĩa là câu lệnh `select` sẽ chỉ đánh giá các trường hợp không nil còn lại cho phần còn lại của vòng lặp. Mẫu này đặc biệt hữu ích để nhân đôi các luồng sự kiện, chẳng hạn như gửi dữ liệu đo từ xa đến một dịch vụ đo lường trong khi đồng thời ghi nhật ký vào một tệp.
+Khi tắt ứng dụng (`SIGTERM`), ngừng nhận job mới, gọi `close(jobs)` để các worker xử lý nốt phần đang chạy dở, chờ `wg.Wait()` trong hạn mức thời gian tắt, và chỉ gọi `cancel()` nếu quá hạn.
 
-## 8. ErrGroup cho các tác vụ phối hợp
+## 5. Weighted Semaphore vs. Buffered Channel
 
-Trong khi `sync.WaitGroup` rất tuyệt vời để chờ một tập hợp các goroutine, nó lại không hiệu quả khi bạn cần xử lý lỗi hoặc hủy bỏ các tác vụ còn lại nếu một tác vụ thất bại. Gói `golang.org/x/sync/errgroup` cung cấp đồng bộ hóa, truyền lỗi và hủy Context cho các nhóm goroutine làm việc trên các tác vụ con của một tác vụ chung.
+Channel có buffer `sem := make(chan struct{}, maxConc)` đủ dùng khi mọi tác vụ có chi phí như nhau, miễn là bạn luôn giải phóng bằng `defer func() { <-sem }()` (nếu panic xảy ra trước khi trả slot, pool sẽ bị teo dần).
+
+Khi mỗi tác vụ tốn tài nguyên khác nhau (ví dụ giới hạn tổng RAM giải mã ảnh ở 512 MB thay vì "tối đa 5 ảnh"), hãy dùng `golang.org/x/sync/semaphore`:
 
 ```go
-package main
+import "golang.org/x/sync/semaphore"
 
-import (
-	"context"
-	"fmt"
-	"golang.org/x/sync/errgroup"
-)
+var memBudget = semaphore.NewWeighted(512) // Hạn mức 512 MB
 
-func main() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	
-	g, ctx := errgroup.WithContext(ctx)
-	
-	urls := []string{
-		"http://example.com",
-		"http://example.net",
-		"http://example.org",
+func decodeImage(ctx context.Context, estMB int64, raw []byte) error {
+	if err := memBudget.Acquire(ctx, estMB); err != nil {
+		return err // Context bị hủy trong lúc chờ cấp phát
 	}
-	
-	for _, url := range urls {
-		// Launch a goroutine to fetch the URL.
-		url := url // https://golang.org/doc/faq#closures_and_goroutines
-		g.Go(func() error {
-			// Use the context returned by errgroup.WithContext.
-			// If any goroutine returns an error, this context will be canceled.
-			// return fetchResource(ctx, url)
-			fmt.Printf("Fetching %s\n", url)
-			return nil
-		})
-	}
-	
-	// Wait for all HTTP fetches to complete.
-	if err := g.Wait(); err != nil {
-		fmt.Printf("Failed to fetch all URLs: %v\n", err)
-	} else {
-		fmt.Println("Successfully fetched all URLs.")
-	}
+	defer memBudget.Release(estMB)
+
+	return runDecode(raw)
 }
 ```
 
-Sử dụng `errgroup` sạch hơn đáng kể so với việc quản lý một channel lỗi riêng biệt và logic hủy bỏ thủ công. Đây là cách tiếp cận được khuyến nghị bất cứ khi nào bạn có nhiều tác vụ đồng thời là một phần của một hoạt động logic lớn hơn, trong đó sự thành công của toàn bộ phụ thuộc vào sự thành công của các phần của nó.
+Khác với buffered channel thuần, `semaphore.Weighted.Acquire(ctx, n)` hỗ trợ hủy qua `context` sẵn và chặn được tình huống hai job 300 MB cùng chạy làm OOM pod 512 MB.
 
+## 6. Bắt Race Condition và Goroutine Leak trước khi lên Production
+
+Lỗi đồng thời hiếm khi nổ trên máy local nhưng rất hay nổ lúc 3 giờ sáng. Hãy đưa hai bước kiểm tra này vào CI:
+
+1. **Luôn chạy test kèm race detector:** `go test -race -count=1 ./...`. Dù tốn gấp 2-5 lần CPU khi chạy test, nó bắt ngay các lỗi ghi đồng thời vào `map`, sửa chung slice hoặc đọc closure thiếu đồng bộ.
+2. **Kiểm tra rò rỉ goroutine trong unit test:** Dùng `go.uber.org/goleak` (`defer goleak.VerifyNone(t)`) cho các test hủy context giữa chừng trong pipeline. Nếu một stage thiếu nhánh `<-ctx.Done()`, `goleak` sẽ in chính xác stack trace nơi goroutine đang bị treo.
 
 ## Kiểm tra kiến thức
 
@@ -379,35 +238,35 @@ Sử dụng `errgroup` sạch hơn đáng kể so với việc quản lý một 
       "options": [
         "Để báo hiệu cho garbage collector rằng channel không còn cần thiết nữa.",
         "Để ngăn chặn deadlock bằng cách đảm bảo tất cả các thao tác gửi hoàn tất trước khi channel bị đóng.",
-        "Để thông báo cho các stage downstream rằng sẽ không có thêm giá trị nào được gửi, cho phép chúng kết thúc một cách gracefully.",
+        "Để thông báo cho các stage downstream rằng sẽ không có thêm giá trị nào được gửi, cho phép chúng kết thúc một cách gọn gàng.",
         "Để giải phóng bộ nhớ cơ bản liên quan đến channel ngay sau khi goroutine thoát."
       ],
       "correctAnswer": 2,
-      "explanation": "Việc đóng một channel báo hiệu cho các receiver rằng sẽ không có thêm giá trị nào được gửi. Khi một vòng lặp `for range` được sử dụng để đọc từ một channel, nó sẽ thoát một cách gracefully khi channel bị đóng. Nếu không có `defer close(out)`, các stage downstream có thể bị block vô thời hạn để chờ thêm giá trị, dẫn đến rò rỉ tài nguyên hoặc deadlock. Điều này rất quan trọng để pipeline kết thúc đúng cách."
+      "explanation": "Đóng `out` báo cho bên nhận biết luồng dữ liệu đã kết thúc (`ok == false` hoặc thoát `for range`). Nếu thiếu `defer close(out)`, stage phía sau sẽ treo mãi mãi chờ dữ liệu mới và gây leak goroutine."
     },
     {
-      "question": "Hãy xem xét hàm `merge` cho fan-in. Nếu một trong các input channel (`c` trong hàm `output`) không bao giờ được đóng bởi sender của nó, hậu quả có khả năng xảy ra nhất đối với hành vi của hàm `merge` là gì?",
+      "question": "Hãy xem xét hàm `merge` cho fan-in. Nếu một trong các input channel (`c`) không bao giờ được đóng bởi sender và `ctx` không bị hủy, hậu quả gì sẽ xảy ra?",
       "options": [
         "Hàm `merge` sẽ panic do truy cập channel nil.",
-        "Goroutine `output` tương ứng với channel đó sẽ bị block vô thời hạn, ngăn `wg.Done()` được gọi.",
-        "Hàm `merge` sẽ hoàn thành thành công, nhưng channel không đóng sẽ gây ra rò rỉ bộ nhớ.",
-        "Câu lệnh `select` trong `output` cuối cùng sẽ hết thời gian chờ và tự đóng channel."
+        "Goroutine `forward` tương ứng với channel đó sẽ bị block vô thời hạn, ngăn `wg.Done()` được gọi và giữ `out` không bao giờ đóng.",
+        "Hàm `merge` đóng `out` ngay khi các channel khác hoàn thành.",
+        "Câu lệnh `select` tự động timeout và đóng channel `c`."
       ],
       "correctAnswer": 1,
-      "explanation": "Vòng lặp `for n := range c` trong hàm `output` sẽ bị block vô thời hạn nếu channel `c` không bao giờ được đóng. Điều này có nghĩa là `wg.Done()` cho goroutine cụ thể đó sẽ không bao giờ được gọi. Do đó, `wg.Wait()` trong goroutine `merge` chính sẽ không bao giờ hoàn thành, dẫn đến rò rỉ goroutine và channel `out` của hàm `merge` có thể không bao giờ được đóng, điều này có thể gây deadlock cho các consumer downstream."
+      "explanation": "Goroutine `forward` bị block vô thời hạn chờ dữ liệu từ `c` (hoặc `ctx.Done()`), khiến `wg.Done()` không được gọi, `wg.Wait()` bị treo và `out` không bao giờ đóng."
     }
   ]
 } />
 
+## Nguyên tắc rút gọn
 
-## Đúc kết kiến trúc & Điểm cốt lõi
-
-Nắm vững tính đồng thời Go nâng cao đòi hỏi phải vượt ra ngoài từ khóa `go` cơ bản và suy nghĩ sâu sắc về luồng dữ liệu, quản lý tài nguyên và kiểm soát vòng đời. Bằng cách sử dụng các mẫu như pipeline, fan-out/fan-in, worker pool, hủy context mạnh mẽ và semaphore, bạn có thể thiết kế các hệ thống không chỉ có tính đồng thời cao mà còn kiên cường, dễ dự đoán và dễ bảo trì. Những mẫu này tạo thành nền tảng kiến trúc của các ứng dụng Go hiệu suất cao trong sản xuất.
+- Bắt đầu từ `errgroup.WithContext` + `SetLimit(N)`. Chỉ dùng channel thuần khi xử lý stream không giới hạn hoặc truyền quyền sở hữu dữ liệu.
+- Mọi goroutine bạn tạo ra phải có chủ sở hữu rõ ràng biết chính xác **khi nào** và **bằng cách nào** nó sẽ thoát.
+- Không đẩy code Go đồng thời lên production nếu CI chưa chạy `go test -race ./...`.
 
 ## Bạn cũng có thể thích
 
 - [Go 1.23 Iterators: Hướng dẫn thực tế](/vi/blog/go-1-23-iterators)
-- [Các Mẫu TypeScript Nâng Cao cho Ứng Dụng Doanh Nghiệp](/vi/blog/ts-advanced-patterns)
-- [TypeScript Generics: Các Mẫu Nâng Cao cho API An Toàn Kiểu](/vi/blog/typescript-generics-advanced-patterns)
-- [Xây dựng TypeScript Monorepo với pnpm & Turborepo (2026)](/vi/blog/typescript-monorepo-guide)
-
+- [Xây dựng Kubernetes Operator bằng Go: Quản lý ứng dụng có trạng thái](/vi/blog/kubernetes-operators-golang)
+- [gRPC vs ConnectRPC: Microservices hiện đại và Protobuf gốc trình duyệt](/vi/blog/grpc-vs-connectrpc-production-guide)
+- [Hướng dẫn di chuyển mật mã hậu lượng tử (PQC) cho nhà phát triển backend](/vi/blog/post-quantum-cryptography-pqc-migration)

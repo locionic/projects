@@ -2,16 +2,17 @@
 title: "AIエージェントのメモリ構造: ベクターストア統合"
 images: ['/static/images/ai-agent-memory-architectures-vector-stores.webp']
 date: '2026-07-29'
+lastUpdated: '2026-12-18'
 tags: ["ai", "memory-architectures", "database", "ai-tools"]
 draft: false
-summary: "短期ローリングウィンドウ、長期ベクターストア、状態永続化を用いた多層AIエージェントメモリシステム構築のためのアーキテクチャガイド。"
+summary: "本番AIエージェントの多層メモリ設計: Redisによる作業状態管理、テナントフィルタ付きQdrant query_points、ローリング要約圧縮、古い記憶の失効処理。"
 authors: ['default']
 category: Tech
 ---
 
-数時間から数日かけて実際にタスクをこなす自律型エージェントを構築する場合、大量のコンテキストウィンドウにトランスクリプトを詰め込み続けるだけでは不十分です。LLMの固定コンテキストに依存すると、API料金が膨大になり、応答時間が遅くなり、エージェントが何をすべきだったかを単純に忘れてしまうという避けられない事態が発生します。
+すべての会話履歴とツール出力を20万トークンのコンテキストウィンドウに詰め込むやり方は、週末プロトタイプでは動きます。しかし数日にわたって動く本番エージェントでは3つの形で破綻します。ターン数に対してトークン課金が二乗的に膨らみ、初回トークン時間（TTFT）が数秒を超え、昨日の古いツール実行ログが今のタスクの判断を邪魔し始めます。
 
-真のステートを維持するエージェントを構築するには、多層メモリアーキテクチャが必要です。ここでは、短期ワーキングメモリ（Redisなど）と長期セマンティック検索（Qdrantを使用）を組み合わせて、エージェントが幻覚を起こしたり、トークン予算を使い果たしたりすることなく、過去のインタラクションを実際に記憶する方法を解説します。
+本番エージェントはOSと同じようにメモリを階層化します。進行中セッション用の**高速ワーキングメモリ**（Redis）、中期コンテキスト用の**ローリング要約＋構造化ファクト**、そしてセッション横断想起用の**フィルタ付きセマンティック記憶**（Qdrant）です。この記事ではテナント漏洩や古い記憶による汚染を防ぎつつ、3層をPythonで実装する方法を解説します。
 
 <AudioPlayer src="/static/audio/ai-agent-memory-architectures-vector-stores-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -35,247 +36,271 @@ category: Tech
 
 ---
 
-## 多層メモリが必要な理由
+## 1. 3層メモリの役割分担
 
-LLMは基本的にステートレスです。エージェントが5分前のユーザーの指示を自信満々に忘れてしまうのを見たことがあるなら、標準的なコンテキストウィンドウの限界を経験したことになります。最新のモデルは膨大なトークン制限を誇りますが、すべてをプロンプトに投入すると、注意が散漫になり、推論が遅くなります。
+生のトランスクリプトを1つのDBに投げ込むのではなく、アクセスパターンと寿命で分けます。
+
+| 層 | ストア | 保存するデータ | 保持期間 / TTL |
+| :--- | :--- | :--- | :--- |
+| **ワーキングメモリ** | Redis | 直近6〜10ターンの原文、実行中ツール状態 | 24時間（スライディングTTL） |
+| **セッション要約＆固定事実** | Redis / Postgres | 圧縮サマリー＋構造化キー・バリュー制約 | ユーザー / プロジェクト単位 |
+| **長期セマンティック記憶** | Qdrant | 過去の設計判断、解決済みバグ、エピソード記録 | 30〜180日＋時間減衰 |
 
 ![Short vs Long-Term Memory](/static/images/ai-agent-memory-architectures-vector-stores-memory-hierarchy.jpg)
 
-このメモリの内訳を理解するには、エージェントのメモリ階層内で情報がどのように移動するかを分類する必要があります。短期ワーキングメモリは、即座の対話ターンとアクティブなタスクステートを、Redisのような低遅延のキーバリューキャッシュに保存します。長期セマンティックメモリは、過去の事実、ユーザープロファイル、過去のタスク解決を、Qdrantのようなベクトルデータベースに埋め込み、類似性検索のために使用します。
+最初からテナント所有権・作成時刻・上書き済みフラグ（`superseded`）をスキーマに持たせます。
 
 ```python
-# System class defining multi-tier agent memory data models
-from typing import List, Dict, Optional
+from datetime import datetime, timezone
+from typing import Literal
 from pydantic import BaseModel, Field
-import time
 
-class MemoryEntry(BaseModel):
+class MemoryRecord(BaseModel):
     entry_id: str
-    session_id: str
-    role: str
+    tenant_id: str
+    user_id: str
+    kind: Literal["fact", "episode", "preference"]
     content: str
-    embedding: Optional[List[float]] = None
-    timestamp: float = Field(default_factory=time.time)
-    importance_score: float = 1.0
+    importance: float = Field(default=1.0, ge=0.0, le=5.0)
+    created_at: float = Field(default_factory=lambda: datetime.now(timezone.utc).timestamp())
+    superseded: bool = False
 
-class AgentMemoryState(BaseModel):
+class WorkingSessionState(BaseModel):
     session_id: str
-    short_term_buffer: List[MemoryEntry] = []
-    summary_context: str = ""
+    tenant_id: str
+    recent_turns: list[dict[str, str]] = Field(default_factory=list)
+    rolling_summary: str = ""
+    pinned_facts: dict[str, str] = Field(default_factory=dict)
 ```
 
-上記のPythonスニペットは、明示的な重要度スコア、タイムスタンプ、オプションの埋め込みベクトルを持つメモリエントリーをモデル化しています。メモリデータを構造化されたオブジェクトに分類することで、メモリ管理モジュールは、エントリーが短期ワーキングバッファから永続的なベクトルインデックスにいつ移動するかを決定できます。
+`pinned_facts: dict[str, str]` が地味に効きます。文章の要約を2〜3回繰り返すと `"deploy_region": "asia-southeast1"` や `"db": "postgres-16"` のような正確な値が抜け落ちるため、確定済みの制約は辞書として別枠で保持します。
 
-ワーキングメモリは、エージェントの推論ループを応答性のある状態に保つために、ミリ秒未満の読み書き速度を提供する必要があります。Redisのようなインメモリストアにアクティブなセッションバッファを配置することで、エージェントはユーザーのクエリとアシスタントの思考を即座に追加できます。ワーキングメモリがプリセットされたトークン制限を超えると、要約モジュールが過去のやり取りをコンパクトなバックグラウンドコンテキスト文字列に凝縮します。
+## 2. Qdrant（`query_points`）による長期セマンティック想起
 
-長期セマンティックメモリにより、エージェントは数日または数ヶ月離れた異なるユーザーセッション間で関連する経験を想起できます。ユーザーが数週間前のプロジェクトの決定を参照すると、エージェントはクエリを埋め込み、長期ベクトルストアで一致する過去の事実を検索します。このハイブリッドメモリモデルは、プロンプトトークン予算を爆発させることなく、永続的な想起を提供します。
+本番のベクターメモリ障害は、次の2点を守るだけで大半を防げます。
+1. **`tenant_id`・`user_id`・`superseded == False` を必ずQdrantクエリ内のフィルタで強制する**（ペイロードインデックス必須）。取得後のアプリ側フィルタはテナント越境漏洩と上位k件の無駄遣いを招きます。
+2. **類似度しきい値（`score_threshold`）と新しさによる減衰を入れる。** 関係ない新トピックでも無理やり上位5件をプロンプトへ混ぜる事故を防ぎます。
 
-エピソード記憶は、エージェントのアクション、ツール呼び出し、環境応答の特定の時間的シーケンスを追跡します。エピソード実行トレースを保存することで、エージェントは過去のタスクの失敗を反省し、同様の問題シナリオに遭遇したときに将来の決定パスを調整できます。
-
-エピソードトレースに加えて、リフレクションコンポーネントは、高レベルの教訓を抽出するために、過去のアクションログを定期的に分析します。たとえば、エージェントが複数の以前のターンでAPIレート制限エラーに遭遇した場合、リフレクションモジュールは、将来のエージェントステップに指数関数的バックオフ再試行パラメータを実装するように指示する明示的な戦略ルールを生成します。
-
-さらに、ユーザーテナント間のコンテキスト分離により、機密性の高いメモリデータが企業境界線を越えて漏洩するのを防ぎます。明示的なテナント暗号化キーを使用して多層メモリステートを構造化することで、長期ベクトルコレクションがエンタープライズデプロイメント全体で厳格なデータプライバシーコンプライアンスを維持することを保証します。
-
-## ベクトルストアはどのように長期セマンティックメモリ検索を可能にするのか？
-
-ベクトルストアは、過去のユーザーインタラクション、システム事実、タスク出力のテキスト埋め込みを高次元ベクトル空間にインデックス化することで、長期セマンティックメモリ検索を可能にします。エージェントが新しい入力を処理すると、クエリ埋め込みを生成し、保存されたメモリベクトルに対してk近傍（k-NN）類似性検索を実行します。このベクトル検索メカニズムにより、エージェントは数百万の履歴レコードから意味的に関連する事実をミリ秒単位で抽出できます。
+新しい `qdrant-client`（v1.10+）では `.search()` が非推奨となり `.query_points()` を使います。
 
 ![Vector Store Memory Retrieval](/static/images/ai-agent-memory-architectures-vector-stores-vector-retrieval.jpg)
 
-単純なキーバリュー検索とは異なり、ベクトルベースのセマンティック検索は、クエリの言い換え、同義語のバリエーション、暗黙の概念参照を効果的に処理します。ただし、純粋なベクトル類似性検索では、クエリに時間的またはカテゴリ的なフィルターがない場合、無関係なコンテキストが表面化する可能性があります。Qdrantのような最新のベクトルストアは、密なベクトル検索とメタデータフィルタリングを組み合わせることで、この課題を解決します。
-
 ```python
-# Python script implementing Qdrant long-term memory retrieval engine
+import math
+import time
 from qdrant_client import QdrantClient
 from qdrant_client.http import models
 
-def search_long_term_memory(
+def recall_memories(
     qdrant: QdrantClient,
-    collection_name: str,
+    collection: str,
     query_vector: list[float],
-    session_id: str,
-    limit: int = 3
+    tenant_id: str,
+    user_id: str,
+    limit: int = 5,
+    min_score: float = 0.72,
 ) -> list[dict]:
-    # Execute vector similarity search with strict session metadata filtering
-    search_results = qdrant.search(
-        collection_name=collection_name,
-        query_vector=query_vector,
+    response = qdrant.query_points(
+        collection_name=collection,
+        query=query_vector,
         query_filter=models.Filter(
             must=[
-                models.FieldCondition(
-                    key="session_id",
-                    match=models.MatchValue(value=session_id)
-                )
+                models.FieldCondition(key="tenant_id", match=models.MatchValue(value=tenant_id)),
+                models.FieldCondition(key="user_id", match=models.MatchValue(value=user_id)),
+                models.FieldCondition(key="superseded", match=models.MatchValue(value=False)),
             ]
         ),
-        limit=limit
+        score_threshold=min_score,
+        limit=limit * 2,  # 時間減衰リランク用に少し多めに取得
+        with_payload=True,
     )
-    
-    memories = [hit.payload for hit in search_results]
-    print(f"Retrieved {len(memories)} relevant semantic memory records from Qdrant.")
-    return memories
+
+    now = time.time()
+    ranked = []
+    for pt in response.points:
+        payload = pt.payload or {}
+        age_days = max(0.0, (now - float(payload.get("created_at", now))) / 86400.0)
+        # 緩やかな指数減衰（半減期約60日）で最近の意思決定を優先
+        decay = math.exp(-age_days / 86.5)
+        importance = float(payload.get("importance", 1.0)) / 5.0
+        blended = 0.75 * pt.score + 0.15 * decay + 0.10 * importance
+        ranked.append((blended, payload))
+
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [payload for _, payload in ranked[:limit]]
 ```
 
-上記のPythonコードは、メタデータフィルターを適用しながら、Qdrantにセマンティックメモリレコードをクエリする方法を示しています。`session_id`または`user_id`でフィルタリングすることで、取得されたメモリがアクティブなユーザーコンテキストに厳密に属することを保証し、マルチテナントデータ漏洩を防ぎます。
+コレクション初期化時に `tenant_id` と `user_id` へ `KEYWORD` ペイロードインデックスを作成してください。インデックスなしだとデータ増加に伴いフィルタ付きHNSW検索がフルスキャン化して急激に遅くなります。
 
-埋め込みモデルの選択は、メモリ検索の精度と遅延に直接影響します。`all-MiniLM-L6-v2`や`text-embedding-3-small`のような軽量で高性能な埋め込みモデルを使用すると、コンパクトなベクトル表現を迅速に生成し、クエリのプリフィルオーバーヘッドを最小限に抑えます。埋め込みを非同期で生成することで、バックグラウンドのインデックス作成タスクがアクティブなエージェントの実行ターンをブロックしないようにします。
+## 3. 事実を落とさないローリング要約圧縮
 
-最近性重み付けは、ベクトル距離スコアと時間的減衰関数を組み合わせて、古いレコードよりも最近形成されたメモリを優先します。類似性スコアリング中に指数関数的減衰式を適用することで、メモリ内に矛盾する事実が存在する場合に、最近のユーザー指示が優先されるようにします。
-
-ハイブリッド検索戦略は、密なベクトル類似性検索とBM25のような疎な語彙検索アルゴリズムを融合させます。ベクトル検索とキーワードマッチングを組み合わせることで、特定の技術的識別子、コード変数名、または数値エラーコードを検索する際の検索精度が向上します。
-
-マルチベクトルドキュメント表現は、長い履歴トランスクリプトを、単一の親ノードにリンクされた小さな重複するチャンクベクトルに分割します。類似性検索を実行する際、任意の子チャンクが一致すると、完全な親コンテキストブロックが表面化され、拡張されたマルチターン交換全体でのパッセージ検索の精度が向上します。
-
-## 階層型コンテキスト要約はどのようにメモリウィンドウの肥大化を防ぐのか？
-
-階層型コンテキスト要約は、古い対話ターンを構造化された要約ノードに圧縮し、重要なユーザーエンティティとタスク目標を保持することで、メモリウィンドウの肥大化を防ぎます。対話履歴が増加すると、アクティブメモリに完全な会話トランスクリプトを保持することは、貴重なコンテキストウィンドウスペースを消費します。要約モジュールは、短期バッファがトークンしきい値に達したときに、生のやり取りを高密度なバックグラウンドナラティブに凝縮するバックグラウンドタスクを実行します。
+`recent_turns` がトークン上限（例: 4,000トークンまたは12ターン）を超えたら、**古いターンだけ**を `rolling_summary` へ畳み込み、直近4〜6ターンは原文のまま残してコード片や変数名を保持します。
 
 ![Hierarchical Memory Compression](/static/images/ai-agent-memory-architectures-vector-stores-summarization.jpg)
 
-増分要約モデルは、既存の要約テキストを最初から再要約するのではなく、継続的に更新します。新しい会話ターンがワーキングメモリバッファをオーバーフローすると、要約器は最も古いターンを既存の要約文字列にマージし、メモリ圧縮のオーバーヘッドを最小限に抑えます。
-
 ```python
-# Script demonstrating incremental context summarization logic
-def update_agent_summary(existing_summary: str, old_dialogue_turns: list[dict], llm_client) -> str:
-    turns_text = "\n".join([f"{t['role']}: {t['content']}" for t in old_dialogue_turns])
-    
-    prompt = (
-        "Summarize the new dialogue turns and merge them with existing summary:\n"
-        f"{existing_summary}\n\n"
-        f"New Turns:\n{turns_text}"
+import anthropic
+
+def compact_working_memory(
+    state: WorkingSessionState,
+    keep_recent: int = 6,
+) -> WorkingSessionState:
+    if len(state.recent_turns) <= keep_recent:
+        return state
+
+    evicted = state.recent_turns[:-keep_recent]
+    kept = state.recent_turns[-keep_recent:]
+    transcript = "\n".join(f"{t['role']}: {t['content']}" for t in evicted)
+
+    client = anthropic.Anthropic()
+    response = client.messages.create(
+        model="claude-haiku-4-5",
+        max_tokens=400,
+        system=(
+            "Update the running session summary using the evicted dialogue turns. "
+            "Preserve concrete decisions, file paths, error codes, and unresolved tasks. "
+            "Drop greetings and redundant retries. Keep under 200 words."
+        ),
+        messages=[{
+            "role": "user",
+            "content": f"Existing summary:\n{state.rolling_summary or '(empty)'}\n\nEvicted turns:\n{transcript}",
+        }],
     )
 
-    # Call LLM to produce updated summary representation
-    response = llm_client.messages.create(
-        model="claude-3-5-haiku-20241022",
-        max_tokens=300,
-        messages=[{"role": "user", "content": prompt}]
-    )
-    updated_summary = response.content[0].text
-    print("Updated incremental conversation summary successfully.")
-    return updated_summary
+    return state.model_copy(update={
+        "recent_turns": kept,
+        "rolling_summary": response.content[0].text.strip(),
+    })
 ```
 
-上記のPython関数は、Claude 3.5 Haikuのような高速で低コストのモデルが、増分コンテキスト更新を生成する方法を示しています。バックグラウンドメモリ統合に高速モデルを使用することで、コアセッションステートを維持しながら、運用コストを最小限に抑えます。
+要約処理はユーザー応答をブロックせず、返答後のバックグラウンドジョブとして非同期実行します。
 
-エンティティ抽出は、ユーザー設定、技術的制約、プロジェクト名などのキーバリューの事実を構造化されたJSONメモリマップに分離することで、要約を補完します。ナラティブ要約とともに明示的なエンティティマップを保存することで、重要な技術的パラメータがテキスト圧縮中に失われるのを防ぎます。
+## 4. 同時書き込みに安全なRedisセッション永続化
 
-Tree-of-Thoughtメモリ組織は、複雑な多段階推論ステップを階層的な意思決定ツリーに構造化します。エージェントが複雑な多段階タスクを解決する際、意思決定ノードを階層ツリーとして保存することで、現在の実行ブランチが失敗した場合に、エージェントが以前のチェックポイントに遡ることができます。
-
-トークンカウントユーティリティは、すべてのモデル生成ターンの前にワーキングメモリの量を監視します。コンテキスト使用率が70%に達したときに要約ルーチンを自動的にトリガーすることで、アクティブなプロンプトがハードコンテキスト制限を超えることがないようにします。
-
-再帰的要約クラスタリングは、別々のユーザーセッションにわたる関連する会話トピックを、より高レベルのドメイン知識ツリーにグループ化します。エージェントが複数のプロジェクトフェーズにわたってユーザーと対話する場合、再帰的クラスタリングは長期的なユーザー運用プロファイルを自然に合成します。
-
-## Redisを使用してマルチターンセッション間でエージェントの状態を永続化する方法
-
-Redisを使用してマルチターンセッション間でエージェントの状態を永続化するには、キーバリュー構造、ハッシュ、およびJSONモジュールを利用して、ワーキングメモリバッファと実行グラフのチェックポイントを保存します。Redisは、ミリ秒未満の読み書き遅延と組み込みのキー有効期限ポリシーを提供するため、分散APIワーカー全体でアクティブなセッション状態を管理するための理想的なストレージ層です。
+単一リクエストならRedisへのJSON保存は単純ですが、実際のUIでは連打・並列ツールコールバック・裏の要約ジョブが同じ `session_id` を同時に更新します。楽観的ロック（`WATCH` / `MULTI`）を入れないと、2つのワーカーが同じJSONを読んで片方のターンを黙って上書きします。
 
 ![Stateful Agent Session Storage](/static/images/ai-agent-memory-architectures-vector-stores-state-persistence.jpg)
 
-エージェントインスタンスがリクエストを処理するとき、クライアントの`session_id`を使用してRedisからアクティブなセッション状態をロードします。ツール呼び出しを実行し、応答を生成した後、更新された状態は明示的なTime-to-Live（TTL）有効期限ウィンドウとともにRedisにシリアル化されて戻されます。
-
 ```python
-# Script demonstrating Redis agent state persistence and retrieval
 import redis
-import json
 
-class RedisMemoryManager:
-    def __init__(self, host: str = "localhost", port: int = 6379, db: int = 0):
-        self.r = redis.Redis(host=host, port=port, db=db, decode_responses=True)
-    
-    def save_session_state(self, session_id: str, state_data: dict, ttl_seconds: int = 86400):
-        key = f"agent:session:{session_id}"
-        # Persist state payload as JSON string with TTL expiration
-        self.r.setex(key, ttl_seconds, json.dumps(state_data))
-        print(f"Saved session state for ID {session_id} with TTL {ttl_seconds}s")
-        
-    def load_session_state(self, session_id: str) -> dict:
-        key = f"agent:session:{session_id}"
-        raw_data = self.r.get(key)
-        if raw_data:
-            return json.loads(raw_data)
-        return {"session_id": session_id, "short_term_buffer": [], "summary_context": ""}
+class RedisSessionStore:
+    def __init__(self, url: str = "redis://localhost:6379/0"):
+        self.r = redis.from_url(url, decode_responses=True)
+
+    def _key(self, tenant_id: str, session_id: str) -> str:
+        return f"agent:mem:{tenant_id}:{session_id}"
+
+    def load(self, tenant_id: str, session_id: str) -> WorkingSessionState:
+        raw = self.r.get(self._key(tenant_id, session_id))
+        if raw:
+            return WorkingSessionState.model_validate_json(raw)
+        return WorkingSessionState(session_id=session_id, tenant_id=tenant_id)
+
+    def append_turn(
+        self,
+        tenant_id: str,
+        session_id: str,
+        role: str,
+        content: str,
+        ttl_seconds: int = 86400,
+    ) -> WorkingSessionState:
+        key = self._key(tenant_id, session_id)
+        for _ in range(5):
+            try:
+                with self.r.pipeline() as pipe:
+                    pipe.watch(key)
+                    raw = pipe.get(key)
+                    state = (
+                        WorkingSessionState.model_validate_json(raw)
+                        if raw
+                        else WorkingSessionState(session_id=session_id, tenant_id=tenant_id)
+                    )
+                    state.recent_turns.append({"role": role, "content": content})
+                    pipe.multi()
+                    pipe.setex(key, ttl_seconds, state.model_dump_json())
+                    pipe.execute()
+                    return state
+            except redis.WatchError:
+                continue
+        raise RuntimeError(f"Concurrent update conflict on {key}")
 ```
 
-上記のPythonクラスは、RedisがJSONシリアル化を使用してセッション状態をきれいに管理する方法を示しています。明示的なTTL値を設定することで、非アクティブなセッション状態が自動的に期限切れになり、手動でのクリーンアップジョブを必要とせずにメモリを解放します。
+## 5. 重複排除・矛盾解決・期限切れメモリの削除
 
-Redis Pub/Sub機能は、マルチエージェントマイクロサービスアーキテクチャにおける分散ワーカーノード間でのリアルタイムの状態同期を可能にします。あるエージェントノードが共有チームメモリを更新すると、pub/subチャネルはピアエージェントに即座に通知し、並列実行ブランチ全体で一貫した状態を保証します。
-
-Redis WATCHおよびMULTI/EXECコマンドを使用したトランザクション分離は、同時ユーザーリクエストが同じセッション状態に同時にヒットする際の競合状態を防ぎます。アトミックな状態更新により、同時ツール呼び出しが並列対話ターンを上書きすることなく、メモリをきれいに追記することが保証されます。
-
-Redisメモリダンプを永続ディスクストレージにスナップショットすることで、予期しないサーバー再起動に対する耐障害性が保証されます。RDBおよびAOF永続化オプションを構成することで、ハードウェアメンテナンスサイクル中にメモリが失われることがなくなります。
-
-Redis内部での頻繁にクエリされるベクトルペイロードのインメモリキャッシュは、繰り返されるセマンティック検索を高速化します。Qdrantがアクティブなユーザーセッションのメモリペイロードを検索するとき、それらのペイロード文字列をRedisキーバリューペアに保存することで、連続する対話ターンでのベクトルデータベースクエリをバイパスします。
-
-## メモリ削除ポリシーは時間の経過とともに検索品質をどのように維持するのか？
-
-メモリ削除ポリシーは、古くなった、矛盾する、または重要度の低いメモリレコードを永続的なベクトルデータベースおよびメモリストアから削除することで、時間の経過とともに検索品質を維持します。アクティブな削除メカニズムがないと、長期ベクトルストアは古くなった情報を蓄積し、セマンティック検索の精度を低下させます。構造化された削除パイプラインを実装することで、ベクトルストアが正確で価値の高いコンテキストのみを含むようにします。
+ベクターメモリはデータ量よりも**事実の矛盾**で急速に劣化します。3月に「Vercelにデプロイしている」と言い、7月に「Cloud Runへ移行した」と発言した場合、書き込み時に処理しなければ両方とも「デプロイ先は？」にヒットしてしまいます。
 
 ![Memory Retention & Eviction Policy](/static/images/ai-agent-memory-architectures-vector-stores-eviction-policy.jpg)
 
-重要度スコアリングアルゴリズムは、情報密度、ユーザー感情、および明示的なシステムルールに基づいて、受信メモリに重み値を割り当てます。一時的な挨拶やカジュアルなフィラー文など、重要度の低いメモリは、長期ベクトルストレージを完全にバイパスします。
+Qdrantへ新しい長期記憶を書き込む前の3ステップ:
+1. **ほぼ重複の統合（コサイン類似度 > 0.92）:** 新規追加せず既存ポイントの `created_at` を更新して `importance` を引き上げます。
+2. **矛盾する古い事実の無効化（同種 `fact` で類似度 0.80 - 0.92）:** 軽量分類器で `contradicts` / `updates` / `unrelated` を判定し、更新なら古いポイントに `qdrant.set_payload(..., payload={"superseded": True})` を立てて検索対象から外します。
+3. **低重要度・期限切れポイントの夜間削除:** Qdrantのレンジフィルタで直接削除します。
 
 ```python
-# Script implementing memory pruning and eviction logic
-def prune_stale_memories(memory_entries: list[dict], max_age_days: int = 30) -> list[dict]:
-    current_time = time.time()
-    cutoff_time = current_time - (max_age_days * 86400)
-    
-    retained_memories = []
-    for entry in memory_entries:
-        # Retain memory if it is recent or carries high importance score
-        if entry["timestamp"] > cutoff_time or entry.get("importance_score", 0) > 4.0:
-            retained_memories.append(entry)
-            
-    print(f"Pruned {len(memory_entries) - len(retained_memories)} stale memory entries.")
-    return retained_memories
+import time
+from qdrant_client import QdrantClient
+from qdrant_client.http import models
+
+def prune_expired_memories(
+    qdrant: QdrantClient,
+    collection: str,
+    max_age_days: int = 60,
+    min_keep_importance: float = 4.0,
+) -> None:
+    cutoff = time.time() - (max_age_days * 86400)
+    qdrant.delete(
+        collection_name=collection,
+        points_selector=models.FilterSelector(
+            filter=models.Filter(
+                must=[
+                    models.FieldCondition(key="created_at", range=models.Range(lt=cutoff)),
+                    models.FieldCondition(key="importance", range=models.Range(lt=min_keep_importance)),
+                ]
+            )
+        ),
+    )
 ```
 
-上記のPythonコードは、単純な時間ベースおよび重要度ベースのメモリ削除ロジックを示しています。年齢に関係なく重要度の高いレコードを保持することで、コアユーザーの事実が永続的に利用可能であり続ける一方で、日常的なやり取りは自然に期限切れになります。
+## 知識を確認する（インタラクティブクイズ）
 
-競合解決モジュールは、異なるメモリエントリーに保存されている矛盾する事実を検出し、不一致を自動的に解決します。ユーザーが設定を更新すると、メモリマネージャーは古い競合するベクトルを識別し、それらを置き換えられたものとしてマークすることで、検索器が古くなった情報を返すのを防ぎます。
+<Quiz questions={
+  [
+    {
+      "question": "数日間にわたるコーディングエージェントで、全会話履歴とツール出力をそのままLLMのコンテキストウィンドウへ追記し続けた場合、本番で最初に起きる問題はどれですか？",
+      "options": [
+        "長い履歴によってLLMの重みが恒久的に書き換わる。",
+        "ターンごとにトークンコストとレイテンシが急増し、古いツール出力が注意を分散させて回答品質が落ちる。",
+        "Redisが10 KBを超えるプロンプトのキャッシュを拒否する。",
+        "Qdrantが10ターン以上の会話をインデックスできない。"
+      ],
+      "correctAnswer": 1,
+      "explanation": "無制限に履歴を再送すると課金とTTFTが急上昇し、古いログに埋もれて現在の指示の追従精度も落ちます。"
+    },
+    {
+      "question": "進行中の会話ターンをRedisに、セッション横断の長期記憶をQdrantに分ける主な理由はどれですか？",
+      "options": [
+        "Qdrantはテキストペイロードを保存できないため。",
+        "Redisはホットなセッション状態に対して1ms未満のキーアクセスとTTLを提供し、Qdrantはテナントフィルタ付きのセマンティック検索を過去履歴横断で行えるため。",
+        "Redisの方がQdrantより高速にテキストを埋め込みベクトル化できるため。",
+        "Qdrantはシングルテナント構成でしか使えないため。"
+      ],
+      "correctAnswer": 1,
+      "explanation": "進行中ターンには順序保証・アトミック更新可能なKVストア（Redis）、セッション横断想起にはメタデータフィルタ付き近似最近傍検索（Qdrant）がそれぞれ適しています。"
+    }
+  ]
+} />
 
-重複排除パイプラインは、新しいメモリ候補と既存のベクトルレコードの間のコサイン類似度を挿入前に計算します。新しいメモリエントリーが既存の保存されたベクトルと95%の類似度を共有する場合、システムは重複するベクトルを挿入するのではなく、既存のレコードのタイムスタンプを更新します。
+## よくある質問
 
-バッチ統合バックグラウンドジョブは、非アクティブなセッションログを定期的に処理し、複数のきめ細かいメモリエントリーをコンパクトな概念要約に変換します。継続的なバックグラウンド統合により、長期ベクトルインデックスはスリムで応答性の高い状態に保たれます。
+### Qdrantを別立てせず `pgvector` だけでも足りますか？
+すでにPostgreSQLを運用しておりベクトル数が数百万件未満なら、`pgvector`（HNSWインデックス＋通常の `WHERE tenant_id = $1`）の方が運用が単純でユーザーテーブルとの整合性も保ちやすいです。高QPSでのフィルタ付き検索や専用スケーリング、量子化が必要になってからQdrantへ切り出しても遅くありません。
 
-## AIエージェントメモリシステムに関する最も一般的な質問は何ですか？
+### エージェントメモリの効果はどう評価すべきですか？
+30〜50件の複数セッション再生テストを用意し、想起メモリの **precision@k**（無関係な記憶が混ざっていないか）と **古い事実の引用率**（上書き済みの設定を答えていないか）の2指標を追跡します。precisionが70%を下回るなら、記憶を増やす前に `score_threshold` を引き上げてください。
 
-### AIエージェントアーキテクチャにおいて、短期記憶と長期記憶はどのように異なりますか？
-
-短期記憶は、最近の対話ターンとワーキングコンテキストを、即座のターン実行のためにRedisのような低遅延キャッシュに保存します。長期記憶は、異なるセッション間でのセマンティック類似性検索のために、履歴的事実をQdrantのようなベクトルデータベースに埋め込みます。
-
-### エンタープライズAIエージェントメモリに最適なベクトルデータベースは何ですか？
-
-Qdrant、Redis、Milvus、Pineconeは、エンタープライズエージェントメモリのトップチョイスです。QdrantとRedisは、高速なベクトル類似性検索と詳細なメタデータフィルタリング、低遅延ペイロード更新を組み合わせる点で優れています。
-
-### エージェントが長い多段階タスクを実行する際に、コンテキストウィンドウのオーバーフローをどのように防ぎますか？
-
-コンテキストウィンドウのオーバーフローは、スライディングウィンドウターンバッファ、バックグラウンド階層型要約、およびベクトルストア検索を使用して防ぎます。古い対話ターンを要約することで、アクティブなプロンプトサイズをモデルのコンテキスト制限内に十分に保ちます。
-
-### AIエージェントメモリは、チーム環境で複数のユーザー間で安全に共有できますか？
-
-はい、ベクトルストアクエリ内のロールベースのメタデータアクセスフィルターを使用してメモリを共有できます。テナントまたはワークスペースIDで検索リクエストをフィルタリングすることで、不正なクロスユーザーメモリ漏洩を防ぎます。
-
-### 本番環境のAIエージェントでメモリ検索品質をどのように測定しますか？
-
-メモリ検索品質は、Ragasのようなツールを使用して、キュレーションされたテストクエリベンチマークに対して評価された、Kでの再現率、平均逆順位、回答関連性スコアなどのメトリックを使用して測定されます。
-
-### AIエージェントの状態永続化におけるRedisの役割は何ですか？
-
-Redisは、アクティブなワーキングメモリバッファ、実行グラフのチェックポイント、およびセッションメタデータをミリ秒未満のアクセス遅延で保存する高速な状態永続化層として機能します。
-
-## エンタープライズAIエージェントのメモリサブシステムをどのように設計すべきか？
-
-エンタープライズAIエージェントのメモリサブシステムは、短期ワーキングステートと長期セマンティックストレージを分離し、メタデータフィルタリングを強制し、自動化されたメモリ統合パイプラインを実装することで設計すべきです。モジュール式のメモリアーキテクチャを構築することで、開発者はコアエージェント推論ロジックをリファクタリングすることなく、ストレージバックエンド、埋め込みモデル、および削除ルールを独立して調整できます。
-
-メモリパイプライン全体に包括的なテレメトリを展開することで、検索遅延、ベクトル類似性スコア、およびキャッシュヒット率をリアルタイムで追跡できます。これらの運用メトリックを監視することで、ベクトルコレクションが増加してもメモリ検索が正確で高性能であり続けることを保証します。
-
-グラウンドトゥルース評価データセットに対する自動回帰テストは、埋め込みモデルまたは要約プロンプトへの変更がエージェントの想起品質を低下させないことを保証します。厳格なテストスイートを維持することで、ソフトウェア更新全体で信頼性の高いメモリパフォーマンスを保証します。
-
-低遅延のRedisセッションキャッシュ、Qdrantベクトル検索、およびバックグラウンドコンテキスト要約を統合することで、本番環境のAIエージェント向けに回復力があり、スケーラブルなメモリアーキテクチャを構築できます。この多層設計により、自律型エージェントは長期的なコンテキストを維持しながら、エンタープライズワークフロー全体で高速かつ正確な応答を提供できます。
-
-水平方向のエージェントスケーリングクラスター全体で分散メモリの一貫性を管理することは、複数のワーカーインスタンスが共有セッション状態を同時に変更する際に同期の課題を引き起こします。Redis内部で分散ロックプリミティブを使用することで、メモリ状態の変更中の競合状態を防ぎます。エージェントインスタンスがメモリ統合を開始するとき、短命の分散ロックを取得することで、並列ワーカータスクが進行中のコンテキスト更新を上書きしないようにします。
+### ユーザーの全メッセージを長期ベクターメモリに保存すべきですか？
+いいえ。「了解」「もう一度試して」といった発話まで埋め込むとノイズだらけになります。セッション終了時（またはNターンごと）に抽出パスを走らせ、永続的な事実・ユーザー設定・確定した意思決定だけを選んで保存します。
 
 ## こちらもおすすめ
 
@@ -283,34 +308,3 @@ Redisは、アクティブなワーキングメモリバッファ、実行グラ
 - [ソフトウェアエンジニアリングにおけるAIエージェント：実際に機能するアーキテクチャパターン](/ja/blog/future-of-ai-agents)
 - [グリーンソフトウェアエンジニアリング: 2026年のAIワークロードにおけるエネルギー効率の最適化](/ja/blog/green-software-engineering-ai-workloads)
 - [Rustで自律型AIエージェントを構築する](/ja/blog/rust-autonomous-ai-agents)
-
-
-## 知識を確認する（インタラクティブクイズ）
-
-<Quiz questions={
-  [
-    {
-      "question": "ある開発者が、数日間にわたってユーザーを支援し、過去の好みや進行中のタスクを記憶するAIエージェントを構築しています。彼らは当初、会話履歴をLLMのコンテキストウィンドウに継続的に追加することで、すべてのメモリを管理しようとしました。このアプローチが、長期実行エージェントにとって最も重大な本番レベルの欠点は何ですか？",
-      "options": [
-        "コンテキストの過負荷により、LLMが最終的に「hallucinate」する頻度が高まる。",
-        "コンテキストウィンドウが大きくなるにつれて、エージェントの動作が徐々に遅くなり、コストも高くなる。",
-        "LLMの内部重みが広範なコンテキストによって永続的に変更され、偏った応答につながる。",
-        "LLMサービスが再起動したり、障害が発生したりすると、エージェントはすべてのメモリを失う。"
-      ],
-      "correctAnswer": 1,
-      "explanation": "、「LLMの固定コンテキストに依存すると、莫大なAPI料金、遅い応答時間、そしてエージェントが何をすべきだったかを単に忘れてしまう避けられない瞬間につながる」と明示されています。hallucinationは発生する可能性がありますが、コンテキストの増加に関して強調されている主な本番レベルの懸念は、コストとレイテンシです。LLMの重みはコンテキストによって変更されません。LLMはステートレスですが、説明されている核心的な問題は、サービス再起動だけでなく、コンテキストウィンドウの増加によるパフォーマンスとコストの劣化です。"
-    },
-    {
-      "question": "あるエンジニアリングチームが、AIエージェント向けの多層メモリアーキテクチャを設計しています。彼らは、最近のアクティブな対話ターンと即時のタスク状態を保存するために、RedisとQdrantのようなベクトルデータベースのどちらを使用するかを議論しています。この特定のユースケースに最も適した選択肢とその理由は何ですか？",
-      "options": [
-        "Qdrant。そのセマンティック検索機能は、最近の対話のニュアンスを理解するために不可欠だから。",
-        "Redis。その低レイテンシのキーバリューストアは、短期的なアクティブデータへの高速アクセスに理想的だから。",
-        "Qdrant。すべてのエージェントメモリに対して、より優れた長期的な永続性とスケーラビリティを提供するから。",
-        "Redis。短期メモリのために、Qdrantよりも効率的にベクトル埋め込みを保存できるから。"
-      ],
-      "correctAnswer": 1,
-      "explanation": "、「短期ワーキングメモリは、即時の対話ターンとアクティブなタスク状態をRedisのような低レイテンシのキーバリューキャッシュに保存する。これは、Redisが頻繁にアクセスされる一時的なデータを処理する速度のために優先されることを示しています。Qdrantは長期的なセマンティックメモリ用であり、即時の対話用ではありません。Qdrantは永続性とスケーラビリティを提供しますが、アクティブな対話ターンに必要な低レイテンシで正確なマッチングの取得には最適ではありません。Redisは、Qdrantのような専用のベクトルデータベースよりも効率的にベクトル埋め込みを保存するようには設計されていません。"
-    }
-  ]
-} />
-

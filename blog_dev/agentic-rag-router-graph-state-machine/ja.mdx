@@ -2,413 +2,355 @@
 title: "ステートフルなAgentic RAG: グラフステートマシン、自己修正ループ、フォールバックルーティング"
 images: ['/static/images/agentic-rag-router-graph-state-machine.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "rag", "agents", "python", "architecture"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
-programmingLanguage: "TypeScript"
-summary: "ステートフルなAgentic RAGについて、グラフステートマシン、自己修正ループ、フォールバックルーティングを、本番環境レベルのアーキテクチャとコード例で網羅的に解説するガイドです。"
+programmingLanguage: "Python"
+summary: "LangGraphによる本番ステートフルAgentic RAG設計: TypedDictレデューサー、構造化出力グレーディング、上限付きクエリ書き換えループ、PostgresSaverチェックポイント。"
 ---
 
-このガイドでは、グラフステートマシンを活用した、回復力のあるステートフルなAgentic RAGシステムの構築について詳しく説明します。ここでは、素朴な単一ショットの検索パイプラインと、動的なマルチホップルーティング、クエリ分解、反復評価を対比させます。コアとなる実装は、LLMグレーダーでドキュメントの関連性を検証し、ハルシネーション時にウェブ検索フォールバックをトリガーし、PostgresとLangGraphを使用して会話状態のチェックポイントを維持する自己修正型検索ノードを特徴としています。
+単発RAG（質問を埋め込み -> 上位k件取得 -> プロンプト投入）は、整ったドキュメントに対する単純な検索ではうまく動きます。しかし「さっき話した料金プランはどうだった？」のような曖昧な追質問、インデックス表現とズレた言い回し、あるいは社内ドキュメントにそもそも載っていない質問が来た瞬間に崩れます。
+
+LangGraphでRAGを**ステートフルなグラフ**にすれば、クエリ書き換え・取得チャンクの関連性チェック・Web検索フォールバックまたは明示的な回答拒否・Postgresへのスレッド永続化を制御できます。代償はレイテンシとコストです。LLMゲートを1枚挟むたびに300〜800 ms増えるため、構造化出力・小型グレーダーモデル・厳密なリトライ上限が不可欠になります。
 
 <AudioPlayer src="/static/audio/agentic-rag-router-graph-state-machine-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
+## Agentic RAGが本当に必要な場面（不要な場面）
 
-## 素朴なRAGの限界
+5ノードのステートマシンを組む前に、まず検索層を見直してください。**ハイブリッド検索（BM25 + 密ベクトル）とクロスエンコーダーのリランカー**を入れるだけで、追加LLM呼び出しゼロ・150 ms未満で単発RAGの失敗の約7割は解決します。
 
-従来のRAG実装は、しばしば単純なパターンに従います。
-1. ユーザーのクエリを受信する。
-2. クエリを埋め込む。
-3. ベクターストアから上位k個のドキュメントを検索する。
-4. ドキュメントをクエリと連結する。
-5. LLMを使用して応答を生成する。
+ステートフルグラフへ進むべきなのは、次のいずれかに当てはまるときです。
+- **マルチターン会話**で、直前の文脈を踏まえて検索前にクエリを独立文へ書き換える必要がある。
+- **複数の検索ソース**（社内ドキュメント、SQL/APIツール、Webフォールバック）を質問ごとに動的に切り替える必要がある。
+- **ハルシネーションの許容度が低く**、根拠のない回答を出すくらいなら+600 msかけてでもチャンクを検証し、必要なら回答拒否したい。
 
-このアプローチは脆いです。以下のことを前提としています。
-*   初期クエリは検索に完全に適している。
-*   ベクターストアには必要な情報がすべて含まれている。
-*   検索されたドキュメントは常に適切で十分である。
-*   情報が不足しているか、関連性がない場合でもLLMはハルシネーションを起こさない。
+## 1. Reducerを使った不変なグラフ状態定義
 
-現実世界のシナリオでは、これらの前提は成り立ちません。複雑なクエリには分解が必要です。情報が不足している場合は、外部ツールの使用が必要になります。関連性のないドキュメントは、質の悪い応答やハルシネーションにつながります。ステートフルなAgentic RAGは、動的な制御フロー、反復的な洗練、明示的な自己修正メカニズムを導入することで、これらの欠点を解決します。
-
-## アーキテクチャの概要：グラフステートマシン
-
-私たちのアーキテクチャは、LangGraphを使用して実装されたグラフステートマシンを中心に構築されています。グラフ内の各ノードは、個別の処理ステップまたは決定ポイントを表します。状態はノード間で明示的に渡され、複雑な多ターン対話と反復的な洗練を可能にします。
-
-主要なコンポーネントは次のとおりです。
-*   **状態定義**: 会話および処理状態を定義するPydanticモデル。
-*   **ルーターノード**: 現在のクエリと状態に基づいて次のアクションを決定します（例：直接検索、クエリ分解、ウェブ検索）。
-*   **検索ノード**: ベクターストアのルックアップを実行します。
-*   **LLMグレーダーノード**: 検索されたドキュメントとクエリの関連性を評価します。
-*   **ウェブ検索ノード**: フォールバックとして外部ウェブ検索を実行します。
-*   **応答生成ノード**: 最終的な回答を合成します。
-*   **状態永続化**: グラフ状態のチェックポイントをPostgresに保存し、長時間の会話と回復を可能にします。
+LangGraphでよくあるバグは、ノード内でPydanticオブジェクトを破壊的に書き換える（`state.documents.append(...)`）ことです。ノードからは**部分更新の `dict`** を返し、マージはReducerに任せるのが正しい設計です。
 
 ```python
 # rag_graph/state.py
-from typing import List, Optional, Literal
+from typing import Annotated, Literal, TypedDict
 from langchain_core.documents import Document
-from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
-from langgraph.graph import StateGraph, END
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
-class AgentState(BaseModel):
-    """
-    Represents the state of our RAG agent.
-    This state is passed between nodes in the graph.
-    """
-    query: str = Field(description="The original user query.")
-    chat_history: List[BaseMessage] = Field(default_factory=list, description="Full chat history.")
-    documents: List[Document] = Field(default_factory=list, description="Retrieved documents.")
-    generation: Optional[str] = Field(None, description="Generated LLM response.")
-    retrieval_attempts: int = Field(0, description="Number of retrieval attempts.")
-    web_search_performed: bool = Field(False, description="Flag indicating if web search was performed.")
-    # Add a field to track the current decision path for debugging/logging
-    current_path: List[str] = Field(default_factory=list, description="Path taken through the graph.")
+class RAGState(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    query: str
+    search_query: str
+    documents: list[Document]
+    generation: str
+    retries: int
+    web_searched: bool
+    trace: list[str]
 
-    class Config:
-        arbitrary_types_allowed = True # Allow BaseMessage
+# "yes"/"no"の部分一致パースを避けるための構造化出力スキーマ
+class RouteDecision(BaseModel):
+    destination: Literal["retrieve", "web_search", "direct"] = Field(
+        description="Use 'retrieve' for internal product/engineering docs, 'web_search' for live external info, 'direct' for greetings or pure conversation."
+    )
+
+class RelevanceGrade(BaseModel):
+    relevant: bool = Field(description="True only if the chunk directly helps answer the question.")
+
+class GroundednessGrade(BaseModel):
+    grounded: bool = Field(description="True only if every factual claim in the answer is supported by the provided context.")
 ```
 
-## コアコンポーネントと自己修正ループ
+`.with_structured_output(...)` を使えば、「No, yes-or-no is ambiguous」のような応答を `if "yes" in response.lower()` が誤判定するバグを完全に防げます。
 
-### 1. クエリールーター
+## 2. 小型グレーダーと並列バッチによるノード実装
 
-ルーターは動的な動作のエントリーポイントです。ユーザーのクエリを分析し、最初のアクションを決定します。これには以下が含まれます。
-*   **直接検索**: クエリが単純で、内部知識ベースでカバーされている可能性が高い場合。
-*   **クエリ分解**: 複雑な複数部分の質問の場合、それらをサブクエリに分解します。（簡潔にするため、この例では完全に実装されていませんが、一般的な拡張機能です）。
-*   **ウェブ検索**: クエリが明らかに内部知識ベースの範囲外である場合（例：「ロンドンの天気は？」）。
+役割ごとにモデルを分けます。ルーティングと関連性判定は高速・安価なモデル（`gpt-4o-mini` や `claude-haiku-4-5`）に任せ、上位モデルは最終回答生成にだけ使います。
 
 ```python
 # rag_graph/nodes.py
+from langchain_core.documents import Document
+from langchain_core.messages import AIMessage
 from langchain_core.prompts import ChatPromptTemplate
-from langchain_core.runnables import RunnablePassthrough
 from langchain_openai import ChatOpenAI
-from langchain_community.vectorstores import FAISS
-from langchain_openai import OpenAIEmbeddings
-from langchain_community.tools import DuckDuckGoSearchRun
-from langchain_core.output_parsers import StrOutputParser
-from typing import List, Dict, Any
+from rag_graph.state import GroundednessGrade, RAGState, RelevanceGrade, RouteDecision
 
-# Assume these are initialized globally or passed in
-# For production, use environment variables for API keys and proper vector store setup
-llm = ChatOpenAI(model="gpt-4o", temperature=0)
-embeddings = OpenAIEmbeddings()
-vectorstore = FAISS.from_texts(["LangGraph is a library for building stateful, multi-actor applications with LLMs.",
-                                "RAG stands for Retrieval Augmented Generation.",
-                                "Self-correction in RAG improves accuracy.",
-                                "Postgres can be used for state persistence."], embeddings)
-retriever = vectorstore.as_retriever()
-web_search_tool = DuckDuckGoSearchRun()
+grader_llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
+generator_llm = ChatOpenAI(model="gpt-4o", temperature=0)
 
-# --- Prompts ---
-ROUTER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are a smart routing agent. Your goal is to determine the best next step for a user query."),
-    ("human", """Given the user query and chat history, decide whether to:
-    1. 'retrieve': Perform a standard RAG retrieval from our internal knowledge base.
-    2. 'web_search': Perform a web search for external information.
-    3. 'generate': Directly generate a response if the query is simple and doesn't require retrieval or search.
+router_chain = (
+    ChatPromptTemplate.from_messages([
+        ("system", "Classify the user's request into retrieve, web_search, or direct."),
+        ("human", "Recent history: {history}\nQuestion: {query}"),
+    ])
+    | grader_llm.with_structured_output(RouteDecision)
+)
 
-    Respond with only one of the keywords: 'retrieve', 'web_search', 'generate'.
+relevance_chain = (
+    ChatPromptTemplate.from_messages([
+        ("system", "Grade whether the retrieved chunk is relevant to answering the question."),
+        ("human", "Question: {query}\n\nChunk:\n{chunk}"),
+    ])
+    | grader_llm.with_structured_output(RelevanceGrade)
+)
 
-    Chat History: {chat_history}
-    User Query: {query}
-    """)
-])
+rewrite_chain = ChatPromptTemplate.from_messages([
+    ("system", "Rewrite the user's question into a standalone keyword-rich search query using conversation history. Output only the query."),
+    ("human", "History: {history}\nOriginal question: {query}"),
+]) | grader_llm
 
-RETRIEVAL_GRADER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are a document relevance grader. Your task is to assess if the retrieved documents are relevant to the user's query."),
-    ("human", """User Query: {query}
-    Retrieved Documents: {documents}
+grounded_chain = (
+    ChatPromptTemplate.from_messages([
+        ("system", "Check whether every factual claim in the draft answer is supported by the context."),
+        ("human", "Context:\n{context}\n\nDraft answer:\n{answer}"),
+    ])
+    | grader_llm.with_structured_output(GroundednessGrade)
+)
 
-    Are the retrieved documents relevant to the user's query?
-    Respond with 'yes' or 'no'.
-    """)
-])
+def _recent_history(state: RAGState, limit: int = 4) -> str:
+    return "\n".join(f"{m.type}: {m.content}" for m in state["messages"][-limit:])
 
-HALLUCINATION_GRADER_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are a hallucination grader. Your task is to assess if the generated answer is grounded in the provided documents."),
-    ("human", """User Query: {query}
-    Retrieved Documents: {documents}
-    Generated Answer: {generation}
-
-    Is the generated answer fully supported by the retrieved documents?
-    Respond with 'yes' or 'no'.
-    """)
-])
-
-ANSWER_GENERATION_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are an AI assistant. Use the following retrieved context to answer the user's question. If the context does not contain the answer, state that you don't know."),
-    ("human", """Context: {documents}
-    Chat History: {chat_history}
-    Question: {query}
-    """)
-])
-
-# --- Nodes ---
-def route_query(state: AgentState) -> str:
-    """Decides the next step based on the query."""
-    print("---ROUTE QUERY---")
-    state.current_path.append("route_query")
-    router_chain = ROUTER_PROMPT | llm | StrOutputParser()
-    decision = router_chain.invoke({"query": state.query, "chat_history": state.chat_history})
-    print(f"Router decision: {decision}")
-    if "web_search" in decision.lower():
-        return "web_search"
-    elif "retrieve" in decision.lower():
-        return "retrieve"
-    else: # Default to generate if not explicitly retrieve or web_search
-        return "generate"
-
-def retrieve(state: AgentState) -> AgentState:
-    """Retrieves documents from the vector store."""
-    print("---RETRIEVE DOCUMENTS---")
-    state.current_path.append("retrieve")
-    state.retrieval_attempts += 1
-    documents = retriever.invoke(state.query)
-    state.documents = documents
-    return state
-
-def grade_documents(state: AgentState) -> str:
-    """Grades the relevance of retrieved documents."""
-    print("---GRADE DOCUMENTS---")
-    state.current_path.append("grade_documents")
-    if not state.documents:
-        print("No documents retrieved, initiating web search.")
-        return "no_documents"
-
-    grader_chain = RETRIEVAL_GRADER_PROMPT | llm | StrOutputParser()
-    decision = grader_chain.invoke({"query": state.query, "documents": state.documents})
-    print(f"Document relevance decision: {decision}")
-    if "yes" in decision.lower():
-        print("Documents are relevant.")
-        return "relevant"
-    else:
-        print("Documents are not relevant, initiating web search.")
-        return "not_relevant"
-
-def web_search(state: AgentState) -> AgentState:
-    """Performs a web search and adds results to documents."""
-    print("---WEB SEARCH---")
-    state.current_path.append("web_search")
-    state.web_search_performed = True
-    web_results = web_search_tool.invoke({"query": state.query})
-    # Convert web results to Document objects
-    state.documents.extend([Document(page_content=web_results, metadata={"source": "web_search"})])
-    return state
-
-def generate_response(state: AgentState) -> AgentState:
-    """Generates a final answer based on retrieved documents and query."""
-    print("---GENERATE RESPONSE---")
-    state.current_path.append("generate_response")
-    # Format documents for the prompt
-    docs_content = "\n\n".join([doc.page_content for doc in state.documents])
-
-    generation_chain = ANSWER_GENERATION_PROMPT | llm | StrOutputParser()
-    response = generation_chain.invoke({
-        "query": state.query,
-        "documents": docs_content,
-        "chat_history": state.chat_history
+def route_entry(state: RAGState) -> str:
+    decision: RouteDecision = router_chain.invoke({
+        "history": _recent_history(state),
+        "query": state["query"],
     })
-    state.generation = response
-    return state
+    return decision.destination
 
-def grade_generation_for_hallucination(state: AgentState) -> str:
-    """Grades the generated answer for hallucination against retrieved documents."""
-    print("---GRADE GENERATION FOR HALLUCINATION---")
-    state.current_path.append("grade_generation_for_hallucination")
-    if not state.documents: # If no documents were used, we can't grade against them
-        print("No documents to grade against, assuming no hallucination for now.")
-        return "no_hallucination"
+def make_retrieve_node(retriever):
+    def retrieve(state: RAGState) -> dict:
+        q = state.get("search_query") or state["query"]
+        docs = retriever.invoke(q)
+        return {
+            "documents": docs,
+            "trace": [*state.get("trace", []), f"retrieve({len(docs)})"],
+        }
+    return retrieve
 
-    grader_chain = HALLUCINATION_GRADER_PROMPT | llm | StrOutputParser()
-    decision = grader_chain.invoke({
-        "query": state.query,
-        "documents": state.documents,
-        "generation": state.generation
-    })
-    print(f"Hallucination decision: {decision}")
-    if "yes" in decision.lower():
-        print("Generation is grounded in documents.")
-        return "no_hallucination"
-    else:
-        print("Generation contains hallucination, attempting web search fallback.")
-        return "hallucination"
+def grade_documents(state: RAGState) -> dict:
+    # 逐次呼び出しではなく並列バッチで判定する
+    inputs = [{"query": state["query"], "chunk": d.page_content} for d in state["documents"]]
+    grades = relevance_chain.batch(inputs, config={"max_concurrency": 5}) if inputs else []
+    kept = [doc for doc, g in zip(state["documents"], grades) if g.relevant]
+    return {
+        "documents": kept,
+        "trace": [*state.get("trace", []), f"grade({len(kept)}/{len(inputs)})"],
+    }
 
-def update_chat_history(state: AgentState) -> AgentState:
-    """Updates the chat history with the latest query and response."""
-    print("---UPDATE CHAT HISTORY---")
-    state.current_path.append("update_chat_history")
-    state.chat_history.append(HumanMessage(content=state.query))
-    if state.generation:
-        state.chat_history.append(AIMessage(content=state.generation))
-    return state
+def rewrite_query(state: RAGState) -> dict:
+    rewritten = rewrite_chain.invoke({
+        "history": _recent_history(state),
+        "query": state["query"],
+    }).content.strip()
+    return {
+        "search_query": rewritten,
+        "retries": state.get("retries", 0) + 1,
+        "trace": [*state.get("trace", []), f"rewrite:{rewritten}"],
+    }
+
+def make_web_search_node(search_tool):
+    def web_search(state: RAGState) -> dict:
+        q = state.get("search_query") or state["query"]
+        raw = search_tool.invoke({"query": q})
+        doc = Document(page_content=str(raw), metadata={"source": "web_search"})
+        return {
+            "documents": [*state.get("documents", []), doc],
+            "web_searched": True,
+            "trace": [*state.get("trace", []), "web_search"],
+        }
+    return web_search
+
+def generate(state: RAGState) -> dict:
+    context = "\n\n---\n\n".join(d.page_content for d in state.get("documents", []))
+    prompt = (
+        f"Use only the context below to answer. If the context does not contain the answer, say so clearly.\n\n"
+        f"Context:\n{context or '(none)'}\n\nQuestion: {state['query']}"
+    )
+    reply = generator_llm.invoke([*state["messages"][-4:], ("human", prompt)])
+    return {
+        "generation": reply.content,
+        "trace": [*state.get("trace", []), "generate"],
+    }
+
+def finalize(state: RAGState) -> dict:
+    return {"messages": [AIMessage(content=state["generation"])]}
+
+def refuse(state: RAGState) -> dict:
+    msg = "I could not find grounded documentation to answer that reliably."
+    return {
+        "generation": msg,
+        "messages": [AIMessage(content=msg)],
+        "trace": [*state.get("trace", []), "refuse"],
+    }
 ```
 
-### 2. 自己修正型検索ノード
+`relevance_chain.batch(inputs, config={"max_concurrency": 5})` が重要です。5チャンクを直列評価すると約2.5秒かかりますが、並列バッチなら約500 msに収まります。
 
-これは重要なコンポーネントです。最初の検索後、LLMが「グレーダー」として機能し、ドキュメントの関連性を評価します。
+## 3. ループ上限付きのグラフ配線と PostgresSaver
 
-*   **関連性がある場合**: 応答生成に進みます。
-*   **関連性がない場合**: ウェブ検索などのフォールバックメカニズムをトリガーします。これにより、LLMが不適切または不足している内部データに基づいて回答を生成するのを防ぎます。
-
-このループは拡張可能です。ウェブ検索も失敗した場合、システムはユーザーに明確化を求めたり、人間にエスカレートしたりすることができます。
-
-### 3. ハルシネーション検出とフォールバック
-
-生成後、別のLLMグレーダーが、生成された応答を*検索されたドキュメント*と照合して評価します。これは重要な自己修正ステップです。
-
-*   **根拠がある場合**: 応答は有効と見なされ、ユーザーに返されます。
-*   **ハルシネーションの場合**: システムはウェブ検索をトリガーするか（まだ実行されていない場合）、修正されたクエリで検索を再試行できます。この反復的な洗練により、信頼性が大幅に向上します。
-
-### 4. Postgresによる状態永続化
-
-LangGraphは状態永続化の組み込みサポートを提供します。堅牢でスケーラブルなチェックポイントのためにPostgresを使用します。これにより、以下が可能になります。
-*   **長時間の会話**: ユーザーは数日後に会話に戻ることができます。
-*   **障害からの回復**: エージェントプロセスがクラッシュした場合でも、状態を再ロードできます。
-*   **デバッグと監査**: 完全な状態履歴が利用可能です。
+すべての条件付きエッジは必ず `END` へ向かって収束させます。
+- `grade_documents` で有効チャンクが0件なら、クエリ書き換え再検索は最大**1回**（`retries < 1`）。
+- 再検索でも見つからず未実行なら `web_search` を1回だけ試行（`not web_searched`）。
+- Web検索後も根拠チェックを通らなければ、ループせず `refuse` へ落とします。
 
 ```python
 # rag_graph/graph.py
-from langgraph.checkpoint.sqlite import SqliteSaver # For local testing
-from langgraph.checkpoint.postgres import PostgresSaver # For production
-from langgraph.graph import StateGraph, END
-from rag_graph.state import AgentState
-from rag_graph.nodes import (
-    route_query, retrieve, grade_documents, web_search,
-    generate_response, grade_generation_for_hallucination, update_chat_history
-)
 import os
+from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.graph import END, START, StateGraph
+from rag_graph.nodes import (
+    finalize,
+    generate,
+    grade_documents,
+    grounded_chain,
+    make_retrieve_node,
+    make_web_search_node,
+    refuse,
+    rewrite_query,
+    route_entry,
+)
+from rag_graph.state import RAGState
 
-# For production, configure PostgresSaver
-# memory = PostgresSaver.from_conn_string(os.environ["POSTGRES_CONNECTION_STRING"])
-# For local testing, use SqliteSaver
-memory = SqliteSaver.from_conn_string(":memory:") # In-memory SQLite for quick testing
+MAX_RETRIES = 1
 
-def build_graph():
-    workflow = StateGraph(AgentState)
+def after_grade(state: RAGState) -> str:
+    if state["documents"]:
+        return "generate"
+    if state.get("retries", 0) < MAX_RETRIES:
+        return "rewrite"
+    if not state.get("web_searched", False):
+        return "web_search"
+    return "refuse"
 
-    # Define nodes
-    workflow.add_node("retrieve", retrieve)
-    workflow.add_node("grade_documents", grade_documents)
-    workflow.add_node("web_search", web_search)
-    workflow.add_node("generate_response", generate_response)
-    workflow.add_node("grade_generation_for_hallucination", grade_generation_for_hallucination)
-    workflow.add_node("update_chat_history", update_chat_history)
+def check_groundedness(state: RAGState) -> str:
+    if not state.get("documents"):
+        return "finalize"
+    context = "\n\n".join(d.page_content for d in state["documents"])
+    verdict = grounded_chain.invoke({"context": context, "answer": state["generation"]})
+    if verdict.grounded:
+        return "finalize"
+    if not state.get("web_searched", False):
+        return "web_search"
+    return "refuse"
 
-    # Set entry point
-    workflow.set_entry_point("route_query")
+def compile_rag_graph(retriever, search_tool, checkpointer):
+    g = StateGraph(RAGState)
+    g.add_node("retrieve", make_retrieve_node(retriever))
+    g.add_node("grade_documents", grade_documents)
+    g.add_node("rewrite", rewrite_query)
+    g.add_node("web_search", make_web_search_node(search_tool))
+    g.add_node("generate", generate)
+    g.add_node("finalize", finalize)
+    g.add_node("refuse", refuse)
 
-    # Define edges
-    workflow.add_conditional_edges(
-        "route_query",
-        route_query,
-        {
-            "retrieve": "retrieve",
-            "web_search": "web_search",
-            "generate": "generate_response" # Direct generation for simple queries
-        }
+    # STARTから直接条件付きルーティングを行う
+    g.add_conditional_edges(
+        START,
+        route_entry,
+        {"retrieve": "retrieve", "web_search": "web_search", "direct": "generate"},
     )
-
-    workflow.add_edge("retrieve", "grade_documents")
-
-    workflow.add_conditional_edges(
+    g.add_edge("retrieve", "grade_documents")
+    g.add_conditional_edges(
         "grade_documents",
-        grade_documents,
+        after_grade,
         {
-            "relevant": "generate_response",
-            "not_relevant": "web_search",
-            "no_documents": "web_search" # If retrieval yielded nothing, try web search
-        }
+            "generate": "generate",
+            "rewrite": "rewrite",
+            "web_search": "web_search",
+            "refuse": "refuse",
+        },
     )
-
-    workflow.add_edge("web_search", "generate_response") # After web search, always try to generate
-
-    workflow.add_edge("generate_response", "grade_generation_for_hallucination")
-
-    workflow.add_conditional_edges(
-        "grade_generation_for_hallucination",
-        grade_generation_for_hallucination,
-        {
-            "no_hallucination": "update_chat_history",
-            "hallucination": "web_search" # If hallucination, try web search (if not already done)
-        }
+    g.add_edge("rewrite", "retrieve")
+    g.add_edge("web_search", "generate")
+    g.add_conditional_edges(
+        "generate",
+        check_groundedness,
+        {"finalize": "finalize", "web_search": "web_search", "refuse": "refuse"},
     )
+    g.add_edge("finalize", END)
+    g.add_edge("refuse", END)
 
-    workflow.add_edge("update_chat_history", END)
+    return g.compile(checkpointer=checkpointer)
 
-    # Compile the graph
-    app = workflow.compile(checkpointer=memory)
-    return app
-
-# Example usage (in a separate script or main block)
-if __name__ == "__main__":
-    app = build_graph()
-
-    # Example 1: Simple RAG query
-    print("\n--- Running Example 1: Simple RAG ---")
-    config = {"configurable": {"thread_id": "1"}}
-    inputs = {"query": "What is LangGraph?", "chat_history": []}
-    for s in app.stream(inputs, config=config):
-        print(s)
-    final_state = app.get_state(config)
-    print(f"\nFinal Answer (Thread 1): {final_state.values['generation']}")
-    print(f"Path taken (Thread 1): {final_state.values['current_path']}")
-
-    # Example 2: Query requiring web search (e.g., current events)
-    print("\n--- Running Example 2: Web Search Fallback ---")
-    config = {"configurable": {"thread_id": "2"}}
-    inputs = {"query": "What is the capital of France?", "chat_history": []} # Assume internal KB doesn't have this
-    for s in app.stream(inputs, config=config):
-        print(s)
-    final_state = app.get_state(config)
-    print(f"\nFinal Answer (Thread 2): {final_state.values['generation']}")
-    print(f"Path taken (Thread 2): {final_state.values['current_path']}")
-
-    # Example 3: Query that might lead to hallucination or irrelevant docs
-    print("\n--- Running Example 3: Hallucination/Irrelevant Docs ---")
-    config = {"configurable": {"thread_id": "3"}}
-    inputs = {"query": "Tell me about the latest advancements in quantum computing, specifically related to cold fusion.", "chat_history": []}
-    for s in app.stream(inputs, config=config):
-        print(s)
-    final_state = app.get_state(config)
-    print(f"\nFinal Answer (Thread 3): {final_state.values['generation']}")
-    print(f"Path taken (Thread 3): {final_state.values['current_path']}")
+def run_turn(retriever, search_tool, thread_id: str, question: str) -> str:
+    conn_str = os.environ["POSTGRES_CONNECTION_STRING"]
+    with PostgresSaver.from_conn_string(conn_str) as checkpointer:
+        checkpointer.setup()  # 本番では毎リクエストではなく起動時・マイグレーション時に1回実行
+        app = compile_rag_graph(retriever, search_tool, checkpointer)
+        result = app.invoke(
+            {
+                "messages": [("human", question)],
+                "query": question,
+                "search_query": "",
+                "documents": [],
+                "retries": 0,
+                "web_searched": False,
+                "trace": [],
+            },
+            config={"configurable": {"thread_id": thread_id}, "recursion_limit": 12},
+        )
+        return result["generation"]
 ```
 
-## アーキテクチャのトレードオフ
+ステート内のカウンタに加えて `config` に `"recursion_limit": 12` を必ず指定し、二重の安全弁を持たせます。
 
-| 機能                  | 素朴なRAG                                  | ステートフルなAgentic RAG (グラフステートマシン)                                |
-|--------------------------|--------------------------------------------|---------------------------------------------------------------------------|
-| **複雑性**           | 低                                        | 高 (グラフ定義、状態管理、複数のLLM呼び出し)             |
-| **堅牢性**           | 低 (ハルシネーション、不十分な検索に陥りやすい) | 高 (自己修正、フォールバック、反復的な洗練)                   |
-| **柔軟性**          | 低 (固定パイプライン)                       | 高 (動的ルーティング、ノードの追加/削除が容易、カスタムロジック)             |
-| **コスト (LLM呼び出し)**     | 低 (クエリあたり1-2回の呼び出し)                  | 高 (ルーティング、グレーディング、生成、場合によってはループのための複数のLLM呼び出し) |
-| **レイテンシ**              | 低                                        | 高 (複数のシーケンシャルLLM呼び出し、ツール使用)                          |
-| **状態管理**     | なし (クエリごとにステートレス)                 | 明示的 (永続化された状態、多ターン会話)                      |
-| **デバッグ**            | シンプル                                     | 複雑 (グラフ実行のトレース、状態遷移)                      |
-| **スケーラビリティ**          | ステートレスコンポーネントのスケーリングが容易       | 状態永続化には堅牢なデータベースが必要、グラフ実行はスレッドごとに並列化可能 |
+## アーキテクチャ上のトレードオフ
 
-## 本番環境での落とし穴とトラブルシューティング
+| 項目 | 単発ハイブリッドRAG | ステートフルAgentic RAG (LangGraph) |
+| :--- | :--- | :--- |
+| **p95レイテンシ目安** | 1.0 - 2.0秒（LLM 1回） | 2.5 - 5.0秒（ルーター + 並列グレーダー + 生成） |
+| **1質問あたりトークンコスト** | 1x（基準） | 1.5x - 3x（小型グレーダー併用で圧縮可能） |
+| **マルチターン追質問** | 弱い（省略文のまま埋め込むと外れやすい） | 強い（会話状態から独立クエリへ書き換え） |
+| **回答不能な質問** | ノイズ上位k件からハルシネーションしがち | 関連性判定後にフォールバックまたは明示拒否 |
+| **運用負荷** | ステートレスHTTPサービス | Postgresチェックポイント + スキーマ管理 + トレース必須 |
 
-1.  **LLMグレーダーのドリフト**: LLMグレーダー（関連性、ハルシネーション用）のパフォーマンスは、新しいLLMバージョンやプロンプトの変更によって低下する可能性があります。
-    *   **修正**: 継続的な評価を実装します。クエリ、ドキュメント、期待されるグレーダー出力のゴールデンデータセットを維持します。毎晩テストを実行し、重大な逸脱があった場合はアラートを発します。LLMモデルのバージョンを固定します。
-2.  **グラフ内の無限ループ**: 不適切に設計された条件付きエッジは、ノードが互いを繰り返し呼び出すことにつながる可能性があります（例：ウェブ検索が役に立たない場合、`grade_documents` -> `web_search` -> `grade_documents`）。
-    *   **修正**: 状態内にループ検出と最大再試行回数を実装します。例えば、`state.retrieval_attempts`や`state.web_search_performed`フラグは冗長なアクションを防ぎます。LangGraphの`max_steps`も設定できます。
-3.  **状態スキーマの進化**: `AgentState` Pydanticモデルが進化するにつれて、Postgres内の既存のチェックポイントが互換性を失う可能性があります。
-    *   **修正**: スキーマ移行を計画します。データベーススキーマの変更にはAlembicのようなツールを使用します。LangGraphのチェックポイントについては、状態のバージョン管理を行うか、古いチェックポイントの移行戦略（例：ロード、変換、保存）を検討してください。
-4.  **ツールのレイテンシとレート制限**: ウェブ検索やその他の外部ツールは、かなりのレイテンシを導入したり、APIレート制限に達したりする可能性があります。
-    *   **修正**: 頻繁に検索される用語のキャッシュを実装します。外部ツールには非同期呼び出しを使用します。指数関数的バックオフを伴う堅牢な再試行メカニズムを実装します。ツールの使用状況を監視し、適切なレート制限を設定します。
-5.  **コンテキストウィンドウのオーバーフロー**: あまりにも多くのドキュメントを連結すると（特にウェブ検索後）、LLMのコンテキストウィンドウを超える可能性があります。
-    *   **修正**: 最終的な生成ステップに渡す前に、インテリジェントなドキュメント要約または再ランキングを実装します。関連性スコアに基づいてドキュメントを優先します。ドキュメントを適切に切り詰めます。
-6.  **コスト超過**: クエリあたりのLLM呼び出し回数が増えると、コストが急速に上昇する可能性があります。
-    *   **修正**: トークン効率のためにプロンプトを最適化します。より単純なタスクには安価なモデルを使用します（例：ルーティング/グレーディングに十分であれば`gpt-3.5-turbo`）。適切な場合はLLM応答のキャッシュを実装します。会話あたりのトークン使用量を監視します。
-7.  **複雑なグラフパスのデバッグ**: 複数ノードのグラフを介した実行フローのトレースは困難な場合があります。
-    *   **修正**: `AgentState`に`current_path: List[str]`フィールドを追加して、訪問したノードのシーケンスをログに記録します。オブザーバビリティツール（例：LangSmith、OpenTelemetry）と統合して、グラフ実行を視覚化します。各ノード内に詳細なログを追加します。
+## 本番運用で踏みやすい障害パターン
 
+1. **ターンをまたぐ状態汚染:** `retries`・`web_searched`・`documents` はチェックポイントに保存されるため、新しいターン開始時に明示リセットしないと前ターンの値が残ります（`run_turn` 参照）。蓄積すべきなのは `messages` だけです。
+2. **デプロイ後のチェックポイントスキーマ不整合:** `RAGState` のキー名を変更すると既存スレッド再開時に欠損します。ノード内では `.get(...)` を使い、破壊的変更時は `thread_id` の名前空間をバージョン分けします。
+3. **グレーダーの品質ドリフト:** モデルは固定スナップショットIDを指定し、モデル更新前に50〜100件の `(query, chunk, expected_relevant)` 評価セットで回帰確認を行います。
+4. **外部Web検索の遅延・レート制限:** 検索結果はRedisで15〜60分キャッシュし、3〜5秒の厳格なタイムアウトを設定してワーカープール全体の詰まりを防ぎます。
+
+## 知識を確認する（インタラクティブクイズ）
+
+<Quiz questions={
+  [
+    {
+      "question": "`PostgresSaver` を使ったLangGraph RAGで、既存 `thread_id` の2ターン目に `retries: 0` と `web_searched: False` を入力へ渡さなかった場合どうなりますか？",
+      "options": [
+        "LangGraphが `messages` 以外の全フィールドを毎回自動で0にリセットする。",
+        "1ターン目の `retries` と `web_searched` がチェックポイントから引き継がれ、クエリ書き換えやフォールバックが意図せずスキップされる。",
+        "`PostgresSaver` がスキーマエラーで実行を拒否する。",
+        "Postgresのチェックポイントには `messages` しか保存されない。"
+      ],
+      "correctAnswer": 1,
+      "explanation": "チェックポインタは `thread_id` ごとに状態辞書全体を永続化します。`messages` は `add_messages` で蓄積させつつ、ターン単位の制御フラグは毎ターン明示的に初期化する必要があります。"
+    },
+    {
+      "question": "チャンク関連性判定で逐次ループ＋ `if 'yes' in text.lower()` の代わりに `.batch(..., max_concurrency=5)` と `.with_structured_output(...)` を使うべき理由は？",
+      "options": [
+        "LangGraphのノード内では `for` ループが使えないため。",
+        "並列バッチ化でレイテンシをN回直列から約1回分に短縮でき、構造化出力で部分一致パースによる誤ルーティングを防げるため。",
+        "構造化出力を使えば `recursion_limit` が不要になるため。",
+        "バッチ処理が自動でPostgresへ埋め込みをキャッシュするため。"
+      ],
+      "correctAnswer": 1,
+      "explanation": "5チャンクの逐次判定はレイテンシが5倍になり、自由文の部分一致は「No, yes-or-no...」のような応答で誤分岐します。並列バッチと構造化出力の両方でこれを防ぎます。"
+    }
+  ]
+} />
+
+## よくある質問
+
+### マルチターン履歴でコンテキストウィンドウが溢れないようにするには？
+ルーターと生成プロンプトには直近4〜6メッセージだけを切り出して渡し（`state["messages"][-4:]`）、長大なスレッドではトークン閾値超過時に古いメッセージを要約して `RemoveMessage` で削除するノードを挟みます。
+
+### 各ノードにはどのモデルを割り当てるべきですか？
+ルーティング・関連性判定・クエリ書き換えには、構造化出力対応の軽量・低遅延モデル（`gpt-4o-mini`、`claude-haiku-4-5`、またはローカル量子化8Bモデル）を使います。大型モデルは最終の `generate` ノードだけに限定してください。
+
+### 生成後の根拠チェックはすべてのエンドポイントで必須ですか？
+必須ではありません。チャットUIへトークンを逐次ストリーミングしたい場合、生成後チェックを入れると全文完成までバッファリングが必要になりTTFT（初回トークン時間）が悪化します。対話型ストリーミングでは事前チャンク判定を軸にし、生成後チェックはサポート自動化やコンプライアンスQ&Aなど高リスク用途に絞るのが現実的です。
 
 ## こちらもおすすめ
 
@@ -416,51 +358,3 @@ if __name__ == "__main__":
 - [RedisとQdrantによるLLMコスト削減のためのセマンティックキャッシング](/ja/blog/semantic-caching-redis-qdrant-llm-cost-reduction)
 - [vLLMとOllamaの比較：ローカルLLMのスループットとGPUベンチマーク](/ja/blog/vllm-vs-ollama-local-llm-benchmarking)
 - [OllamaでローカルAIモデルを実行：サーバー費用からプライバシー重視の開発への道のり](/ja/blog/running-local-ai-models-ollama)
-
-
-## 知識を確認する（インタラクティブクイズ）
-
-<Quiz questions={
-  [
-    {
-      "question": "ステートフルなagentic RAGシステムにおいて、特にステートレスなシングルショットRAGパイプラインと比較して、本番環境でのデプロイメントにおいて明示的な状態永続化（例：Postgresの使用）がなぜ重要なのでしょうか？",
-      "options": [
-        "主にembeddingをキャッシュすることでドキュメント検索の速度を向上させます。",
-        "システムが障害から回復し、複数のターンにわたる会話コンテキストを維持し、反復的な改善を可能にします。",
-        "応答を事前に生成することで、LLM推論の計算コストを削減します。",
-        "主に異なる検索アルゴリズムをリアルタイムでA/Bテストするために使用されます。"
-      ],
-      "correctAnswer": 1,
-      "explanation": "チェックポイントのためにPostgresを使用することで強調されているように、明示的な状態永続化は、本番環境のagentic RAGにとって不可欠です。これにより、システムは長時間のインタラクションにわたって会話の状態を維持し、予期せぬ障害から適切に回復し、高度なRAGを定義する反復的な改善プロセス（自己修正ループなど）をサポートできます。オプションA、C、Dは、このコンテキストにおける状態永続化の核心的な目的とは直接関係のない利点を説明しています。"
-    },
-    {
-      "question": "ナイーブなRAGにおける主要な課題は、情報が不足しているか無関係な場合にLLMがハルシネーションを起こすことです。記述されたステートフルなagentic RAGアーキテクチャは、この本番環境で重要な問題にどのように具体的に対処していますか？",
-      "options": [
-        "ベクトルストア検索中に`top-k`値を増やし、常により多くのドキュメントが取得されるようにすることで。",
-        "ドキュメントの関連性を検証するLLM Grader Nodeと、フォールバックのためのWeb Search Nodeを実装し、自己修正と外部情報収集を可能にすることで。",
-        "応答生成のために、より大きく、より高性能なLLMのみを使用することで、本質的にハルシネーションを減少させます。",
-        "ユーザーのクエリを事前にフィルタリングし、既存のベクトルストアで完全に回答できるもののみを受け入れるようにすることで。"
-      ],
-      "correctAnswer": 1,
-      "explanation": "アーキテクチャに「ドキュメントの関連性を検証」し、「ハルシネーション時にウェブ検索フォールバックをトリガーする」ための「LLM Grader Node」が含まれていると明示的に述べています。この自己修正ループと外部ツール（ウェブ検索）の使用は、情報不足や無関係な情報がハルシネーションを引き起こすという問題に直接対処し、これは本番環境における重大な懸念事項です。`top-k`を増やすこと（A）はノイズを増やす可能性があります。より大きなLLMのみに依存すること（C）は、情報が本当に不足している場合、ハルシネーションを防ぐ保証にはなりません。クエリを事前にフィルタリングすること（D）は、システムの有用性を著しく制限します。"
-    }
-  ]
-} />
-
-
-## よくある質問
-
-### Q1: マルチターン会話を処理し、コンテキストを効果的に維持するにはどうすればよいですか？
-A1: `chat_history`フィールドは`AgentState`で非常に重要です。各ターンで、ユーザーのクエリとAIの応答が追加されます。応答を生成する際、LLMはこの履歴でプロンプトされ、進行中の会話を理解できるようになります。LangGraphの状態永続化により、この履歴はセッション間で維持されます。
-
-### Q2: ルーターとジェネレーターなど、異なるノードに適切なLLMを選択するための最良の戦略は何ですか？
-A2: 階層的なアプローチを使用します。ルーティングや初期グレーディングのような単純でリスクの低いタスクには、より高速で安価なモデル（例：`gpt-3.5-turbo`、Llama 3 8B）で十分かもしれません。複雑な推論、要約、または最終的な回答の生成には、より高性能で高価なモデル（例：`gpt-4o`、Claude 3 Opus）がしばしば好まれます。各ノードの特定のタスクについて、異なるモデルをベンチマークします。
-
-### Q3: ウェブ検索以外のより複雑なツール（内部APIやデータベースなど）を統合するにはどうすればよいですか？
-A3: 各ツールは独自のLangGraphノード内にカプセル化できます。`route_query`ノードを拡張して、どのツールを呼び出すかを決定できます。たとえば、クエリが「顧客の注文状況」を尋ねる場合、ルーターは内部APIを呼び出す`order_lookup`ノードに指示できます。ツールが後続のノードで簡単に利用できる形式（例：`Document`オブジェクト）でデータを返すようにしてください。
-
-### Q4: LangGraphは高スループット、低レイテンシの本番環境に適していますか？
-A4: LangGraphは、複雑なAgenticワークフローのための堅牢なフレームワークを提供します。そのパフォーマンスは、基盤となるLLM呼び出しと外部ツールのレイテンシに大きく依存します。高スループットの場合、LLM呼び出しを最適化し（キャッシュ、より小さなモデル）、非同期操作を使用し、状態永続化層（Postgres）が非常に高性能であることを確認してください。グラフの実行自体は効率的ですが、I/O操作が通常ボトルネックになります。可能な場合はリクエストのバッチ処理を検討してください。
-
-### Q5: RAGシステムが検索されたドキュメントから機密情報を漏洩させないようにするにはどうすればよいですか？
-A5: ドキュメントが生成のためにLLMに渡される*前に*、堅牢なPII検出と編集を実装します。これはグラフ内の専用ノードにすることができます。さらに、ベクターストアと検索メカニズムが適切なアクセス制御で構成されていることを確認してください。非常に機密性の高いデータの場合、より小さくプライベートなLLMをファインチューニングするか、差分プライバシーなどの手法を使用することを検討してください。
