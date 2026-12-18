@@ -2,17 +2,19 @@
 title: "DeepSeek-R1と蒸留推論モデル：ローカルvLLMデプロイ、量子化、アーキテクチャ"
 images: ['/static/images/deepseek-r1-reasoning-patterns-local-vllm.webp']
 date: '2026-10-01'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["ai", "llm", "performance", "architecture"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: "DeepSeek-R1と蒸留推論モデルのローカルvLLMデプロイ、量子化、アーキテクチャを、本番環境レベルのアーキテクチャとコード例で網羅的に解説するガイド。"
+summary: "Critic不要のGRPOによるDeepSeek-R1の推論学習、R1-DistillのSFT蒸留メカニズム、そしてvLLMのdeepseek_r1推論パーサー・AWQ・FP8を用いたローカル本番デプロイ手順を解説します。"
 ---
 
-DeepSeek-R1は、推論能力を持つ大規模言語モデル（LLM）において、特に人間のフィードバックからの強化学習（RLHF）と推論トレースに焦点を当てた自己対局の革新的な利用を通じて、大きな進歩を遂げました。この記事では、DeepSeek-R1とその蒸留されたバリアントのアーキテクチャの根幹を解剖し、vLLMとTensorRT-LLMを用いたローカルデプロイメント、量子化戦略、およびパフォーマンス最適化に関する実践的なガイドを提供します。
+DeepSeek-R1 の解説記事の中には「PPO と RLHF 報酬モデルで学習した」と誤解しているものが少なくありません。実際のブレイクスルーは、**Group Relative Policy Optimization（GRPO）** と **ルールベースの検証可能報酬**（数学の正誤判定、コード実行テスト、`<think>` 形式チェック）を組み合わせ、PPO でメモリを倍増させる Critic ネットワークを完全に撤廃した点にあります。
+
+さらにセルフホスト運用にとって朗報なのは、DeepSeek が R1 から厳選した 80 万件の推論データを用いて **Qwen 2.5**・**Llama 3** ベースの密モデル（1.5B〜70B）を純粋な SFT で蒸留した点です。本ガイドでは R1 / R1-Distill の学習設計を整理した上で、**`vllm serve --enable-reasoning --reasoning-parser deepseek_r1`**・**AWQ（Marlin）**・**FP8**・**TensorRT-LLM** による実践デプロイを解説します。
 
 <AudioPlayer src="/static/audio/deepseek-r1-reasoning-patterns-local-vllm-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -36,449 +38,200 @@ DeepSeek-R1は、推論能力を持つ大規模言語モデル（LLM）におい
   ]}
 />
 
-## DeepSeek-R1のアーキテクチャと推論トレース
+---
 
-DeepSeek-R1の核となる革新は、明示的な推論ステップの生成と洗練を重視するトレーニング手法にあります。暗黙的に推論を学習するモデルとは異なり、DeepSeek-R1は、最終的な回答を生成する前に、しばしば`<think>`ブロックにカプセル化された構造化された思考プロセスを生成するようにトレーニングされています。このアプローチは、Chain-of-Thought（CoT）プロンプティングに触発されていますが、モデルのトレーニング目標に直接統合されています。
+## DeepSeek-R1 と R1-Distill の実際の学習パイプライン
 
-トレーニングプロセスには以下が含まれます。
+DeepSeek は 671B パラメータの DeepSeek-V3-Base を土台に、以下の流れで推論モデル群を構築しました。
 
-1.  **コールドスタートデータ収集:** 最初の推論トレースは、強力な教師モデル（例：GPT-4）または人間のアノテーターによって生成されます。これらのトレースは、複雑な問題を管理可能なステップに分解するようにモデルを導きます。
-2.  **自己対局による強化学習:** モデルは独自の推論トレースと回答を生成します。推論の品質と正確さに対する人間の好みに基づいてトレーニングされた報酬モデルが、これらの出力を評価します。その後、ポリシーモデルは、これらの報酬を最大化するために、近接ポリシー最適化（PPO）または同様のRLアルゴリズムを使用して更新されます。
-3.  **推論トレース構造:** モデルは、内部推論プロセスを区別するために、`<think>`や`</think>`のようなトークンを出力するように明示的にトレーニングされています。これにより、モデルの意思決定がより透明になり、デバッグ可能になります。
-
-DeepSeek-R1のインタラクションの例を以下に示します。
-
-```
-User: What is the capital of France, and what is its population?
-Assistant: <think>
-1. Identify the capital of France.
-2. Find the current population of Paris.
-3. Combine the information.
-</think>
-The capital of France is Paris. Its population is approximately 2.1 million (as of 2023).
+```mermaid
+flowchart LR
+    V3["DeepSeek-V3-Base<br/>(671B MoE / 37B active)"] --> Zero["DeepSeek-R1-Zero<br/>純粋 GRPO RL（SFTなし）<br/>ルールベース報酬"]
+    V3 --> Cold["Stage 1: Cold-Start SFT<br/>(可読な CoT 数千件)"]
+    Cold --> RL1["Stage 2: 推論特化 GRPO RL<br/>(正答 + 形式 + 言語一貫性)"]
+    RL1 --> Reject["Stage 3: Rejection Sampling + SFT<br/>(推論 ~60万件 + 汎用 ~20万件)"]
+    Reject --> RL2["Stage 4: 汎用 RL<br/>(DeepSeek-R1 完成版)"]
+    Reject --> Distill["密モデルへの SFT 蒸留<br/>(Qwen-1.5B/7B/14B/32B & Llama-8B/70B)"]
 ```
 
-この明示的な推論構造は、数学的な問題解決、コード生成、論理的推論のような複雑なタスクにおいて、中間ステップが最終的な回答と同じくらい重要であるため、非常に重要です。
+### 1. なぜ PPO ではなく GRPO なのか
 
-DeepSeek-R1の蒸留されたバリアントは、LlamaまたはQwenアーキテクチャに基づいていることが多く、より大きなDeepSeek-R1モデルから知識をより小さく効率的なモデルに蒸留することで、この推論能力を活用しています。この蒸留には通常、以下が含まれます。
+PPO はポリシーと同規模の **Critic（価値）ネットワーク** を別途学習するため、671B MoE ではメモリ負荷が致命的になります。**GRPO** は Critic を完全に廃止します。
 
-*   **知識蒸留:** より小さな生徒モデルをトレーニングして、より大きな教師モデルの出力（ロジット、隠れ状態、または推論トレース）を模倣させます。
-*   **選好アライメント:** DeepSeek-R1トレーニングからの報酬モデルを使用して、蒸留されたモデルをファインチューニングし、推論と有用性に関する人間の選好に合致するようにします。
+1. 各プロンプト $q$ に対して $G$ 個の出力候補 $\{o_1, o_2, \dots, o_G\}$ をサンプリングする。
+2. 決定論的な検証器（数式一致、ユニットテスト、`<think>...</think>` 形式チェック）でスカラー報酬 $r_i$ を算出する。
+3. グループ内の平均と標準偏差でアドバンテージを直接正規化する。
 
-## 量子化戦略：FP8 vs. AWQ
+$$
+A_i = \frac{r_i - \text{mean}(\{r_1, \dots, r_G\})}{\text{std}(\{r_1, \dots, r_G\})}
+$$
 
-大規模LLMをローカルでデプロイするには、GPUメモリの制約内に収め、推論スループットを向上させるために、積極的な量子化が必要です。ここでは、パフォーマンスと精度のバランスが取れているFP8（Float8）とAWQ（Activation-aware Weight Quantization）に焦点を当てます。
+### 2. 小規模モデルではゼロからの RL より SFT 蒸留が勝る理由
 
-### FP8量子化
+DeepSeek の論文では、R1 から生成した 80 万件で純粋な SFT を行った `DeepSeek-R1-Distill-Qwen-32B` が、`Qwen-2.5-32B` へ直接大規模 RL をかけたモデルを上回ることが示されました。標準的な Qwen2.5 / Llama-3 アーキテクチャそのままなので、既存の vLLM・AWQ・FP8・TensorRT-LLM カーネルを無改造で活用できます。
 
-FP8量子化は、特にE4M3（指数部4ビット、仮数部3ビット）またはE5M2（指数部5ビット、仮数部2ビット）形式を使用することで、大幅なメモリ削減（FP64から8倍、FP32から4倍、FP16/BF16から2倍）を実現します。NVIDIAのHopperアーキテクチャおよび新しいGPUは、ネイティブFP8テンソルコアアクセラレーションを提供し、非常に効率的です。
+---
 
-プロセスは通常、以下を含みます。
+## 量子化戦略：BF16 vs. FP8 vs. AWQ（W4A16）
 
-1.  **キャリブレーション:** 代表的なデータセットを分析して、重みとアクティベーションの最適なスケーリングファクターを決定します。
-2.  **量子化:** 導出されたスケーリングファクターを使用して、FP16/BF16の重みとアクティベーションをFP8に変換します。
-3.  **逆量子化（オンザフライ）:** 推論中、FP8値は計算のためにFP16/BF16に逆量子化され、その後ストレージのためにFP8に再量子化されます。
+| 形式 | 重み / 活性 | BF16 比 VRAM | 最適ハードウェア | vLLM フラグ |
+|---|---|---|---|---|
+| **BF16** | W16A16 | 1.0x（7B/8B で約 15 GB） | Ampere / Ada / Hopper | `--dtype bfloat16` |
+| **FP8 (E4M3)** | W8A8 | 約 0.5x（7B/8B で約 8 GB） | Hopper（H100/H200）, Ada（L40S/4090） | `--quantization fp8` |
+| **AWQ (Marlin)** | W4A16 | 約 0.28x（7B/8B で約 4.5 GB） | Turing / Ampere / Ada（3090, 4090, A100） | `--quantization awq_marlin` |
 
-```python
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+**注意点:**
+- `AutoGPTQ` で AWQ を作ることはできません。量子化には **`llm-compressor`** や **`AutoAWQ`**、あるいは検証済みの事前量子化チェックポイントを使用してください。
+- 推論モデルは1応答で 1,500〜4,000 トークンの `<think>` を出力するため、**KV キャッシュ余力**が極めて重要です。RTX 4090（24 GB）で 14B を動かすなら AWQ（重み約 8.5 GB）にすることで KV キャッシュ用に約 13 GB を確保できます。
 
-# Example: Loading a model with FP8 (requires specific libraries like NVIDIA's TransformerEngine or custom implementations)
-# This is a conceptual example as direct FP8 loading via transformers is often through specific backend integrations.
-# For actual FP8, you'd typically use TensorRT-LLM or a custom FP8-enabled inference engine.
+---
 
-model_id = "deepseek-ai/deepseek-llm-7b-base" # Or a distilled variant
-tokenizer = AutoTokenizer.from_pretrained(model_id)
+## `vllm serve` と `--reasoning-parser deepseek_r1` によるローカル構築
 
-# Placeholder for FP8 loading logic. In practice, this would involve
-# converting the model to FP8 format using tools like `huggingface-cli convert`
-# or TensorRT-LLM's build process.
-# For demonstration, we'll show a standard load, but note FP8 requires specific hardware/software.
-try:
-    # This would typically fail without a specific FP8 implementation or TRT-LLM
-    # model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype=torch.float8_e4m3fn)
-    print("Direct FP8 loading via transformers is not standard. Use TensorRT-LLM or similar.")
-except Exception as e:
-    print(f"Error loading with torch.float8_e4m3fn directly: {e}")
+最新の vLLM（`>=0.7`）は OpenAI 互換サーバー内に DeepSeek-R1 専用パーサーを標準搭載しています。旧来の `vllm.entrypoints.api_server` は使わず `vllm serve` を使用してください。
 
-# A more realistic scenario for FP8 would be via TensorRT-LLM:
-# (See TensorRT-LLM section below for full example)
-```
-
-### AWQ量子化
-
-AWQは、アクティベーションをFP16/BF16に保ちながら、重みの量子化に焦点を当てたトレーニング後量子化（PTQ）手法です。すべての重みがモデルのパフォーマンスにとって等しく重要ではないこと、特に大きなアクティベーションによって乗算される重みは量子化エラーに敏感であることを観察しています。AWQは、アクティベーションの大きさに基づいて重みを選択的に量子化します。
-
-核となるアイデア：
-
-1.  **顕著性に基づく重み量子化:** 顕著な重み（大きなアクティベーションの大きさのために量子化すると最大のエラーを引き起こす重み）を特定します。
-2.  **チャネルごとのスケーリング:** 量子化エラーを最小限に抑えるために、重みにチャネルごとのスケーリングファクターを適用します。
-3.  **量子化:** 重みを4ビット（または3ビット）整数に量子化します。
-
-AWQは通常、最小限のキャリブレーションデータで、素朴なINT4量子化よりも優れた精度を達成します。vLLMのような推論エンジンによって十分にサポートされています。
-
-```python
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-# Example: Loading a model with AWQ using vLLM's integration
-# This requires the model to be pre-quantized or vLLM to perform on-the-fly quantization.
-# For vLLM, you typically specify `quantization="awq"` during engine initialization.
-
-# To prepare a model for AWQ, you might use AutoGPTQ or similar libraries.
-# Example using AutoGPTQ for AWQ (conceptual, as vLLM handles the inference part):
-# from accelerate import Accelerator
-# from auto_gptq import AutoGPTQForCausalLM, BaseQuantizeConfig
-
-# model_id = "deepseek-ai/deepseek-llm-7b-base"
-# quant_config = BaseQuantizeConfig(
-#     bits=4,
-#     group_size=128,
-#     desc_act=False, # For AWQ, often False
-#     quant_method="awq"
-# )
-#
-# model = AutoGPTQForCausalLM.from_pretrained(model_id, quantize_config=quant_config)
-# model.quantize(tokenizer.train_dataloader) # Requires a calibration dataset
-# model.save_quantized("deepseek-llm-7b-awq")
-
-# For vLLM, you just point to the AWQ-quantized model directory or specify the quantization method.
-```
-
-### 量子化の比較
-
-| 機能             | FP8 (E4M3/E5M2)                               | AWQ (4-bit)                                   |
-| :------------------ | :-------------------------------------------- | :-------------------------------------------- |
-| **メモリフットプリント**| 8倍削減 (FP64から), 2倍 (FP16から)      | 4倍削減 (FP16から)                      |
-| **ハードウェアサポート**| NVIDIA Hopper/Blackwellでネイティブ (Tensor Cores)| GPUに依存せず、推論エンジンによって最適化  |
-| **精度**        | 一般的に高い、特にキャリブレーションあり   | 4ビットで優れている、アクティベーション認識         |
-| **複雑さ**      | 特定のハードウェア/ソフトウェアスタックが必要     | トレーニング後、比較的簡単     |
-| **推論速度** | ネイティブハードウェアサポートで非常に高速   | 高速、コンシューマーGPUで良好なスループット        |
-| **キャリブレーション**     | 最適なスケーリングファクターのために推奨       | 重みの重要度決定のために必要  |
-| **ユースケース**        | ハイエンドデータセンター、最大スループット     | ローカルデプロイメント、コンシューマーGPU、良好なバランス |
-
-## ローカルvLLMデプロイメント
-
-vLLMは、PagedAttentionを活用してKVキャッシュメモリを効率的に管理する、高速LLM推論のためのオープンソースライブラリです。特にバッチ推論において、素朴な実装と比較してスループットを大幅に向上させます。
-
-### インストール
+### 1. OpenAI 互換サーバー起動
 
 ```bash
-# Ensure you have a compatible CUDA toolkit installed
-pip install vllm
+pip install -U vllm
+
+vllm serve deepseek-ai/DeepSeek-R1-Distill-Qwen-7B \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 \
+  --max-model-len 16384 \
+  --enable-reasoning \
+  --reasoning-parser deepseek_r1 \
+  --enable-prefix-caching \
+  --enable-chunked-prefill
 ```
 
-### vLLMによるデプロイメント
+24 GB GPU で 14B AWQ を動かす場合は Marlin カーネルを指定します。
 
-DeepSeek-R1またはその蒸留されたバリアントをvLLMでデプロイするには、Python APIを使用するか、サーバーを起動します。
+```bash
+vllm serve casperhansen/deepseek-r1-distill-qwen-14b-awq \
+  --quantization awq_marlin \
+  --dtype half \
+  --max-model-len 16384 \
+  --gpu-memory-utilization 0.90 \
+  --enable-reasoning \
+  --reasoning-parser deepseek_r1
+```
 
-#### Python APIの例
+### 2. Python で `reasoning_content` と `content` を分離取得する
+
+`--reasoning-parser deepseek_r1` を有効にすると、`<think>` 部分が `delta.reasoning_content`、最終回答が `delta.content` に分離されます。推奨設定は **`temperature=0.6`**, **`top_p=0.95`**、`system` メッセージ回避、`max_tokens >= 2048` です。
 
 ```python
-from vllm import LLM, SamplingParams
+# client_r1.py
+from openai import OpenAI
 
-# Model ID from Hugging Face Hub. Replace with your specific DeepSeek-R1 variant.
-# For AWQ, ensure the model is either pre-quantized or vLLM supports on-the-fly AWQ for it.
-model_id = "deepseek-ai/deepseek-llm-7b-base" # Example, use a distilled/quantized version for production
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
 
-# Initialize the LLM engine
-# For AWQ, you'd typically specify quantization="awq" if the model supports it or is pre-quantized.
-# For FP8, you'd need TensorRT-LLM integration or a custom vLLM build.
-llm = LLM(
-    model=model_id,
-    tensor_parallel_size=1, # Number of GPUs to use for tensor parallelism
-    dtype="auto",           # Automatically detect dtype (e.g., bfloat16, float16)
-    gpu_memory_utilization=0.9, # Max GPU memory to use
-    quantization="awq"      # Specify AWQ quantization if using an AWQ model
-)
-
-# Define sampling parameters
-sampling_params = SamplingParams(
-    temperature=0.7,
+stream = client.chat.completions.create(
+    model="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
+    messages=[
+        {
+            "role": "user",
+            "content": (
+                "Prove why a 7B GQA model with 4 KV heads and 128 head_dim uses "
+                "less KV cache per token than an MHA model with 28 heads. "
+                "Show the exact bytes per token per layer in BF16."
+            ),
+        }
+    ],
+    temperature=0.6,
     top_p=0.95,
-    max_tokens=256,
-    stop=["<|im_end|>", "User:"] # Example stop tokens for chat models
+    max_tokens=2048,
+    stream=True,
 )
 
-# Generate prompts
-prompts = [
-    "User: Explain the concept of PagedAttention in vLLM. Assistant:",
-    "User: What are the key differences between FP8 and AWQ quantization? Assistant:"
-]
-
-# Generate outputs
-outputs = llm.generate(prompts, sampling_params)
-
-# Print the outputs
-for i, output in enumerate(outputs):
-    prompt = output.prompt
-    generated_text = output.outputs[0].text
-    print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
-    print("-" * 80)
-
+in_reasoning = False
+for chunk in stream:
+    delta = chunk.choices[0].delta
+    reasoning = getattr(delta, "reasoning_content", None)
+    if reasoning:
+        if not in_reasoning:
+            print("\n--- THINKING ---")
+            in_reasoning = True
+        print(reasoning, end="", flush=True)
+    if delta.content:
+        if in_reasoning:
+            print("\n\n--- FINAL ANSWER ---")
+            in_reasoning = False
+        print(delta.content, end="", flush=True)
+print()
 ```
 
-#### vLLMサーバーのデプロイメント
+### 3. TensorRT-LLM を選ぶタイミング
 
-本番環境対応のAPIエンドポイントの場合：
+日々の検証と標準運用は **vLLM** が最も手軽です。モデルバージョンを固定した上で、Hopper / Blackwell GPU にて FP8 / FP4 による最後の 15〜30% のレイテンシ短縮を狙う段階で **TensorRT-LLM**（`trtllm-serve`）を検討するのが現実的です。
 
-```bash
-# Start the vLLM API server
-# Replace deepseek-ai/deepseek-llm-7b-base with your model path or HF ID.
-# --quantization awq for AWQ models.
-# --dtype bfloat16 for bfloat16 inference.
-python -m vllm.entrypoints.api_server \
-    --model deepseek-ai/deepseek-llm-7b-base \
-    --tensor-parallel-size 1 \
-    --gpu-memory-utilization 0.9 \
-    --port 8000 \
-    --host 0.0.0.0 \
-    --quantization awq # Use this if your model is AWQ quantized
-```
+---
 
-その後、`curl`またはPythonクライアントを使用して操作します。
+## 本番運用の注意点
 
-```python
-import requests
-import json
+1. **短いプロンプトで `<think>` を飛ばす:** `system` ロールを外し、ネイティブテンプレートによる `<think>\n` プリフィルを活かします。
+2. **`content` が `None` になる（`finish_reason="length"`）:** `max_tokens` が小さすぎると思考途中で上限に達します。`2048`〜`4096` 以上を割り当ててください。
+3. **マルチターン履歴に過去の `reasoning_content` を含めない:** 次ターンへ渡すのは最終 `content` のみとし、KV キャッシュ肥大化と推論劣化を防ぎます。
+4. **AWQ のスループットが出ない:** `awq` ではなく必ず `--quantization awq_marlin` を指定します。
 
-api_url = "http://localhost:8000/generate"
-headers = {"Content-Type": "application/json"}
+---
 
-payload = {
-    "prompt": "User: Explain the concept of PagedAttention in vLLM. Assistant:",
-    "sampling_params": {
-        "temperature": 0.7,
-        "top_p": 0.95,
-        "max_tokens": 256,
-        "stop": ["<|im_end|>", "User:"]
-    }
-}
+## よくある質問
 
-response = requests.post(api_url, headers=headers, data=json.dumps(payload))
-print(json.dumps(response.json(), indent=2))
-```
+<FAQ>
+  <Question>DeepSeek-R1 の推論強化学習では PPO と人間評価の報酬モデルが使われましたか？</Question>
+  <Answer>
+    いいえ。DeepSeek-R1 の推論 RL 段階では、PPO のような別個 Critic モデルを必要としない **GRPO** と、数式正誤や `<think>` 形式を判定するルールベース検証器が使われました。
+  </Answer>
 
-## FP8のためのTensorRT-LLMデプロイメント
+  <Question>24GB の RTX 3090 / 4090 に最適な DeepSeek-R1-Distill モデルはどれですか？</Question>
+  <Answer>
+    `DeepSeek-R1-Distill-Qwen-7B` や `Llama-8B` は `bfloat16` のまま 16K+ 文脈で快適に動きます。精度を優先する場合は 4bit AWQ 版の `DeepSeek-R1-Distill-Qwen-14B`（`--quantization awq_marlin`）を使うと重み約 8.5 GB で KV キャッシュ余力も十分に確保できます。
+  </Answer>
 
-特にNVIDIA GPUでのFP8量子化で最高のパフォーマンスを得るには、TensorRT-LLMが推奨されるソリューションです。これはLLMグラフを高度に最適化されたTensorRTエンジンにコンパイルします。
+  <Question>マルチターン会話で前ターンの `reasoning_content` を履歴に戻してはいけないのはなぜですか？</Question>
+  <Answer>
+    DeepSeek のチャットテンプレートは過去ターンの `<think>` を除外する前提で設計されています。古い思考過程を含めるとコンテキスト浪費・TTFT 悪化・過去の誤推論への引きずりが起きます。
+  </Answer>
+</FAQ>
 
-### 前提条件
+---
 
-*   NVIDIA GPU（ネイティブFP8アクセラレーションにはHopper以降）
-*   CUDA Toolkit
-*   TensorRT-LLMがインストールされていること（通常はソースまたはプリビルドされたコンテナから）
-
-### ワークフロー
-
-1.  **Hugging FaceモデルをTensorRT-LLM形式に変換:**
-    このステップでは、モデルの重みとアーキテクチャをTensorRT-LLMが理解し最適化できる形式に変換します。
-
-    ```bash
-    # Example for Llama-based models (DeepSeek-R1 distilled variants)
-    # Ensure you have the TensorRT-LLM environment set up.
-    # This script is usually part of the TensorRT-LLM examples.
-
-    # Clone TensorRT-LLM if you haven't
-    # git clone https://github.com/NVIDIA/TensorRT-LLM.git
-    # cd TensorRT-LLM
-    # pip install -e .
-
-    # Navigate to the examples directory
-    # cd examples/llama
-
-    # Convert the Hugging Face model.
-    # Replace deepseek-ai/deepseek-llm-7b-base with your model.
-    # --dtype float8 for FP8 quantization.
-    # --output_dir specifies where the TensorRT-LLM engine will be saved.
-    python convert_checkpoint.py \
-        --model_dir deepseek-ai/deepseek-llm-7b-base \
-        --output_dir ./tllm_deepseek_7b_fp8 \
-        --dtype float8 \
-        --tp_size 1 # Tensor parallelism size
-    ```
-
-2.  **TensorRT-LLMエンジンの構築:**
-    このステップでは、変換されたモデルを最適化されたTensorRTエンジンにコンパイルします。
-
-    ```bash
-    # Navigate to the TensorRT-LLM root directory
-    # cd TensorRT-LLM
-
-    # Build the engine
-    # Replace the path to your converted model.
-    # --max_batch_size, --max_input_len, --max_output_len are crucial for performance tuning.
-    # --dtype float8 for FP8.
-    # --workers for parallel compilation.
-    trtllm-build --checkpoint_dir ./tllm_deepseek_7b_fp8 \
-                 --output_dir ./tllm_deepseek_7b_fp8_engine \
-                 --gemm_plugin float8 \
-                 --max_batch_size 8 \
-                 --max_input_len 512 \
-                 --max_output_len 256 \
-                 --workers 1 \
-                 --dtype float8
-    ```
-
-3.  **TensorRT-LLMによる推論の実行:**
-    構築されたエンジンを推論に使用します。
-
-    ```python
-    import tensorrt_llm
-    from tensorrt_llm.runtime import ModelRunner
-    import torch
-
-    # Load the tokenizer
-    from transformers import AutoTokenizer
-    tokenizer = AutoTokenizer.from_pretrained("deepseek-ai/deepseek-llm-7b-base")
-
-    # Initialize the TensorRT-LLM runner
-    # Specify the engine directory and max_batch_size used during build.
-    runner = ModelRunner(
-        engine_dir='./tllm_deepseek_7b_fp8_engine',
-        lora_dir=None, # If using LoRA adapters
-        rank=0,
-        max_batch_size=8,
-        max_input_len=512,
-        max_output_len=256,
-        dtype='float8' # Must match the engine's dtype
-    )
-
-    prompts = [
-        "User: Explain the concept of PagedAttention in vLLM. Assistant:",
-        "User: What are the key differences between FP8 and AWQ quantization? Assistant:"
-    ]
-
-    # Tokenize prompts
-    input_ids = [tokenizer.encode(p, return_tensors="pt").cuda() for p in prompts]
-
-    # Generate outputs
-    # The `generate` method takes a list of input_ids tensors.
-    # It returns a list of output_ids tensors.
-    output_ids = runner.generate(
-        input_ids,
-        max_new_tokens=256,
-        temperature=0.7,
-        top_p=0.95,
-        stop_words_list=[tokenizer.encode("<|im_end|>", add_special_tokens=False),
-                         tokenizer.encode("User:", add_special_tokens=False)]
-    )
-
-    # Decode and print
-    for i, output in enumerate(output_ids):
-        generated_text = tokenizer.decode(output[0], skip_special_tokens=True)
-        print(f"Prompt: {prompts[i]!r}, Generated text: {generated_text!r}")
-        print("-" * 80)
-    ```
-
-## 本番環境での落とし穴とトラブルシューティング
-
-1.  **GPUメモリ不足（`CUDA out of memory`）:**
-    *   **原因:** モデルサイズ、バッチサイズ、`max_model_len` (vLLM)、または`max_input_len`/`max_output_len` (TensorRT-LLM) が利用可能なVRAMを超えている。
-    *   **修正:**
-        *   `tensor_parallel_size`を減らす（複数のGPUを使用している場合、正しく設定されていることを確認する）。
-        *   vLLMの`gpu_memory_utilization`を減らす（例：0.85に）。
-        *   `max_batch_size`を減らす。
-        *   `max_model_len` (vLLM) または`max_input_len`/`max_output_len` (TensorRT-LLM) を下げる。
-        *   より積極的な量子化を使用する（例：FP16の代わりにAWQ 4ビット、またはハードウェアがサポートしていればFP8）。
-        *   より小さな蒸留モデルに切り替える。
-        *   GPUハードウェアをアップグレードする。
-
-2.  **低スループット/高レイテンシ:**
-    *   **原因:** 最適でないバッチ処理、CPU-GPUデータ転送のボトルネック、非効率なモデルアーキテクチャ、またはハードウェアアクセラレーションの欠如。
-    *   **修正:**
-        *   GPU並列処理を活用するために、`max_batch_size`を増やす（メモリ制限まで）。
-        *   マルチGPUセットアップで`tensor_parallel_size`が正しく設定されていることを確認する。
-        *   `dtype`（例：`bfloat16`または`float16`）が使用されており、`float32`ではないことを確認する。
-        *   FP8の場合、Hopper/Blackwell GPUでTensorRT-LLMを使用していることを確認する。
-        *   CPUのボトルネック（例：トークン化速度）を確認する。
-        *   ボトルネックを特定するために`nvprof`または`NVIDIA Nsight Systems`でプロファイリングする。
-
-3.  **量子化後のモデル出力品質の劣化:**
-    *   **原因:** 積極的な量子化（例：適切なキャリブレーションなしのINT4）は精度損失につながる可能性がある。
-    *   **修正:**
-        *   AWQやFP8のような確立された量子化手法を適切なキャリブレーションとともに使用する。
-        *   量子化後に代表的な検証セットでモデルを評価する。
-        *   AWQを使用している場合、キャリブレーションデータセットが多様で、期待される入力の代表であることを確認する。
-        *   精度が重要である場合、わずかに積極的でない量子化（例：4ビットの代わりに8ビット）を検討する。
-
-4.  **TensorRT-LLMエンジンビルドの失敗:**
-    *   **原因:** 誤った`convert_checkpoint.py`引数、互換性のないモデルアーキテクチャ、または環境の問題。
-    *   **修正:**
-        *   `model_dir`、`dtype`、および`tp_size`引数を再確認する。
-        *   Hugging FaceモデルがTensorRT-LLMの変換スクリプト（例：Llama、Falconなど）と互換性があることを確認する。
-        *   TensorRT-LLMのインストールとCUDA環境を確認する。
-        *   特定のモデル変換要件については、TensorRT-LLMのドキュメントを確認する。
-        *   より詳細なエラーメッセージのために、ビルド中に詳細度を上げる（`--log_level verbose`）。
-
-5.  **vLLMの`stop_tokens`が期待通りに機能しない:**
-    *   **原因:** ストップシーケンスのトークンIDが間違っているか、モデルがストップシーケンスの一部であるトークンを生成するが、完全なシーケンスではない。
-    *   **修正:**
-        *   `stop`トークンが正しくトークン化されていることを確認する。例えば、`stop=["<|im_end|>", "User:"]`は生のトークンIDを使用する場合、`stop_token_ids=[tokenizer.encode("<|im_end|>", add_special_tokens=False), tokenizer.encode("User:", add_special_tokens=False)]`であるべきです。vLLMの`SamplingParams` `stop`引数は文字列マッチングを処理しますが、特定のトークンIDの場合、`stop_token_ids`の方が堅牢です。
-        *   まず、単純で曖昧さのないストップシーケンスでテストする。
-        *   モデルが部分的なストップシーケンスを生成する可能性があることに注意する。
-
-
-## こちらもおすすめ
-
-- [UnslothとLoRAによるDeepSeek R1のファインチューニング：メモリ効率の良い推論モデル](/ja/blog/deepseek-r1-fine-tuning-unsloth-lora)
-- [LoRAとUnslothによるLlama3のファインチューニング：開発者ガイド](/ja/blog/fine-tuning-llama-3-lora-unsloth-guide)
-- [AIコーディングアシスタント:2026年のベストプラクティス](/ja/blog/ai-coding-assistants)
-- [CursorとClaude Code：2026年に本当に勝つAIコーディングツールはどれか？](/ja/blog/cursor-and-claude)
-
-
-## 知識を確認する（インタラクティブクイズ）
+## 知識を確認する
 
 <Quiz questions={
   [
     {
-      "question": "開発チームは、推論レイテンシが最重要となるクリティカルなリアルタイムアプリケーションのためにDeepSeek-R1をデプロイしています。彼らはローカルデプロイメントとパフォーマンス最適化のためにvLLMとTensorRT-LLMの両方を検討しています。本番環境で推論レイテンシを最小限に抑えるために、これら2つのどちらを選択する際に最も重要な考慮事項は何ですか？",
+      "question": "DeepSeek-R1 で採用された Group Relative Policy Optimization（GRPO）は、標準の PPO と比べてどのように RL 学習時のメモリを大幅に削減しますか？",
       "options": [
-        "既存のPythonベースのMLパイプラインとの統合の容易さ。",
-        "DeepSeek-R1用の事前量子化済みモデルの利用可能性。",
-        "動的バッチ処理のオーバーヘッドと、特定のハードウェア向け静的コンパイルおよび最適化の比較。",
-        "モデルの重みに必要なGPUメモリの総フットプリント。"
-      ],
-      "correctAnswer": 2,
-      "explanation": "本番環境で推論レイテンシを最小限に抑えるには、動的バッチ処理（vLLMの強み）のオーバーヘッドと、特定のハードウェア向け静的コンパイルおよび最適化（TensorRT-LLMの強み）の比較が重要です。vLLMは動的バッチ処理によるスループットに優れていますが、TensorRT-LLMはモデルを特定のGPUに合わせた最適化されたエンジンにコンパイルすることで、*個々の*トークン生成レイテンシを低く抑えることが多く、これはリアルタイムアプリケーションにとって非常に重要です。統合の容易さや事前量子化済みモデルも重要ですが、生のレイテンシ最適化には二次的です。GPUメモリフットプリントは容量に関する懸念であり、単一のリクエストのレイテンシに直接関係するものではありません。"
-    },
-    {
-      "question": "DeepSeek-R1のトレーニング手法は、Chain-of-Thought (CoT) プロンプティングに触発された`<think>`ブロックを頻繁に使用し、明示的な推論ステップを強調しています。大量かつ低レイテンシのAPIにDeepSeek-R1の蒸留版（distilled variant）が使用される本番シナリオにおいて、この明示的な推論アプローチが、推論を暗黙的に学習するモデルと比較して潜在的なトレードオフは何ですか？",
-      "options": [
-        "追加の推論トレースデータによるモデルサイズの増加。",
-        "明示的な推論ステップの生成と処理による、推論あたりの計算コストの増加。",
-        "モデルの意思決定プロセスの解釈可能性の低下。",
-        "ドメイン固有の推論パターンに対するモデルのファインチューニングの困難さ。"
+        "すべてのアテンション層を凍結し、埋め込み層のみ学習する。",
+        "プロンプトごとにサンプリングした出力グループ内で報酬を正規化することで、独立した Critic（価値）ネットワークを不要にする。",
+        "すべての勾配を 1bit 二値へ量子化する。",
+        "強化学習をビームサーチに置き換える。"
       ],
       "correctAnswer": 1,
-      "explanation": "明示的な推論は解釈可能性と潜在的な精度を高めますが、これらの明示的な推論ステップ（`<think>`ブロックなど）を生成および処理することは、出力にトークンを追加し、推論あたりにより多くの計算サイクルを必要とします。これは直接的に計算コストの増加とレイテンシの増加につながり、大量かつ低レイテンシのAPIにとっては重要なトレードオフとなります。モデルサイズの増加は、*推論プロセス*自体よりも、全体のトレーニングデータの結果です。解釈可能性の低下は利点とは逆であり、明示的な推論はより明確なターゲットを提供するため、ファインチューニングは実際には*容易になる*可能性があります。"
+      "explanation": "PPO はポリシーと同規模の Critic ネットワークを要しますが、GRPO は $G$ 個の出力サンプルのグループ平均・標準偏差から直接アドバンテージを計算するため Critic が不要になります。"
+    },
+    {
+      "question": "`vllm serve --enable-reasoning --reasoning-parser deepseek_r1` で `DeepSeek-R1-Distill-Qwen-14B` を提供中、`max_tokens=256` でリクエストすると `content: null`・`finish_reason: 'length'` が返りました。原因は何ですか？",
+      "options": [
+        "ストリーミング時は推論パーサーが最終回答を削除するため。",
+        "モデルが 256 トークンすべてを `<think>` 思考（`reasoning_content`）で消費し、`</think>` と最終回答を出す前に上限に達したため。",
+        "AWQ 量子化が閉じタグの生成を禁止するため。",
+        "OpenAI クライアントでは `temperature=0` を指定しないと `content` が返らないため。"
+      ],
+      "correctAnswer": 1,
+      "explanation": "推論モデルは最終回答の前に `<think>` を生成するため、`max_tokens` が小さすぎると思考途中で終了して `content` が空になります。推論エンドポイントでは `max_tokens` を 2048〜4096 以上に設定してください。"
     }
   ]
 } />
 
+## こちらもおすすめ
 
-## よくある質問
-
-### Q1: DeepSeek-R1モデルをコンシューマーグレードのGPU（例：RTX 3090、4090）で実行できますか？
-
-A1: はい、特に蒸留および量子化されたバリアントは可能です。RTX 3090（24GB VRAM）または4090（24GB VRAM）は、4ビット（AWQ）に量子化された7B-13Bパラメータモデル、またはvLLMでFP16/BF16の7Bモデルの一部を快適に実行できます。より大きなモデルやFP8の場合、複数のGPUまたはより多くのVRAMが必要です。FP8でのTensorRT-LLMは主にHopper/Blackwell向けですが、FP16/BF16エンジンはコンシューマーカードでも実行できます。
-
-### Q2: DeepSeek-R1で`<think>`ブロックを使用することのパフォーマンスへの影響は何ですか？
-
-A2: `<think>`ブロックの明示的な生成は、生成されるトークンの総数を増加させ、推論レイテンシに直接影響します。しかし、このオーバーヘッドは、推論品質の向上とハルシネーションの削減によって正当化されることがよくあります。モデルのトレーニングは、これらのブロックが簡潔で関連性があることを保証します。レイテンシが重要なアプリケーションの場合、ユーザーに提示する前にこれらのブロックを後処理で削除するか、よりコンパクトな推論を生成するように蒸留モデルをファインチューニングすることができます。
-
-### Q3: ローカルデプロイメントでvLLMとTensorRT-LLMのどちらを選択すればよいですか？
-
-A3:
-*   **vLLM:** 使いやすさ、幅広いモデルサポート（Hugging Faceモデル）、効率的なバッチ処理（PagedAttention）に優れています。ほとんどのローカルデプロイメントの優れた出発点であり、AWQ量子化をうまくサポートします。
-*   **TensorRT-LLM:** NVIDIAのHopper/Blackwell GPUでのFP8において、最高のパフォーマンスと最低のレイテンシを提供します。より複雑なセットアップ（モデル変換、エンジンコンパイル）が必要であり、NVIDIAハードウェアに密接に結合しています。絶対的なピークパフォーマンスと最小のレイテンシが最優先で、互換性のあるハードウェアがある場合は、TensorRT-LLMを選択してください。
-
-### Q4: DeepSeek-R1の蒸留モデルをローカルでファインチューニングすることは可能ですか？
-
-A4: はい、十分なVRAM（24GB以上）を持つコンシューマーGPUで、より小さな蒸留モデル（例：7B）をファインチューニングすることは可能です。LoRA（Low-Rank Adaptation）やQLoRA（Quantized LoRA）のような技術は、メモリフットプリントを削減するために強く推奨されます。特定のタスクに合わせたデータセットと、Hugging Face `transformers`や`peft`のようなフレームワークが必要です。
-
-### Q5: vLLMとTensorRT-LLMにおける`tensor_parallel_size`の意味は何ですか？
-
-A5: `tensor_parallel_size`は、モデルのレイヤーまたはテンソルを分散させるGPUの数を指定します。
-*   **利点:** 単一のGPUに収まらないより大きなモデルを実行でき、計算を並列化することでスループットを向上させる可能性があります。
-*   **欠点:** GPU間の通信オーバーヘッドが発生し、最適に設定されていない場合やインターコネクトが遅い場合、パフォーマンスの向上が相殺されることがあります。ローカルデプロイメントの場合、テンソル並列処理で最高のパフォーマンスを得るには、GPUがNVLink経由で接続されていることを確認してください。単一のGPUしかない場合は、`tensor_parallel_size=1`を設定します。
+- [UnslothとLoRAによるDeepSeek R1のファインチューニング：メモリ効率の良い推論モデル](/ja/blog/deepseek-r1-fine-tuning-unsloth-lora)
+- [DeepSeek V3アーキテクチャ詳細解説：Multi-Head Latent Attention (MLA)、DeepSeekMoE、FP8混合精度](/ja/blog/deepseek-v3-multi-head-latent-attention-mla)
+- [LLM推論における連続動的バッチ処理：Orca、vLLM、TGIのレイテンシベンチマーク](/ja/blog/continuous-batching-llm-serving-orca-tgi-vllm)
+- [vLLM PagedAttention詳細解説：KVキャッシュメモリ断片化、チャンク化されたPrefillとPrefix Caching](/ja/blog/vllm-paged-attention-kv-cache-memory-fragmentation)

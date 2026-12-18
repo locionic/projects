@@ -2,477 +2,303 @@
 title: "Kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision"
 images: ['/static/images/deepseek-v3-multi-head-latent-attention-mla.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "deepseek", "llm", "machine-learning", "architecture"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: "Hướng dẫn toàn diện về kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision với kiến trúc cấp độ sản xuất và ví dụ code."
+summary: "Toán học chuẩn xác và mã PyTorch cho DeepSeek-V3: Multi-Head Latent Attention (MLA) với decoupled RoPE và hấp thụ ma trận, cân bằng tải bằng bias động trên 256 chuyên gia DeepSeekMoE và huấn luyện FP8 1x128/128x128."
 ---
 
-DeepSeek V3 đại diện cho một bước tiến đáng kể trong kiến trúc mô hình ngôn ngữ lớn (LLM), tích hợp các thành phần mới lạ giải quyết những thách thức mở rộng quy mô quan trọng về bộ nhớ, hiệu quả tính toán và độ ổn định khi huấn luyện. Tài liệu này phân tích chi tiết những đột phá cốt lõi: Multi-Head Latent Attention (MLA), hệ thống chuyên gia DeepSeekMoE và việc triển khai mạnh mẽ huấn luyện hỗn hợp độ chính xác FP8.
+DeepSeek-V3 (671 tỷ tham số tổng, **37 tỷ tham số kích hoạt mỗi token**, 61 lớp Transformer, $d_{\text{model}} = 7168$, $n_h = 128$ head) đạt hiệu năng hàng đầu với chi phí huấn luyện và suy luận chỉ bằng một phần nhỏ các mô hình cùng tầm nhờ đồng thiết kế ba trụ cột sát phần cứng:
+
+1. **Multi-Head Latent Attention (MLA)** với Decoupled RoPE và hấp thụ trọng số khi suy luận, giảm **98,2% bộ nhớ KV cache so với MHA chuẩn** (và 71,9% so với GQA-8).
+2. **DeepSeekMoE** (1 chuyên gia dùng chung + chọn top-8 trên 256 chuyên gia định tuyến) kết hợp **cân bằng tải không cần auxiliary loss bằng bias động**.
+3. **Huấn luyện FP8 hỗn hợp hạt mịn** (lưới `1×128` cho kích hoạt, khối `128×128` cho trọng số, cộng dồn FP32 định kỳ trên Hopper Tensor Cores) cùng **Multi-Token Prediction (MTP)**.
+
+Bài viết này đi thẳng vào các phương trình đúng nguyên bản và mã PyTorch chạy được cho từng cơ chế.
 
 <AudioPlayer src="/static/audio/deepseek-v3-multi-head-latent-attention-mla-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
-
 <InteractiveToolCard tool="llm-pricing" />
 
-## Multi-Head Latent Attention (MLA)
+---
 
-Việc bộ nhớ KV cache tăng theo cấp số nhân với độ dài chuỗi trong Multi-Head Attention (MHA) tiêu chuẩn là một nút thắt cổ chai chính đối với các LLM có ngữ cảnh dài. DeepSeek V3 giới thiệu Multi-Head Latent Attention (MLA) để giảm thiểu điều này bằng cách thực hiện nén chung hạng thấp của khóa và giá trị.
+## 1. Multi-Head Latent Attention (MLA)
 
-### Công thức toán học
+Trong Multi-Head Attention (MHA) tiêu chuẩn, chi phí tính toán attention tăng bậc hai $O(L^2)$ theo độ dài chuỗi $L$, còn **dung lượng KV cache tăng tuyến tính** theo $L$: $2 \cdot n_h \cdot d_h$ phần tử cho mỗi token trên mỗi lớp. Ở quy mô của DeepSeek-V3 ($n_h = 128$, $d_h = 128$), MHA chuẩn phải lưu $2 \times 128 \times 128 = 32.768$ giá trị mỗi token/lớp—nhanh chóng làm cạn băng thông HBM ở ngữ cảnh dài.
 
-Trong MHA tiêu chuẩn, đối với truy vấn `Q`, khóa `K` và giá trị `V`, đầu ra attention là:
-
-$$
-\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V
-$$
-
-KV cache lưu trữ `K` và `V` cho tất cả các token trước đó. Đối với độ dài chuỗi `L`, kích thước batch `B`, số lượng head `H` và chiều head `d_k`, kích thước KV cache là `2 * B * L * H * d_k`.
-
-MLA giới thiệu một phép chiếu không gian tiềm ẩn. Thay vì lưu trữ trực tiếp `K` và `V`, DeepSeek V3 chiếu chúng vào một không gian tiềm ẩn có chiều thấp hơn. Gọi `K_p` và `V_p` là các khóa và giá trị được chiếu, và `K_u` và `V_u` là các khóa và giá trị không được chiếu (hoặc gốc). Ý tưởng cốt lõi là học một xấp xỉ hạng thấp của các cặp KV.
-
-Phép chiếu có thể được hình dung là:
+MLA **không** nén $K$ và $V$ tách rời theo từng head. Thay vào đó, nó chiếu trạng thái ẩn $h_t \in \mathbb{R}^{d_{\text{model}}}$ xuống **một vector tiềm ẩn chung hạng thấp duy nhất** $c_t^{KV} \in \mathbb{R}^{d_c}$ ($d_c = 512$ trong DeepSeek-V3):
 
 $$
-K_p = K W_K^P \quad \text{and} \quad V_p = V W_V^P
+c_t^{KV} = W^{DKV} h_t \in \mathbb{R}^{d_c}
 $$
 
-trong đó `W_K^P` và `W_V^P` là các ma trận chiếu ánh xạ `d_k` đến một chiều tiềm ẩn nhỏ hơn nhiều `d_l`. KV cache sau đó lưu trữ `K_p` và `V_p`. Trong quá trình suy luận, `Q` được sử dụng để chú ý đến các biểu diễn nén này. Đầu ra sau đó được chiếu ngược lại hoặc được sử dụng theo cách kết hợp.
+Các khóa và giá trị nội dung theo từng head được tái tạo qua các ma trận chiếu lên $W^{UK}, W^{UV}$:
 
-Một công thức chính xác hơn liên quan đến một ma trận tiềm ẩn đã học `L` có hình dạng lần lượt là `(d_l, d_k)` và `(d_l, d_v)`. Cơ chế attention sau đó hoạt động trên các biểu diễn nén này. Điểm mấu chốt là thông tin cần thiết cho attention có thể được tóm tắt hiệu quả trong một không gian con có chiều thấp hơn.
+$$
+k_t^C = W^{UK} c_t^{KV}, \qquad v_t^C = W^{UV} c_t^{KV}
+$$
 
-DeepSeek V3 đạt được mức giảm 93% dung lượng bộ nhớ KV cache so với MHA tiêu chuẩn. Đây không phải là một phép lấy mẫu giảm đơn giản; đó là một phép nén đã học giữ lại thông tin quan trọng cho việc tính toán attention. Mức giảm này đạt được bằng cách đặt `d_l` nhỏ hơn đáng kể so với `d_k`. Ví dụ, nếu `d_k = 128` và `d_l = 8`, hệ số giảm là `128/8 = 16`, dẫn đến tiết kiệm bộ nhớ đáng kể.
+### Vì sao bắt buộc cần Decoupled RoPE để hấp thụ ma trận
+
+Khi suy luận, ta muốn **tránh mở rộng lại toàn bộ tensor $k_t^C$ và $v_t^C$ từ cache**. Xét tích vô hướng giữa truy vấn $q_{t,i}^C$ và khóa cũ $k_{j,i}^C$:
+
+$$
+(q_{t,i}^C)^T k_{j,i}^C = (q_{t,i}^C)^T \left(W_i^{UK} c_j^{KV}\right) = \left((W_i^{UK})^T q_{t,i}^C\right)^T c_j^{KV}
+$$
+
+Nhờ tính kết hợp của phép nhân ma trận, $(W_i^{UK})^T$ có thể **hấp thụ trực tiếp vào nhánh truy vấn** ($W^{UQ}$), để bước decode nhân trực tiếp với vector nén $c_j^{KV}$ nhỏ gọn trong cache! Tương tự, $W_i^{UV}$ hấp thụ được vào ma trận chiếu đầu ra $W^O$.
+
+**Vấn đề nảy sinh:** Rotary Position Embedding (RoPE) chèn ma trận xoay phụ thuộc vị trí $R_j$ vào giữa $q_{t,i}^C$ và $k_{j,i}^C$. Do $R_j$ không giao hoán với $W_i^{UK}$, áp RoPE thẳng vào $k_{j,i}^C$ sẽ phá vỡ phép hấp thụ ma trận.
+
+MLA giải quyết bằng **Decoupled RoPE**: tách riêng thông tin vị trí vào một khóa chia sẻ siêu nhỏ $k_t^R \in \mathbb{R}^{d_R}$ ($d_R = 64$, dùng chung cho cả 128 head) và truy vấn vị trí $q_{t,i}^R \in \mathbb{R}^{d_R}$, rồi nối hai phần lại:
+
+$$
+k_t^R = \text{RoPE}\!\left(W^{KR} h_t\right), \qquad k_{t,i} = \left[k_{t,i}^C ;\; k_t^R\right], \qquad q_{t,i} = \left[q_{t,i}^C ;\; q_{t,i}^R\right]
+$$
+
+Nhờ vậy, KV cache khi suy luận **chỉ cần lưu** cặp $[c_t^{KV};\; k_t^R]$:
+
+| Cơ chế Attention ($n_h=128, d_h=128$) | Số phần tử lưu / Token / Lớp | So với MHA |
+|---|---|---|
+| MHA tiêu chuẩn | $2 \times 128 \times 128 = 32.768$ | 100% |
+| GQA-8 ($n_{kv}=8$) | $2 \times 8 \times 128 = 2.048$ | 6,25% |
+| **DeepSeek-V3 MLA** ($d_c=512, d_R=64$) | $512 + 64 = \mathbf{576}$ | **1,76% (giảm 98,2%)** |
 
 ```mermaid
 flowchart TD
-    subgraph Input["Trạng thái ẩn đầu vào"]
-        H["Vector trạng thái ẩn (h_t)"]
-    end
+    H["Trạng thái ẩn h_t (d_model = 7168)"]
+    H -->|"W_DKV"| C["Vector tiềm ẩn chung c_t^KV (d_c = 512)"]
+    H -->|"W_KR + RoPE"| KR["Khóa RoPE tách rời k_t^R (d_R = 64, dùng chung)"]
 
-    subgraph StandardMHA["Cơ chế Multi-Head Attention tiêu chuẩn (MHA)"]
-        H --> K_MHA["Toàn bộ Keys (H × d_k)"]
-        H --> V_MHA["Toàn bộ Values (H × d_v)"]
-        K_MHA --> CacheMHA["KV Cache không nén<br/>(2 × B × L × H × d_k)<br/>⚠️ Tốn rất nhiều VRAM GPU"]
-        V_MHA --> CacheMHA
-    end
+    C --> Cache["MLA KV Cache: CHỈ lưu [c_t^KV ; k_t^R]<br/>576 giá trị/token/lớp (so với 32.768 của MHA)"]
+    KR --> Cache
 
-    subgraph DeepSeekMLA["Multi-Head Latent Attention của DeepSeek (MLA)"]
-        H --> DownProj["Phép chiếu giảm chiều Rank thấp (W_DKV)"]
-        DownProj --> CompressedKV["Vector tiềm ẩn nén (c_t^KV)<br/>Kích thước: d_c << H × d_k"]
-        H --> RoPEProj["Decoupled RoPE Key (k_t^R)<br/>Kích thước: d_R"]
+    H -->|"W_DQ -> W_UQ"| QC["Truy vấn nội dung q_t^C"]
+    H -->|"W_DQ -> W_QR + RoPE"| QR["Truy vấn RoPE q_t^R"]
 
-        CompressedKV --> MLACache["KV Cache nén<br/>(Chỉ lưu c_t^KV + k_t^R)<br/>⚡ Giảm 93% dung lượng VRAM!"]
-        RoPEProj --> MLACache
-
-        MLACache --> UpProj["Hấp thụ ma trận khi suy luận<br/>(W_UK, W_UV hấp thụ trực tiếp vào W_Q)"]
-        UpProj --> AttnCompute["Tính toán Attention tích vô hướng đa đầu"]
-    end
+    QC -->|"Hấp thụ W_UK^T vào truy vấn khi decode"| Score["Điểm Attention<br/>(q_abs · c^KV^T + q^R · k^R^T)"]
+    QR --> Score
+    Cache --> Score
+    Score -->|"Tổng trọng số trên c^KV, sau đó W_UV hấp thụ vào W_O"| Out["Chiếu đầu ra"]
 ```
 
-### Phác thảo triển khai (PyTorch)
+### Triển khai PyTorch: Nén tiềm ẩn chung + Decode hấp thụ ma trận
+
+Đoạn mã dưới đây chỉ lưu `(c_kv, k_r)` trong cache và thực thi bước decode hấp thụ trực tiếp trên không gian nén:
 
 ```python
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply rotary embeddings to the last dimension (even size)."""
+    x1, x2 = x[..., ::2], x[..., 1::2]
+    rotated = torch.stack((-x2, x1), dim=-1).flatten(-2)
+    return (x * cos) + (rotated * sin)
+
+
 class MultiHeadLatentAttention(nn.Module):
-    def __init__(self, embed_dim: int, num_heads: int, latent_dim: int, dropout: float = 0.0):
-        super().__init__()
-        self.embed_dim = embed_dim
-        self.num_heads = num_heads
-        self.head_dim = embed_dim // num_heads
-        self.latent_dim = latent_dim # d_l, significantly smaller than self.head_dim
-
-        if self.head_dim % 8 != 0:
-            raise ValueError(f"head_dim ({self.head_dim}) must be divisible by 8")
-        if latent_dim >= self.head_dim:
-            raise ValueError(f"latent_dim ({latent_dim}) must be smaller than head_dim ({self.head_dim}) for compression")
-
-        self.q_proj = nn.Linear(embed_dim, embed_dim, bias=False)
-        self.k_proj = nn.Linear(embed_dim, embed_dim, bias=False)
-        self.v_proj = nn.Linear(embed_dim, embed_dim, bias=False)
-        self.out_proj = nn.Linear(embed_dim, embed_dim, bias=False)
-
-        # Latent projection matrices for K and V
-        # These project from head_dim to latent_dim
-        self.k_latent_proj = nn.Linear(self.head_dim, self.latent_dim, bias=False)
-        self.v_latent_proj = nn.Linear(self.head_dim, self.latent_dim, bias=False)
-
-        # Latent reconstruction matrices for K and V (optional, or used for hybrid)
-        # These project from latent_dim back to head_dim
-        self.k_reconstruct_proj = nn.Linear(self.latent_dim, self.head_dim, bias=False)
-        self.v_reconstruct_proj = nn.Linear(self.latent_dim, self.head_dim, bias=False)
-
-        self.dropout = nn.Dropout(dropout)
-
-    def _shape(self, tensor: torch.Tensor, seq_len: int, bsz: int):
-        return tensor.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1, 2).contiguous()
-
-    def forward(
+    def __init__(
         self,
-        hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor = None,
-        past_key_value: tuple[torch.Tensor, torch.Tensor] = None,
-        output_attentions: bool = False,
-        use_cache: bool = False,
+        d_model: int = 1024,
+        n_heads: int = 16,
+        d_c_kv: int = 128,      # Chiều tiềm ẩn KV chung (512 trong V3)
+        d_c_q: int = 256,       # Chiều nén Query (1536 trong V3)
+        d_nope: int = 64,       # Chiều nội dung mỗi head (128 trong V3)
+        d_rope: int = 32,       # Chiều RoPE tách rời (64 trong V3)
+        d_v: int = 64,          # Chiều Value mỗi head (128 trong V3)
+    ):
+        super().__init__()
+        self.n_heads = n_heads
+        self.d_c_kv = d_c_kv
+        self.d_nope = d_nope
+        self.d_rope = d_rope
+        self.d_v = d_v
+        self.scale = (d_nope + d_rope) ** -0.5
+
+        self.w_dq = nn.Linear(d_model, d_c_q, bias=False)
+        self.q_norm = nn.RMSNorm(d_c_q)
+        self.w_uq = nn.Linear(d_c_q, n_heads * d_nope, bias=False)
+        self.w_qr = nn.Linear(d_c_q, n_heads * d_rope, bias=False)
+
+        self.w_dkv = nn.Linear(d_model, d_c_kv, bias=False)
+        self.kv_norm = nn.RMSNorm(d_c_kv)
+        self.w_uk = nn.Linear(d_c_kv, n_heads * d_nope, bias=False)
+        self.w_uv = nn.Linear(d_c_kv, n_heads * d_v, bias=False)
+        self.w_kr = nn.Linear(d_model, d_rope, bias=False)
+
+        self.w_o = nn.Linear(n_heads * d_v, d_model, bias=False)
+
+    def forward_decode_absorbed(
+        self,
+        h_t: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-        bsz, q_len, _ = hidden_states.size()
+        B, T, _ = h_t.shape
+        H = self.n_heads
 
-        query_states = self.q_proj(hidden_states)
-        key_states = self.k_proj(hidden_states)
-        value_states = self.v_proj(hidden_states)
+        c_kv = self.kv_norm(self.w_dkv(h_t))
+        k_r = apply_rope(self.w_kr(h_t).unsqueeze(1), cos, sin)
 
-        query_states = self._shape(query_states, q_len, bsz) # (bsz, num_heads, q_len, head_dim)
-        key_states = self._shape(key_states, q_len, bsz)     # (bsz, num_heads, q_len, head_dim)
-        value_states = self._shape(value_states, q_len, bsz)  # (bsz, num_heads, q_len, head_dim)
+        if kv_cache is not None:
+            prev_c_kv, prev_k_r = kv_cache
+            c_kv = torch.cat([prev_c_kv, c_kv], dim=1)
+            k_r = torch.cat([prev_k_r, k_r], dim=2)
+        new_cache = (c_kv, k_r)
 
-        # Project K and V to latent space for caching
-        # (bsz, num_heads, q_len, head_dim) -> (bsz, num_heads, q_len, latent_dim)
-        latent_key_states = self.k_latent_proj(key_states)
-        latent_value_states = self.v_latent_proj(value_states)
+        c_q = self.q_norm(self.w_dq(h_t))
+        q_nope = self.w_uq(c_q).view(B, T, H, self.d_nope).transpose(1, 2)
+        q_rope = self.w_qr(c_q).view(B, T, H, self.d_rope).transpose(1, 2)
+        q_rope = apply_rope(q_rope, cos, sin)
 
-        if past_key_value is not None:
-            # past_key_value stores latent_key_states and latent_value_states
-            latent_key_states = torch.cat([past_key_value[0], latent_key_states], dim=2)
-            latent_value_states = torch.cat([past_key_value[1], latent_value_states], dim=2)
+        # Hấp thụ W_UK^T vào q_nope -> tính thẳng trên c_kv mà không cần mở rộng K
+        w_uk = self.w_uk.weight.view(H, self.d_nope, self.d_c_kv)
+        q_absorbed = torch.einsum("bhtd,hdc->bhtc", q_nope, w_uk)
 
-        if use_cache:
-            # Store compressed latent states
-            present_key_value = (latent_key_states, latent_value_states)
-        else:
-            present_key_value = None
+        scores_content = torch.einsum("bhtc,blc->bhtl", q_absorbed, c_kv)
+        scores_rope = torch.einsum("bhtr,b1lr->bhtl", q_rope, k_r)
+        attn = F.softmax((scores_content + scores_rope) * self.scale, dim=-1)
 
-        # Reconstruct K and V from latent space for attention computation
-        # (bsz, num_heads, seq_len, latent_dim) -> (bsz, num_heads, seq_len, head_dim)
-        reconstructed_key_states = self.k_reconstruct_proj(latent_key_states)
-        reconstructed_value_states = self.v_reconstruct_proj(latent_value_states)
-
-        # Standard attention computation with reconstructed K and V
-        attn_weights = torch.matmul(query_states, reconstructed_key_states.transpose(2, 3)) / (self.head_dim**0.5)
-
-        if attention_mask is not None:
-            attn_weights = attn_weights + attention_mask
-
-        attn_weights = F.softmax(attn_weights, dim=-1)
-        attn_weights = self.dropout(attn_weights)
-
-        attn_output = torch.matmul(attn_weights, reconstructed_value_states)
-        attn_output = attn_output.transpose(1, 2).contiguous().view(bsz, q_len, self.embed_dim)
-
-        attn_output = self.out_proj(attn_output)
-
-        if output_attentions:
-            return attn_output, present_key_value, attn_weights
-        return attn_output, present_key_value
-
-# Example usage:
-# embed_dim = 1024
-# num_heads = 16
-# latent_dim = 64 # significantly smaller than head_dim = 1024/16 = 64. Let's make it 8.
-# mla_layer = MultiHeadLatentAttention(embed_dim=1024, num_heads=16, latent_dim=8)
-#
-# # Simulate input
-# batch_size = 2
-# seq_len = 128
-# hidden_states = torch.randn(batch_size, seq_len, embed_dim)
-#
-# # First pass (no past_key_value)
-# output, past_kv = mla_layer(hidden_states, use_cache=True)
-# print(f"Output shape: {output.shape}")
-# print(f"Past KV latent key shape: {past_kv[0].shape}") # (bsz, num_heads, seq_len, latent_dim)
-# print(f"Past KV latent value shape: {past_kv[1].shape}") # (bsz, num_heads, seq_len, latent_dim)
-#
-# # Subsequent pass (with past_key_value)
-# next_token_hidden_state = torch.randn(batch_size, 1, embed_dim)
-# next_output, next_past_kv = mla_layer(next_token_hidden_state, past_key_value=past_kv, use_cache=True)
-# print(f"Next output shape: {next_output.shape}")
-# print(f"Next Past KV latent key shape: {next_past_kv[0].shape}") # (bsz, num_heads, seq_len+1, latent_dim)
+        latent_out = torch.einsum("bhtl,blc->bhtc", attn, c_kv)
+        w_uv = self.w_uv.weight.view(H, self.d_v, self.d_c_kv)
+        head_out = torch.einsum("bhtc,hvc->bhtv", latent_out, w_uv)
+        out = self.w_o(head_out.transpose(1, 2).contiguous().view(B, T, H * self.d_v))
+        return out, new_cache
 ```
 
-Phác thảo triển khai này minh họa ý tưởng cốt lõi: `latent_key_states` và `latent_value_states` được lưu trữ trong KV cache, có `latent_dim` thay vì `head_dim`. Trong quá trình tính toán attention, chúng được tái tạo lại thành `head_dim` bằng cách sử dụng `k_reconstruct_proj` và `v_reconstruct_proj`. Việc triển khai DeepSeek V3 thực tế có thể liên quan đến các phép chiếu đã học phức tạp hơn và có thể là một cơ chế attention lai, nhưng nguyên tắc lưu trữ không gian tiềm ẩn hạng thấp vẫn được giữ nguyên.
+---
 
-## DeepSeekMoE: Phân đoạn chuyên gia chi tiết
+## 2. DeepSeekMoE & Cân bằng tải không cần Auxiliary Loss
 
-DeepSeek V3 sử dụng kiến trúc Mixture-of-Experts (MoE), DeepSeekMoE, giúp tăng cường đáng kể dung lượng mô hình mà không làm tăng tỷ lệ chi phí tính toán trong quá trình suy luận. Một đổi mới quan trọng là phân đoạn chuyên gia chi tiết và cơ chế cân bằng tải mới lạ.
+Từ lớp thứ 4 trở đi, DeepSeek-V3 thay FFN dày đặc bằng kiến trúc **DeepSeekMoE hạt mịn**:
 
-### Tổng quan kiến trúc
+- **1 chuyên gia dùng chung (shared expert)** luôn chạy cho mọi token để giữ kiến thức nền chung.
+- **256 chuyên gia định tuyến (routed experts)**, mỗi token kích hoạt **top-8** ($K_r = 8$).
+- **Định tuyến giới hạn nút (node-limited routing):** Mỗi token chỉ gửi tới tối đa $M = 4$ nút máy chủ nhằm giới hạn lưu lượng InfiniBand all-to-all.
 
-DeepSeekMoE sử dụng một lớp MoE thưa thớt, trong đó mỗi token được định tuyến đến một số ít chuyên gia (ví dụ: 2 trong số 64). Không giống như các thiết lập MoE truyền thống thường định tuyến đến một số lượng chuyên gia cố định, DeepSeekMoE giới thiệu một cách tiếp cận năng động và chi tiết hơn.
+### Cơ chế bias động $b_i$ (Auxiliary-Loss-Free Load Balancing)
 
-Kiến trúc bao gồm:
-1.  **Chuyên gia chia sẻ**: Một tập hợp con các chuyên gia luôn hoạt động cho tất cả các token. Điều này đảm bảo một mức xử lý cơ bản và có thể nắm bắt các tính năng chung.
-2.  **Chuyên gia được định tuyến**: Một nhóm lớn hơn các chuyên gia, từ đó một bộ định tuyến chọn một vài (ví dụ: 1 hoặc 2) cho mỗi token dựa trên đầu vào của nó.
+Thay vì cộng hàm phạt auxiliary loss lớn làm giảm chất lượng ngôn ngữ, bài báo DeepSeek-V3 công bố cơ chế dùng một **vector bias động $b_i$** cập nhật ngoài lan truyền ngược:
 
-Cách tiếp cận lai này kết hợp lợi ích của các mô hình dày đặc (thông qua các chuyên gia chia sẻ) với khả năng mở rộng của MoE thưa thớt (thông qua các chuyên gia được định tuyến).
-
-### Cân bằng tải không cần Auxiliary-Loss
-
-Một thách thức phổ biến trong huấn luyện MoE là sự mất cân bằng chuyên gia, trong đó một vài chuyên gia trở nên chiếm ưu thế, dẫn đến việc sử dụng kém hiệu quả các chuyên gia khác. Các giải pháp truyền thống liên quan đến các thuật ngữ auxiliary loss để khuyến khích sử dụng chuyên gia cân bằng. DeepSeek V3 giới thiệu một cơ chế cân bằng tải không cần auxiliary loss.
-
-Ý tưởng cốt lõi là điều chỉnh động các xác suất định tuyến hoặc lựa chọn chuyên gia dựa trên tải chuyên gia theo thời gian thực trong quá trình huấn luyện. Điều này có thể đạt được bằng cách:
-
-*   **Điều chỉnh hệ số dung lượng**: Hệ số dung lượng cho mỗi chuyên gia (số lượng token mà nó có thể xử lý) được điều chỉnh động dựa trên tải lịch sử của nó. Các chuyên gia bị quá tải liên tục có thể bị giảm dung lượng hiệu quả cho các quyết định định tuyến trong tương lai, đẩy các token đến các chuyên gia ít được sử dụng hơn.
-*   **Regularization bộ định tuyến**: Đầu ra của bộ định tuyến (logits để lựa chọn chuyên gia) có thể được regularize để khuyến khích phân phối token đồng đều hơn, mà không cần thêm một thuật ngữ loss riêng biệt. Điều này có thể liên quan đến các kỹ thuật như temperature scaling hoặc entropy regularization được áp dụng trực tiếp vào đầu ra của bộ định tuyến trong quá trình forward pass.
-*   **Token Dropping với phản hồi**: Nếu dung lượng của một chuyên gia bị vượt quá, các token có thể bị loại bỏ. Phản hồi từ các token bị loại bỏ này có thể ngầm hướng dẫn bộ định tuyến tránh làm quá tải chuyên gia đó trong các bước tiếp theo.
-
-Cơ chế chính xác trong DeepSeek V3 là độc quyền nhưng được mô tả là "không cần auxiliary loss", ngụ ý một cơ chế nội tại trong việc định tuyến hoặc quản lý dung lượng. Điều này đơn giản hóa mục tiêu huấn luyện và tránh điều chỉnh siêu tham số cho trọng số auxiliary loss.
-
-### Thông lượng trên NVIDIA H100/H800
-
-Mô hình kích hoạt thưa thớt của DeepSeekMoE rất có lợi cho thông lượng suy luận, đặc biệt trên các bộ tăng tốc như NVIDIA H100/H800. Các GPU này vượt trội trong xử lý song song và có băng thông bộ nhớ cao.
-
-*   **Kích hoạt thưa thớt**: Chỉ một phần nhỏ tổng số tham số chuyên gia được kích hoạt cho mỗi token, giảm số lượng tham số hoạt động và truy cập bộ nhớ.
-*   **Thực thi chuyên gia song song**: Nhiều chuyên gia có thể xử lý token song song. Với Tensor Cores và số lượng SM lớn của H100, sự song song này được khai thác hiệu quả.
-*   **Batching động**: DeepSeekMoE có thể được kết hợp hiệu quả với các chiến lược batching động. Các token được định tuyến đến cùng một chuyên gia có thể được nhóm lại với nhau, cải thiện việc sử dụng.
-*   **Kernel được tối ưu hóa**: Các kernel CUDA tùy chỉnh cho định tuyến MoE và thực thi chuyên gia là rất quan trọng để tối đa hóa thông lượng. DeepSeek V3 có thể tận dụng các kernel được tối ưu hóa cao cho cấu trúc MoE cụ thể của nó.
-
-Thiết kế này cho phép DeepSeek V3 đạt được thông lượng suy luận cao, làm cho nó trở nên thực tế để triển khai trong thế giới thực mặc dù tổng số tham số khổng lồ của nó.
-
-## Huấn luyện hỗn hợp độ chính xác FP8
-
-DeepSeek V3 tận dụng huấn luyện hỗn hợp độ chính xác FP8 để tăng tốc huấn luyện và giảm dung lượng bộ nhớ mà không ảnh hưởng đến chất lượng mô hình. Điều này rất quan trọng để huấn luyện các mô hình với hàng nghìn tỷ tham số.
-
-### Định dạng FP8
-
-GPU NVIDIA H100 hỗ trợ hai định dạng FP8:
-1.  **E4M3**: 4 bit mũ, 3 bit mantissa, 1 bit dấu. Tập trung vào phạm vi, phù hợp cho trọng số và kích hoạt.
-2.  **E5M2**: 5 bit mũ, 2 bit mantissa, 1 bit dấu. Tập trung vào độ chính xác, phù hợp cho gradient.
-
-DeepSeek V3 có thể sử dụng E4M3 cho trọng số và kích hoạt, và E5M2 cho gradient, hoặc lựa chọn động dựa trên đặc điểm tensor.
-
-### Độ ổn định khi huấn luyện
-
-Huấn luyện với FP8 đặt ra những thách thức do giảm phạm vi số và độ chính xác, có thể dẫn đến:
-*   **Tràn/Tràn dưới**: Các giá trị vượt quá phạm vi có thể biểu diễn.
-*   **Gradient biến mất/bùng nổ**: Mất độ chính xác trong gradient.
-
-DeepSeek V3 giải quyết những vấn đề này thông qua:
-
-1.  **Dynamic Scaling (Loss Scaling)**: Loss được nhân lên một hệ số lớn trước khi tính toán gradient. Điều này di chuyển các giá trị gradient nhỏ vào một phạm vi có thể biểu diễn cho FP8. Sau khi tính toán gradient trong FP8, chúng được chia lại trước khi cập nhật trọng số chính FP32.
-    *   **Thuật toán**:
-        *   Forward pass: Tính toán kích hoạt và loss trong FP16/FP8.
-        *   Scale loss: `scaled_loss = loss * scale_factor`.
-        *   Backward pass: Tính toán gradient của `scaled_loss` đối với trọng số FP16/FP8.
-        *   Unscale gradient: `unscaled_gradients = scaled_gradients / scale_factor`.
-        *   Cập nhật trọng số chính FP32 bằng cách sử dụng `unscaled_gradients`.
-        *   Điều chỉnh `scale_factor` động: tăng nếu không có tràn, giảm nếu phát hiện tràn.
-
-2.  **Per-Tensor/Per-Axis Quantization**: Thay vì một hệ số scaling toàn cục, DeepSeek V3 có thể sử dụng lượng tử hóa chi tiết hơn.
-    *   **Per-Tensor**: Một hệ số scaling duy nhất cho toàn bộ tensor.
-    *   **Per-Axis (hoặc Per-Channel)**: Một hệ số scaling riêng biệt cho mỗi hàng/cột/kênh của một tensor. Điều này cho phép thích ứng tốt hơn với các phân phối giá trị khác nhau trong một tensor. DeepSeek V3 có thể sử dụng scaling per-tensor cho kích hoạt và scaling per-axis cho trọng số, hoặc kết hợp.
-
-3.  **Trạng thái tối ưu hóa mạnh mẽ**: Duy trì trạng thái tối ưu hóa (ví dụ: các moment thứ nhất và thứ hai của Adam) trong FP32 là rất quan trọng. Cập nhật các trạng thái này bằng gradient FP8 và sau đó chuyển lại sang FP8 để cập nhật trọng số có thể dẫn đến sự mất ổn định. DeepSeek V3 đảm bảo rằng các trạng thái này được giữ ở độ chính xác cao hơn (FP32 hoặc BFloat16) để duy trì độ ổn định huấn luyện lâu dài.
-
-4.  **Triển khai Kernel cẩn thận**: Các kernel CUDA tùy chỉnh là rất cần thiết cho các hoạt động FP8 hiệu quả và ổn định, bao gồm các phép nhân ma trận và giảm độ chính xác hỗn hợp. Các kernel này xử lý việc chuyển đổi, scaling và tích lũy với chi phí tối thiểu và độ ổn định số tối đa.
-
-### Đoạn mã: FP8 Mixed Precision (Khái niệm)
-
-Đây là một biểu diễn khái niệm, vì huấn luyện FP8 thực tế liên quan đến việc tích hợp sâu với các framework như `torch.cuda.amp` của PyTorch và Transformer Engine của NVIDIA.
+1. Tính độ tương hợp sigmoid $s_{i,t} = \sigma(u_t^T e_i)$ cho 256 chuyên gia.
+2. Chọn top-8 dựa trên điểm **có cộng bias** $s_{i,t} + b_i$.
+3. Tính trọng số trộn đầu ra từ điểm **không cộng bias** $s_{i,t}$ chuẩn hóa trên 8 chuyên gia được chọn.
+4. Sau mỗi bước huấn luyện: nếu chuyên gia $i$ quá tải thì $b_i \leftarrow b_i - \gamma$, nếu thiếu tải thì $b_i \leftarrow b_i + \gamma$ ($\gamma = 0{,}001$, giảm về $0$ ở giai đoạn cuối).
 
 ```python
 import torch
 import torch.nn as nn
-from torch.cuda.amp import GradScaler, autocast
-import os
 
-# Assume a simple model for demonstration
-class SimpleModel(nn.Module):
-    def __init__(self, input_dim, output_dim):
+
+class DeepSeekV3MoERouter(nn.Module):
+    def __init__(self, d_model: int, n_routed: int = 256, top_k: int = 8, gamma: float = 1e-3):
         super().__init__()
-        self.linear1 = nn.Linear(input_dim, 512)
-        self.relu = nn.ReLU()
-        self.linear2 = nn.Linear(512, output_dim)
+        self.n_routed = n_routed
+        self.top_k = top_k
+        self.gamma = gamma
+        self.gate = nn.Linear(d_model, n_routed, bias=False)
+        self.register_buffer("expert_bias", torch.zeros(n_routed))
 
-    def forward(self, x):
-        return self.linear2(self.relu(self.linear1(x)))
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        affinities = torch.sigmoid(self.gate(x))
+        routing_scores = affinities + self.expert_bias
 
-# Configuration for FP8 (conceptual, actual implementation uses Transformer Engine)
-# In a real DeepSeek V3 setup, this would be managed by a specialized library
-# like NVIDIA's Transformer Engine which handles FP8 conversions and kernels.
-# For demonstration, we'll use autocast with bfloat16 as a proxy for mixed precision.
-# True FP8 requires specific hardware support and libraries.
+        _, topk_idx = torch.topk(routing_scores, k=self.top_k, dim=-1)
+        topk_weights = torch.gather(affinities, dim=-1, index=topk_idx)
+        topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-9)
+        return topk_idx, topk_weights
 
-def train_with_fp8_mixed_precision(model: nn.Module, data_loader, epochs: int = 1):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model.to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
-    criterion = nn.CrossEntropyLoss()
-
-    # Initialize GradScaler for automatic loss scaling
-    # For FP8, this scaler would be more sophisticated, potentially
-    # integrated with Transformer Engine's FP8 management.
-    scaler = GradScaler()
-
-    print(f"Training on device: {device}")
-
-    for epoch in range(epochs):
-        model.train()
-        total_loss = 0
-        for batch_idx, (inputs, targets) in enumerate(data_loader):
-            inputs, targets = inputs.to(device), targets.to(device)
-
-            optimizer.zero_grad()
-
-            # Autocast enables mixed precision. For FP8, this would involve
-            # specific FP8 types and kernels from Transformer Engine.
-            # Here, we use bfloat16 as a common mixed-precision type.
-            with autocast(dtype=torch.bfloat16): # Or torch.float8_e4m3fn, etc. if supported
-                outputs = model(inputs)
-                loss = criterion(outputs, targets)
-
-            # Scales loss to prevent numerical underflow in FP16/FP8 gradients
-            scaler.scale(loss).backward()
-
-            # Unscales gradients and calls optimizer.step()
-            # If gradients are NaN or Inf, skips the step.
-            scaler.step(optimizer)
-
-            # Updates the scale for next iteration
-            scaler.update()
-
-            total_loss += loss.item()
-
-            if batch_idx % 100 == 0:
-                print(f"Epoch {epoch+1}, Batch {batch_idx}, Loss: {loss.item():.4f}")
-
-        print(f"Epoch {epoch+1} finished. Average Loss: {total_loss / len(data_loader):.4f}")
-
-# Dummy data loader for demonstration
-class DummyDataset(torch.utils.data.Dataset):
-    def __init__(self, num_samples, input_dim, output_dim):
-        self.num_samples = num_samples
-        self.input_dim = input_dim
-        self.output_dim = output_dim
-        self.data = torch.randn(num_samples, input_dim)
-        self.labels = torch.randint(0, output_dim, (num_samples,))
-
-    def __len__(self):
-        return self.num_samples
-
-    def __getitem__(self, idx):
-        return self.data[idx], self.labels[idx]
-
-if __name__ == "__main__':
-    if not torch.cuda.is_available():
-        print("CUDA not available. Skipping FP8 training demonstration.")
-    else:
-        input_dim = 768
-        output_dim = 100
-        num_samples = 10000
-        batch_size = 32
-
-        model = SimpleModel(input_dim, output_dim)
-        dataset = DummyDataset(num_samples, input_dim, output_dim)
-        data_loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=True)
-
-        print("Starting FP8 mixed precision training simulation...")
-        train_with_fp8_mixed_precision(model, data_loader, epochs=2)
-        print("FP8 mixed precision training simulation complete.")
+    @torch.no_grad()
+    def update_load_balance_bias(self, topk_idx: torch.Tensor) -> None:
+        counts = torch.bincount(topk_idx.reshape(-1), minlength=self.n_routed).float()
+        avg_load = counts.mean()
+        load_error = avg_load - counts
+        self.expert_bias.add_(self.gamma * torch.sign(load_error))
 ```
 
-## So sánh kiến trúc
+---
 
-| Tính năng                 | MHA tiêu chuẩn                              | DeepSeek V3 MLA                                  | MoE tiêu chuẩn                                  | DeepSeek V3 DeepSeekMoE                          | Độ chính xác hỗn hợp FP16/BF16                   | DeepSeek V3 Độ chính xác hỗn hợp FP8             |
-|:------------------------|:-------------------------------------------|:-------------------------------------------------|:-----------------------------------------------|:-------------------------------------------------|:-------------------------------------------------|:-------------------------------------------------|
-| Bộ nhớ KV Cache         | `O(L * H * d_k)`                            | `O(L * H * d_l)` (`d_l << d_k`)                  | N/A (lớp FFN)                                  | N/A (lớp FFN)                                    | Cao hơn                                          | Thấp nhất                                        |
-| Giảm KV Cache           | 0%                                         | ~93%                                             | N/A                                            | N/A                                              | N/A                                              | N/A                                              |
-| Cơ chế Attention         | Trực tiếp `Q K^T V`                          | `Q (K_reconstructed)^T V_reconstructed`          | N/A                                            | N/A                                              | N/A                                              | N/A                                              |
-| Cấu trúc chuyên gia     | N/A (FFN dày đặc)                          | N/A                                              | Tất cả các chuyên gia được định tuyến, thường là số lượng cố định | Chuyên gia chia sẻ + được định tuyến, chi tiết | N/A                                              | N/A                                              |
-| Cân bằng tải            | N/A                                        | N/A                                              | Thường yêu cầu auxiliary loss                   | Không cần auxiliary loss, điều chỉnh động        | N/A                                              | N/A                                              |
-| Bộ nhớ huấn luyện       | Cao                                        | Cao (MLA không giảm nhiều bộ nhớ huấn luyện)     | Cao (tất cả các chuyên gia được tải)            | Thấp hơn (kích hoạt thưa thớt)                   | Giảm từ FP32                                     | Giảm đáng kể từ FP16/BF16                        |
-| Tốc độ huấn luyện       | Cơ bản                                     | Tương tự MHA (MLA thêm một số phép toán)         | Chậm hơn do auxiliary loss, chi phí định tuyến | Nhanh hơn do định tuyến hiệu quả, không có aux loss | Nhanh hơn FP32                                   | Nhanh nhất                                       |
-| Độ ổn định số           | Cao (FP32)                                 | Cao (FP32/BF16 cho các phép toán cốt lõi)         | Trung bình (aux loss có thể khó)                 | Cao (mục tiêu đơn giản hơn)                     | Tốt với GradScaler                               | Yêu cầu các kỹ thuật tiên tiến (scaling động, per-tensor/axis) |
-| Yêu cầu phần cứng        | GPU tiêu chuẩn                             | GPU tiêu chuẩn, hưởng lợi từ băng thông bộ nhớ cao | GPU tiêu chuẩn, hưởng lợi từ VRAM cao           | H100/H800 để đạt thông lượng tối ưu              | GPU tiêu chuẩn                                   | H100/H800 để hỗ trợ FP8 gốc                       |
+## 3. Huấn luyện FP8 hạt mịn & Multi-Token Prediction (MTP)
 
-## Những vấn đề và cách khắc phục trong sản xuất
+Để huấn luyện thuần E4M3 FP8 ổn định trên cụm NVIDIA H800 mà không nổ loss, DeepSeek-V3 áp dụng ba kỹ thuật phần cứng cụ thể:
 
-1.  **Lỗi/Phân kỳ KV Cache của MLA**:
-    *   **Chế độ lỗi**: Trong các chuỗi suy luận dài, các khóa/giá trị được tái tạo từ không gian tiềm ẩn có thể tích lũy lỗi, dẫn đến chất lượng attention bị suy giảm hoặc đầu ra rác hoàn toàn. Điều này đặc biệt đúng nếu các ma trận chiếu tiềm ẩn `W_K^P`, `W_V^P` hoặc ma trận tái tạo `W_K^R`, `W_V^R` không đủ biểu cảm hoặc được huấn luyện kém.
-    *   **Cách khắc phục**:
-        *   **Giám sát Norm của không gian tiềm ẩn**: Trong quá trình huấn luyện, giám sát norm của các biểu diễn tiềm ẩn và các tái tạo của chúng. Sự khác biệt lớn hoặc norm bùng nổ cho thấy các vấn đề.
-        *   **Regularization**: Áp dụng regularization (ví dụ: L2, dropout) cho các lớp chiếu/tái tạo tiềm ẩn để ngăn chặn overfitting và khuyến khích các biểu diễn mạnh mẽ.
-        *   **Attention lai**: Đối với các token quan trọng hoặc ở các khoảng thời gian cụ thể, hãy xem xét một cách tiếp cận lai trong đó một tỷ lệ nhỏ các token sử dụng MHA đầy đủ, hoặc định kỳ "làm mới" cache tiềm ẩn bằng các khóa/giá trị độ chính xác đầy đủ.
-        *   **Fine-tuning**: Nếu được huấn luyện trước, hãy fine-tune các thành phần MLA trên một tập dữ liệu đa dạng, ngữ cảnh dài.
+1. **Lượng tử hóa theo ô/khối mịn:** Kích hoạt được chia tỷ lệ theo ô **`1×128`** và trọng số theo khối **`128×128`**, cô lập các giá trị ngoại lai (outlier) mà không phải hạ về BF16.
+2. **Đẩy cộng dồn lên thanh ghi FP32 trên Hopper:** Lệnh FP8 WGMMA của Hopper chỉ giữ độ chính xác phần định trị ~14 bit khi cộng dồn nội bộ; DeepSeek-V3 đẩy tổng cục bộ sang thanh ghi FP32 mỗi $N_C = 128$ phần tử (4 chu kỳ WGMMA) để giữ độ chính xác tương đương BF16.
+3. **Giữ BF16/FP32 có chọn lọc:** Embedding, output head, cổng định tuyến MoE, RMSNorm và các toán tử attention vẫn chạy ở BF16/FP32.
 
-2.  **Mất cân bằng chuyên gia của DeepSeekMoE (ngay cả khi không có auxiliary loss)**:
-    *   **Chế độ lỗi**: Mặc dù có cơ chế không cần auxiliary loss, một số chuyên gia vẫn có thể bị sử dụng quá mức hoặc kém hiệu quả, dẫn đến suy giảm hiệu suất hoặc thậm chí sụp đổ huấn luyện nếu một chuyên gia nhận quá ít hoặc quá nhiều token. Cơ chế "không cần auxiliary loss" có thể dựa vào các tín hiệu ngầm đôi khi có thể thất bại.
-    *   **Cách khắc phục**:
-        *   **Điều chỉnh nhiệt độ bộ định tuyến**: Thử nghiệm với tham số nhiệt độ trong softmax của bộ định tuyến (nếu có thể áp dụng). Nhiệt độ cao hơn khuyến khích phân phối đồng đều hơn.
-        *   **Giám sát hệ số dung lượng**: Ghi nhật ký và trực quan hóa phân phối token thực tế cho mỗi chuyên gia và các điều chỉnh hệ số dung lượng. Nếu một số chuyên gia liên tục đạt giới hạn dung lượng hoặc vẫn trống, hãy điều tra các tính năng đầu vào của bộ định tuyến.
-        *   **Kiến trúc bộ định tuyến**: Nếu bộ định tuyến là một lớp tuyến tính đơn giản, hãy xem xét một bộ định tuyến phức tạp hơn (ví dụ: multi-layer perceptron) có thể học các chính sách định tuyến sắc thái hơn.
-        *   **Chiến lược Batching**: Đảm bảo rằng chiến lược batching không vô tình làm sai lệch phân phối token đối với các chuyên gia cụ thể.
+Song song đó, mục tiêu **Multi-Token Prediction (MTP)** (độ sâu $D=1$) huấn luyện thêm nhánh dự đoán token $t+2$, vừa tăng mật độ tín hiệu học vừa có thể tái sử dụng làm đầu nháp speculative decoding khi triển khai suy luận.
 
-3.  **Mất ổn định/NaNs trong huấn luyện FP8**:
-    *   **Chế độ lỗi**: Loss của mô hình bùng nổ thành `NaN` hoặc `Inf` trong quá trình huấn luyện FP8, hoặc mô hình không hội tụ. Điều này thường do tràn/tràn dưới số hoặc mất độ chính xác trong gradient.
-    *   **Cách khắc phục**:
-        *   **Gỡ lỗi Loss Scaling**: `GradScaler` trong PyTorch AMP (hoặc tương đương trong Transformer Engine) điều chỉnh động hệ số scale. Nếu `NaN` xuất hiện, hệ số scale có thể quá thấp, dẫn đến tràn dưới, hoặc quá cao, dẫn đến tràn.
-            *   **Giám sát `scaler.get_scale()`**: Quan sát hành vi của nó. Nếu nó liên tục giảm, điều đó cho thấy tràn thường xuyên. Nếu nó bị kẹt ở một giá trị rất thấp, điều đó cho thấy tràn dưới.
-            *   **Hệ số scale ban đầu**: Thử nghiệm với `init_scale` ban đầu cho `GradScaler`.
-        *   **Gradient Clipping**: Áp dụng gradient clipping toàn cục để ngăn chặn gradient bùng nổ, có thể trầm trọng hơn do độ chính xác thấp hơn.
-        *   **Độ chính xác trạng thái tối ưu hóa**: Xác minh rằng trạng thái tối ưu hóa (ví dụ: `exp_avg`, `exp_avg_sq` của Adam) được duy trì trong FP32 hoặc BF16. Nếu chúng vô tình được chuyển sang FP8, huấn luyện có thể sẽ thất bại.
-        *   **Kernel Fallback**: Nếu sử dụng một thư viện như Transformer Engine, hãy đảm bảo rằng các hoạt động quan trọng có thể không ổn định trong FP8 (ví dụ: một số phép giảm hoặc phi tuyến tính) được cấu hình để chuyển về BF16 hoặc FP32.
-        *   **Khởi tạo trọng số**: Sử dụng các lược đồ khởi tạo trọng số mạnh mẽ (ví dụ: Kaiming, Xavier) tạo ra các giá trị trong một phạm vi hợp lý cho FP8.
+---
 
-## Bạn cũng có thể thích
+## Lưu ý khi triển khai suy luận thực tế
 
-- [Suy nghĩ lại về rủi ro trong thời đại AI](/vi/blog/rethinking-risk-in-the-age-of-ai)
-- [Những điều tôi học được khi xây dựng quy trình thanh toán với ví điện tử và tác nhân AI](/vi/blog/the-evolution-of-checkout-agents-digital)
-- [Xây dựng giao diện người dùng dựa trên ý định: Tương lai của phát triển frontend](/vi/blog/intent-based-ui-architecture)
-- [Học sâu với JAX](/vi/blog/deep-learning-jax)
+- **Lợi thế chi phí của MLA:** Chỉ lưu 576 giá trị/token/lớp giúp cụm GPU gánh kích thước batch đồng thời lớn hơn nhiều ở ngữ cảnh 64K–128K trước khi chạm trần HBM.
+- **Phần cứng FP8:** Tăng tốc phần cứng E4M3 FP8 yêu cầu **Hopper (H100/H800/H200)**, **Ada Lovelace (L40S/4090)** hoặc **Blackwell**. Trên A100, vLLM/SGLang giải lượng tử FP8 về BF16/FP16 qua nhân Marlin.
+- **Engine phục vụ:** Hãy dùng **SGLang** hoặc **vLLM** (`>=0.7.3`) có nhân FlashMLA / absorbed-MLA hợp nhất thay vì tự chạy PyTorch chưa hấp thụ ma trận.
 
+---
 
-## Các câu hỏi thường gặp
+## Câu hỏi thường gặp
 
-1.  **MLA đạt được mức giảm 93% KV cache mà không làm suy giảm hiệu suất đáng kể như thế nào?**
-    MLA đạt được điều này bằng cách học các ma trận chiếu hạng thấp nén các vector khóa và giá trị chiều cao thành một không gian tiềm ẩn nhỏ hơn nhiều (`d_l << d_k`). Giả định cốt lõi là thông tin cần thiết cho việc tính toán attention có thể được tóm tắt hiệu quả trong biểu diễn chiều thấp hơn này. Việc "tái tạo" trong quá trình tính toán attention cũng được học, đảm bảo rằng các mẫu quan trọng cho sự tương đồng truy vấn-khóa và tổng hợp giá trị được bảo toàn. Con số 93% ngụ ý tỷ lệ nén rất mạnh, có thể đạt được thông qua huấn luyện rộng rãi và thiết kế kiến trúc cẩn thận của các lớp chiếu/tái tạo.
+<FAQ>
+  <Question>MLA tránh tốn chi phí tính toán khi chiếu ngược vector tiềm ẩn KV ở mỗi bước decode bằng cách nào?</Question>
+  <Answer>
+    Nhờ **hấp thụ ma trận**: $W^{UK}$ được gộp vào nhánh truy vấn ($W^{UQ}$) và $W^{UV}$ gộp vào $W^O$. Khi decode, attention tính điểm và tổng trọng số trực tiếp trong không gian 512 chiều mà không cần khôi phục các tensor $K, V$ 128 head đầy đủ.
+  </Answer>
 
-2.  **Những đánh đổi của cân bằng tải không cần auxiliary loss của DeepSeekMoE so với các phương pháp truyền thống là gì?**
-    Lợi ích chính là đơn giản hóa mục tiêu huấn luyện và không gian siêu tham số. Các auxiliary loss truyền thống (ví dụ: router z-loss, expert capacity loss) giới thiệu các siêu tham số bổ sung cần được điều chỉnh cẩn thận và đôi khi có thể xung đột với mục tiêu mô hình hóa ngôn ngữ chính. Cơ chế nội tại của DeepSeekMoE nhằm mục đích đạt được sự cân bằng mà không cần các thuật ngữ loss rõ ràng, có khả năng dẫn đến huấn luyện ổn định và dễ dàng hơn. Đánh đổi có thể là kiểm soát ít rõ ràng hơn đối với việc sử dụng chuyên gia, và các cơ chế ngầm có thể khó gỡ lỗi hơn nếu xảy ra mất cân bằng. Tuy nhiên, nếu được thiết kế tốt, nó có thể mạnh mẽ hơn.
+  <Question>Vì sao MLA không thể áp RoPE trực tiếp lên khóa nội dung $k_t^C$?</Question>
+  <Answer>
+    RoPE chèn ma trận xoay phụ thuộc vị trí $R_j$ giữa truy vấn và khóa, khiến $W^{UK}$ không thể giao hoán để gộp sang phía truy vấn. Decoupled RoPE tách phần vị trí ra một vector dùng chung 64 chiều $k_t^R$ để nhánh nội dung vẫn hấp thụ hoàn toàn.
+  </Answer>
 
-3.  **Độ chính xác hỗn hợp FP8 của DeepSeek V3 có thể được sử dụng trên các GPU khác ngoài NVIDIA H100/H800 không?**
-    Hỗ trợ FP8 gốc (E4M3, E5M2) là một tính năng phần cứng của kiến trúc NVIDIA Hopper (H100/H800) và mới hơn. Mặc dù bạn có thể mô phỏng các hoạt động FP8 trên các GPU cũ hơn (ví dụ: A100, V100) bằng cách chuyển đổi tensor thủ công, bạn sẽ không nhận được lợi ích tăng tốc phần cứng của Tensor Cores được thiết kế cho FP8. Chạy DeepSeek V3 với độ chính xác hỗn hợp FP8 đầy đủ để huấn luyện hoặc suy luận sẽ yêu cầu H100/H800 hoặc phần cứng tương đương có hỗ trợ FP8 gốc để đạt được hiệu suất và lợi ích bộ nhớ được quảng cáo. Trên các GPU cũ hơn, bạn thường sẽ chuyển về độ chính xác hỗn hợp BF16 hoặc FP16.
+  <Question>Vì sao huấn luyện FP8 của DeepSeek-V3 cần ô `1×128` và đẩy cộng dồn FP32?</Question>
+  <Answer>
+    Lượng tử hóa FP8 theo toàn tensor dễ bị cắt ngọn do outlier kích hoạt, còn lệnh WGMMA FP8 trên Hopper chỉ cộng dồn ~14 bit mantissa. Chia tỷ lệ `1×128` / `128×128` cô lập outlier và cộng dồn FP32 mỗi 128 phần tử ngăn trôi sai số số học.
+  </Answer>
+</FAQ>
 
-4.  **DeepSeekMoE xử lý vấn đề "khởi động nguội" cho các chuyên gia như thế nào, đặc biệt với phân đoạn chi tiết?**
-    Vấn đề "khởi động nguội" đề cập đến việc các chuyên gia mới hoặc kém được sử dụng không nhận đủ token để học hiệu quả. DeepSeekMoE giải quyết vấn đề này thông qua sự kết hợp giữa "chuyên gia chia sẻ" và "chuyên gia được định tuyến". Các chuyên gia chia sẻ cung cấp một tính toán cơ bản cho tất cả các token, đảm bảo rằng ngay cả khi các chuyên gia được định tuyến ban đầu không cân bằng, mô hình vẫn hoạt động hợp lý. Đối với các chuyên gia được định tuyến, cơ chế cân bằng tải không cần auxiliary loss ngầm khuyến khích khám phá và sử dụng các chuyên gia ít được sử dụng hơn theo thời gian. Trong các giai đoạn huấn luyện ban đầu, các kỹ thuật như nhiệt độ bộ định tuyến cao hơn hoặc phân phối định tuyến ban đầu đồng đều hơn cũng có thể giúp đảm bảo tất cả các chuyên gia nhận được một số lưu lượng ban đầu.
-
-5.  **Tác động của MLA đến độ trễ suy luận là gì, đặc biệt đối với các ngữ cảnh rất dài?**
-    MLA giảm đáng kể dung lượng bộ nhớ KV cache, điều này rất quan trọng đối với các ngữ cảnh dài. Điều này trực tiếp ảnh hưởng đến độ trễ bằng cách:
-    *   **Giảm băng thông bộ nhớ**: Ít dữ liệu hơn cần được lấy từ HBM để truy cập KV cache, đây là một nút thắt cổ chai lớn.
-    *   **Cho phép ngữ cảnh dài hơn**: Bằng cách đưa nhiều ngữ cảnh hơn vào bộ nhớ GPU, nó tránh được việc giải phóng CPU tốn kém hoặc tính toán lại, điều này sẽ làm tăng đáng kể độ trễ.
-    *   **Có khả năng các hoạt động KV cache nhanh hơn**: Các hoạt động trên các vector tiềm ẩn nhỏ hơn có thể nhanh hơn.
-    Tuy nhiên, MLA giới thiệu thêm tính toán cho phép chiếu và tái tạo. Tác động tổng thể đến độ trễ là một lợi ích ròng cho các ngữ cảnh dài, vì việc tiết kiệm bộ nhớ và khả năng duy trì trên thiết bị vượt trội so với tính toán bổ sung. Đối với các ngữ cảnh rất ngắn, chi phí có thể đáng chú ý nhưng nhìn chung không đáng kể.
+---
 
 ## Kiểm tra kiến thức
 
 <Quiz questions={
   [
     {
-      "question": "Một nhóm đang triển khai LLM dựa trên DeepSeek V3 cho một ứng dụng AI đàm thoại thời gian thực, nơi việc giảm thiểu độ trễ inference và tối đa hóa context window là rất quan trọng. Họ đang cân nhắc điều chỉnh tham số `latent_dim` trong module Multi-Head Latent Attention (MLA). Đánh đổi sản xuất đáng kể nhất mà họ phải đối mặt khi tăng `latent_dim` là gì?",
+      "question": "Tại sao Multi-Head Latent Attention (MLA) của DeepSeek-V3 phải tách riêng khóa Decoupled RoPE ($k_t^R$) thay vì áp dụng RoPE trực tiếp lên khóa nội dung ($k_t^C = W^{UK} c_t^{KV}$)?",
       "options": [
-        "Tăng thời gian training do học không gian latent phức tạp hơn.",
-        "Tiêu thụ bộ nhớ cao hơn cho KV cache, có khả năng giới hạn độ dài context hoặc batch size.",
-        "Giảm độ chính xác của model khi không gian latent trở nên quá lớn và thưa thớt.",
-        "Tốc độ tạo token chậm hơn do tăng chi phí tính toán trong quá trình tính toán attention."
+        "RoPE không chạy được trên GPU ở độ chính xác BF16.",
+        "Áp dụng phép xoay phụ thuộc vị trí RoPE trực tiếp lên $k_t^C$ sẽ chặn khả năng hấp thụ $W^{UK}$ vào nhánh truy vấn khi suy luận, buộc phải khôi phục toàn bộ tensor $K$.",
+        "Decoupled RoPE loại bỏ nhu cầu tính hàm softmax.",
+        "Vector tiềm ẩn $c_t^{KV}$ chỉ dùng khi huấn luyện và bị bỏ khi suy luận."
       ],
       "correctAnswer": 1,
-      "explanation": "Việc tăng `latent_dim` có nghĩa là các key và value được chiếu (`K_p` và `V_p`) sẽ chiếm nhiều bộ nhớ hơn. Vì lợi ích chính của MLA là giảm bộ nhớ KV cache, `latent_dim` lớn hơn sẽ trực tiếp chống lại điều này, dẫn đến tiêu thụ bộ nhớ cao hơn cho KV cache. Điều này có thể giới hạn độ dài context tối đa mà model có thể xử lý hoặc giảm batch size có thể vừa với bộ nhớ GPU, cả hai đều rất quan trọng đối với các ứng dụng thời gian thực. Mặc dù có thể có những tác động nhỏ đến tính toán hoặc độ chính xác, nhưng đánh đổi sản xuất trực tiếp và đáng kể nhất liên quan đến `latent_dim` là bộ nhớ KV cache."
+      "explanation": "RoPE chèn ma trận $R_j$ phụ thuộc vị trí $j$ giữa $q_t^C$ và $W^{UK} c_j^{KV}$, không thể giao hoán qua $W^{UK}$. Tách RoPE sang vector 64 chiều dùng chung $k_t^R$ giữ nguyên phép hấp thụ ma trận trên nhánh nội dung."
     },
     {
-      "question": "Một nhà khoa học dữ liệu quan sát thấy rằng model DeepSeek V3 của họ, mặc dù có footprint KV cache giảm đáng kể nhờ MLA, đôi khi tạo ra các phản hồi không mạch lạc hoặc lặp lại cho các chuỗi đầu vào rất dài (ví dụ: >10.000 token). Lý do cơ bản có khả năng nhất cho hành vi này là gì, khi xem xét thiết kế của MLA?",
+      "question": "Trong cân bằng tải MoE không dùng auxiliary loss của DeepSeek-V3, bias động $b_i$ của mỗi chuyên gia được sử dụng như thế nào trong lượt truyền xuôi?",
       "options": [
-        "Việc training mixed-precision FP8 đã gây ra sự mất ổn định số học ở độ dài chuỗi cực đoan.",
-        "Hệ thống DeepSeekMoE không kích hoạt đủ experts cho các phụ thuộc tầm xa.",
-        "Phép chiếu low-rank trong MLA có thể loại bỏ thông tin chi tiết quan trọng cần thiết để duy trì sự mạch lạc trong các context cực kỳ dài.",
-        "Lớp embedding của model không được thiết kế để xử lý hiệu quả số lượng lớn token đầu vào như vậy."
+        "Cộng vào cả bước chọn top-K lẫn trọng số đầu ra nhân với kết quả chuyên gia.",
+        "Chỉ cộng khi chọn top-8 chuyên gia cần kích hoạt, trong khi trọng số trộn đầu ra vẫn dùng điểm tương hợp gốc $s_{i,t}$ chưa cộng bias.",
+        "Được huấn luyện bằng lan truyền ngược như một thành phần auxiliary loss lớn.",
+        "Tắt chuyên gia dùng chung mỗi khi chuyên gia định tuyến bị quá tải."
       ],
-      "correctAnswer": 2,
-      "explanation": "MLA đạt được việc giảm bộ nhớ bằng cách chiếu các key và value vào một không gian latent chiều thấp hơn. Mặc dù quá trình nén này được học và thiết kế để giữ lại thông tin quan trọng, nhưng đối với các chuỗi cực kỳ dài, 'xấp xỉ low-rank' có thể không tránh khỏi việc loại bỏ một số chi tiết tinh tế hoặc các phụ thuộc tầm xa nhỏ mà rất cần thiết cho sự mạch lạc hoàn hảo. Đây là một đánh đổi cố hữu của bất kỳ kỹ thuật nén nào: lợi ích về hiệu quả thường đi kèm với một tổn thất tiềm năng, mặc dù nhỏ, về độ trung thực thông tin, điều này có thể biểu hiện dưới dạng hiệu suất suy giảm trên các trường hợp biên như các context cực kỳ dài và phức tạp. Các lựa chọn khác ít liên quan trực tiếp đến chức năng cốt lõi của MLA; FP8 ảnh hưởng đến độ chính xác nói chung, MoE xử lý dung lượng và lớp embedding xử lý các token riêng lẻ, không phải tương tác tầm xa của chúng."
+      "correctAnswer": 1,
+      "explanation": "DeepSeek-V3 cộng $b_i$ vào $s_{i,t}$ để điều hướng lựa chọn top-K khỏi các chuyên gia quá tải, nhưng giữ trọng số trộn đầu ra theo $s_{i,t}$ gốc và cập nhật $b_i$ bằng $\\pm\\gamma$ ngoài lan truyền ngược."
     }
   ]
 } />
 
+## Bạn cũng có thể thích
+
+- [DeepSeek-R1 & Các Mô Hình Suy Luận Chưng Cất: Triển Khai vLLM Cục Bộ, Lượng Tử Hóa & Kiến Trúc](/vi/blog/deepseek-r1-reasoning-patterns-local-vllm)
+- [Tinh chỉnh DeepSeek R1 với Unsloth & LoRA: Các mô hình suy luận tiết kiệm bộ nhớ](/vi/blog/deepseek-r1-fine-tuning-unsloth-lora)
+- [vLLM PagedAttention chuyên sâu: Phân mảnh bộ nhớ KV Cache, Prefill theo khối & Prefix Caching](/vi/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
+- [Dynamic Batching liên tục trong suy luận LLM: Điểm chuẩn độ trễ của Orca, vLLM & TGI](/vi/blog/continuous-batching-llm-serving-orca-tgi-vllm)

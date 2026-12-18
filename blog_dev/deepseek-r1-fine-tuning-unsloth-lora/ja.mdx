@@ -2,488 +2,279 @@
 title: "UnslothとLoRAによるDeepSeek R1のファインチューニング：メモリ効率の良い推論モデル"
 images: ['/static/images/deepseek-r1-fine-tuning-unsloth-lora.webp']
 date: '2026-10-26'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "deepseek", "machine-learning", "python", "llm"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: "UnslothとLoRAでDeepSeek R1をファインチューニングし、本番環境レベルのアーキテクチャとコード例を用いてメモリ効率の良い推論モデルを構築するための包括的なガイドです。"
+summary: "Unsloth・4bit QLoRA・TRL SFTConfig・応答限定Lossマスクで DeepSeek-R1-Distill-Qwen-7B / Llama-8B を 16GB VRAM 未満でファインチューニングし、vLLM と GGUF へ出力する実践ガイド。"
 ---
 
-DeepSeek-R1-Distillモデルは、推論能力と効率性の魅力的なバランスを提供します。これらのモデルを特定のドメインやタスク向けにファインチューニングする場合、特に大規模なバリアントでは、VRAMとトレーニングスループットの課題に直面することがよくあります。このガイドでは、UnslothとLoRA/QLoRAを使用してDeepSeek-R1-Distillをファインチューニングするための、本番環境レベルの手法を詳述します。これにより、カスタムTritonカーネルを活用してVRAMを大幅に削減し、トレーニングを高速化します。データ準備、モデルトレーニング、およびGGUFとvLLMのエクスポートを含むデプロイメントの考慮事項について説明します。
+DeepSeek-R1-Distill モデルは単一 GPU に収まる 7B〜32B の密モデルでありながら強力な思考連鎖（CoT）推論を備えていますが、そのままでは社内スキーマや業務ドメインの制約に最適化されていません。一方で、標準の Hugging Face + PyTorch で素朴に学習すると 16 GB GPU で OOM を起こすか、`<think>` 形式を壊してしまいがちです。
+
+本ガイドでは、**Unsloth**・**TRL `SFTConfig`**・**応答限定 Loss マスク（`train_on_responses_only`）** を使った再現可能な QLoRA 学習パイプラインを構築し、**vLLM 向け 16bit マージ済みモデル**と **`llama.cpp` / Ollama 向け Q4\_K\_M GGUF** へ直接エクスポートする手順を解説します。
 
 <AudioPlayer src="/static/audio/deepseek-r1-fine-tuning-unsloth-lora-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
-
 <InteractiveToolCard tool="llm-pricing" />
 
-## DeepSeek-R1-Distill アーキテクチャの概要
+---
 
-DeepSeek-R1-Distillは、より大規模で高性能なDeepSeek-R1モデルから蒸留された、オープンソースの推論モデルシリーズです。これらは複雑な推論タスクで優れた性能を発揮するように設計されており、最終的な回答を生成する前に、明示的な思考連鎖（CoT: Chain-of-Thought）推論プロセスを区切るために`<think>`トークンを使用することがよくあります。この明示的なCoT構造は、解釈可能性とデバッグにとって非常に重要であり、ファインチューニング中にこれを維持することが最も重要です。これらのモデルは通常、マルチヘッドアテンションとフィードフォワードネットワークを利用したトランスフォーマーアーキテクチャに基づいています。
+## 公式 DeepSeek-R1-Distill チェックポイントの選び方
 
-## Unsloth: VRAM効率と速度
+DeepSeek が公開した公式蒸留モデルは Qwen 2.5 / Llama 3.1・3.3 ベースの 6 サイズです（公式の 3B モデルは存在しません）。長い `<think>` トレース分の余裕を見て選定します。
 
-Unslothは、大規模言語モデルのLoRA/QLoRAファインチューニングを高速化および最適化するために設計されたライブラリです。いくつかの主要なイノベーションにより、大幅なVRAM削減と高速化を実現しています。
+| 公式チェックポイント | ベース構造 | 4bit QLoRA 学習 VRAM（4K 文脈, batch 1） | 推奨 GPU |
+|---|---|---|---|
+| `unsloth/DeepSeek-R1-Distill-Qwen-1.5B-bnb-4bit` | Qwen2.5-1.5B | 約 4.5 GB | RTX 3060 / T4 |
+| `unsloth/DeepSeek-R1-Distill-Qwen-7B-bnb-4bit` | Qwen2.5-7B | 約 9.5 GB | RTX 4060 Ti 16GB / L4 / T4 |
+| `unsloth/DeepSeek-R1-Distill-Llama-8B-bnb-4bit` | Llama-3.1-8B | 約 10.5 GB | RTX 4060 Ti 16GB / L4 |
+| `unsloth/DeepSeek-R1-Distill-Qwen-14B-bnb-4bit` | Qwen2.5-14B | 約 16.5 GB | RTX 3090 / 4090 (24GB) |
+| `unsloth/DeepSeek-R1-Distill-Qwen-32B-bnb-4bit` | Qwen2.5-32B | 約 26〜30 GB | A100 40GB / 80GB |
 
-1.  **カスタムTritonカーネル:** Unslothは、標準のPyTorchアテンションカーネルとオプティマイザーカーネルを、高度に最適化されたTriton実装に置き換えます。これらのカーネルはLoRA/QLoRA向けに特別に設計されており、メモリオーバーヘッドを削減し、計算効率を向上させます。
-2.  **勾配チェックポイントの最適化:** PyTorchの勾配チェックポイントはメモリを節約しますが、Unslothは必要なアクティベーションのみをチェックポイントすることで、再計算のオーバーヘッドを削減し、さらに最適化します。
-3.  **量子化対応トレーニング:** 4ビットおよび8ビット量子化（QLoRA）とのシームレスな統合により、VRAM要件がさらに削減されます。
+Unsloth は RoPE・RMSNorm・SwiGLU・クロスエントロピーの逆伝播をカスタム Triton カーネルで融合し、`use_gradient_checkpointing="unsloth"` によりピーク VRAM を約 60〜70% 削減しつつ学習速度を約 2 倍に引き上げます。
 
-これらの最適化により、DeepSeek-R1-DistillのようなモデルをコンシューマーグレードのGPUで、またはプロフェッショナルなハードウェアでより大きなバッチサイズでファインチューニングすることが可能になります。
+---
 
-## データ準備: `<think>` CoTの維持
+## データセット整形：DeepSeek-R1 本来の `<think>` 形式を守る
 
-DeepSeek-R1-Distillモデルは、推論を構造化するために特定の`<think>`トークンを使用するようにトレーニングされています。ファインチューニングデータを準備する際には、この形式を維持することが重要です。合成データ生成や慎重なアノテーションがしばしば必要となります。
-
-CoTを含む典型的なDeepSeek-R1-Distillの会話ターンは次のようになります。
-
-```
-User: <prompt>
-Assistant: <think>Thought process leading to the answer.</think><answer>Final answer.</answer>
-```
-
-ファインチューニングのために、データを会話ターンにフォーマットし、`<think>`と`<answer>`タグが正しく配置されていることを確認する必要があります。
-
-### データ形式の例
-
-数学的推論問題のデータセットを考えてみましょう。各エントリは、会話を表す辞書のリストとして構造化する必要があります。
+よくある失敗は、独自の `<answer>...</answer>` タグを導入したり、学習データから `<think>` を除いてしまうことです。DeepSeek-R1-Distill は **`<think>...</think>` の直後にプレーンな最終回答を続ける形式** であり、`<answer>` タグは使いません。
 
 ```json
-[
-  {
-    "messages": [
-      {
-        "role": "user",
-        "content": "What is the sum of the first 10 prime numbers?"
-      },
-      {
-        "role": "assistant",
-        "content": "<think>The first 10 prime numbers are 2, 3, 5, 7, 11, 13, 17, 19, 23, 29. Summing them: 2+3+5+7+11+13+17+19+23+29 = 129.</think><answer>129</answer>"
-      }
-    ]
-  },
-  {
-    "messages": [
-      {
-        "role": "user",
-        "content": "If a car travels at 60 mph for 2 hours, how far does it travel?"
-      },
-      {
-        "role": "assistant",
-        "content": "<think>Distance = Speed × Time. Speed = 60 mph, Time = 2 hours. Distance = 60 * 2 = 120 miles.</think><answer>120 miles</answer>"
-      }
-    ]
-  }
-]
+{"messages": [{"role": "user", "content": "An API returns HTTP 429 with Retry-After: 12. Write a Python httpx retry snippet with bounded exponential backoff and jitter."}, {"role": "assistant", "content": "<think>\n1. The user needs an httpx client handling HTTP 429.\n2. Respect the Retry-After header when present, otherwise use exponential backoff + random jitter.\n3. Cap max retries and total delay so callers do not hang indefinitely.\n</think>\nUse `Retry-After` first when the server provides it, and fall back to capped exponential backoff with jitter:\n\n```python\nimport random, time, httpx\n\ndef fetch_with_retry(url: str, max_attempts: int = 4) -> httpx.Response:\n    for attempt in range(max_attempts):\n        resp = httpx.get(url, timeout=10.0)\n        if resp.status_code != 429:\n            resp.raise_for_status()\n            return resp\n        retry_after = resp.headers.get('Retry-After')\n        delay = float(retry_after) if retry_after else min(30.0, (2 ** attempt) + random.uniform(0, 1))\n        time.sleep(delay)\n    raise RuntimeError(f'Exhausted retries for {url}')\n```"}]}
 ```
 
-このJSON構造は、`datasets`ライブラリとUnslothのデータローダーと互換性があります。
+**推論 SFT のデータ衛生3原則:**
 
-## Unslothを使用したDeepSeek-R1-Distillのファインチューニング
+1. **`system` ロールを避ける:** DeepSeek 公式推奨に従い、前提条件や出力指示は `user` プロンプト内へ含めます。
+2. **95 パーセンタイル長を覆う `max_seq_length`（4096〜8192）を確保する:** `</think>` の手前で切り捨てられたサンプルを学習すると、推論時に思考が止まらなくなります。
+3. **ユーザープロンプトの Loss をマスクする:** アシスタントの `<think>` と最終回答トークンだけに勾配を流します。
 
-このセクションでは、Unslothを使用して`deepseek-ai/deepseek-r1-3b-base`をファインチューニングするための、完全で実行可能な例を提供します。この原則は、より大規模なDeepSeek-R1-Distillモデルにも適用されます。
+---
 
-### セットアップ
+## QLoRA 学習スクリプト（Unsloth + TRL `SFTConfig`）
 
-まず、Unslothとその他の必要なライブラリをインストールします。
+最新の依存ライブラリをインストールします。
 
 ```bash
-pip install "unsloth[cu121] @ git+https://github.com/unslothai/unsloth.git"
-pip install transformers peft accelerate bitsandbytes trl datasets torch
+pip install -U unsloth trl datasets accelerate bitsandbytes
 ```
 
-### トレーニングスクリプト
+TRL `>=0.12` では `SFTTrainer` の旧引数（`tokenizer=`、`max_seq_length=`）ではなく **`SFTConfig(max_length=...)`** と **`processing_class=tokenizer`** を使用します。また Unsloth の高速 LoRA カーネルを有効にするため **`lora_dropout=0`**・**`bias="none"`** を指定します。
 
 ```python
-import torch
-from unsloth import FastLanguageModel
-from trl import SFTTrainer
-from transformers import TrainingArguments, AutoTokenizer
-from datasets import load_dataset
+# train_r1_distill.py
 import os
+import torch
+from datasets import load_dataset
+from trl import SFTConfig, SFTTrainer
+from unsloth import FastLanguageModel, is_bfloat16_supported
+from unsloth.chat_templates import train_on_responses_only
 
-# 1. Configuration
-max_seq_length = 2048 # Max sequence length for DeepSeek-R1-Distill
-model_name = "deepseek-ai/deepseek-r1-3b-base" # Or deepseek-ai/deepseek-r1-7b-base
-dataset_path = "your_synthetic_reasoning_data.json" # Path to your JSON dataset
+MODEL_NAME = "unsloth/DeepSeek-R1-Distill-Qwen-7B-bnb-4bit"
+DATASET_PATH = "reasoning_train.jsonl"
+MAX_SEQ_LENGTH = 4096
+OUTPUT_DIR = "outputs/r1-qwen7b-lora"
 
-# 2. Load Model and Tokenizer with Unsloth
-# Unsloth automatically handles 4-bit quantization (QLoRA)
-# and loads the model with optimized kernels.
 model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name = model_name,
-    max_seq_length = max_seq_length,
-    dtype = None, # None for auto detection (bfloat16 if supported, else float16)
-    load_in_4bit = True, # Enable QLoRA
+    model_name=MODEL_NAME,
+    max_seq_length=MAX_SEQ_LENGTH,
+    dtype=None,
+    load_in_4bit=True,
 )
 
-# 3. Configure LoRA Adapters
-# Target all linear layers for optimal performance.
 model = FastLanguageModel.get_peft_model(
     model,
-    r = 16, # LoRA rank
-    target_modules = ["q_proj", "k_proj", "v_proj", "o_proj",
-                      "gate_proj", "up_proj", "down_proj"],
-    lora_alpha = 16,
-    lora_dropout = 0.05,
-    bias = "none",
-    use_gradient_checkpointing = "unsloth", # Use Unsloth's optimized gradient checkpointing
-    random_state = 3407,
-    max_seq_length = max_seq_length,
+    r=16,
+    lora_alpha=16,
+    lora_dropout=0,      # Unsloth の高速 LoRA カーネルには 0 が必須
+    bias="none",
+    target_modules=[
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+    ],
+    use_gradient_checkpointing="unsloth",
+    random_state=3407,
 )
 
-# 4. Load and Format Dataset
-# The dataset should be a JSON file with the structure described above.
-# We use `apply_chat_template` to format messages into the model's expected input format.
-# DeepSeek models typically use a specific chat template.
-# Ensure the tokenizer has a chat template or define one.
-# For DeepSeek, it's often similar to:
-# {% for message in messages %}{% if message['role'] == 'user' %}{{ '<|User|>
-# ' + message['content'] + '<|EOT|>
-# ' }}{% elif message['role'] == 'assistant' %}{{ '<|Bot|>
-# ' + message['content'] + '<|EOT|>
-# ' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|Bot|>' }}{% endif %}
-
-# If your tokenizer doesn't have a default, you might need to set it:
-# tokenizer.chat_template = "{% for message in messages %}{% if message['role'] == 'user' %}{{ '<|User|>\n' + message['content'] + '<|EOT|>\n' }}{% elif message['role'] == 'assistant' %}{{ '<|Bot|>\n' + message['content'] + '<|EOT|>\n' }}{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '<|Bot|>' }}{% endif %}"
-
-def formatting_prompts_func(examples):
-    """
-    Formats the dataset examples into the model's expected chat template.
-    Ensures the <think> and <answer> tokens are preserved within the assistant's response.
-    """
-    texts = []
-    for i in range(len(examples["messages"])):
-        # Apply chat template to each conversation
-        # `add_generation_prompt=False` is crucial for fine-tuning to ensure
-        # the assistant's response is fully included, not just the prompt for generation.
-        formatted_text = tokenizer.apply_chat_template(
-            examples["messages"][i],
+def format_batch(examples: dict) -> dict:
+    texts = [
+        tokenizer.apply_chat_template(
+            convo,
             tokenize=False,
-            add_generation_prompt=False
+            add_generation_prompt=False,
         )
-        texts.append(formatted_text)
-    return { "text" : texts }
+        for convo in examples["messages"]
+    ]
+    return {"text": texts}
 
-dataset = load_dataset("json", data_files=dataset_path, split="train")
-dataset = dataset.map(
-    formatting_prompts_func,
-    batched = True,
-)
+dataset = load_dataset("json", data_files=DATASET_PATH, split="train")
+dataset = dataset.map(format_batch, batched=True, remove_columns=dataset.column_names)
 
-# 5. Configure Training Arguments
+token_lengths = [len(tokenizer.encode(t)) for t in dataset["text"]]
+truncated = sum(1 for n in token_lengths if n > MAX_SEQ_LENGTH)
+print(f"Loaded {len(dataset)} rows | max tokens={max(token_lengths)} | truncated={truncated}")
+
 trainer = SFTTrainer(
-    model = model,
-    tokenizer = tokenizer,
-    train_dataset = dataset,
-    dataset_text_field = "text", # Field containing the formatted text
-    max_seq_length = max_seq_length,
-    dataset_num_proc = os.cpu_count(), # Use all CPU cores for data processing
-    packing = False, # Set to True for more efficient packing of short sequences
-    args = TrainingArguments(
-        per_device_train_batch_size = 2, # Adjust based on VRAM
-        gradient_accumulation_steps = 4, # Accumulate gradients over 4 steps
-        warmup_steps = 5,
-        num_train_epochs = 3,
-        learning_rate = 2e-4,
-        fp16 = not torch.cuda.is_bf16_supported(), # Use fp16 if bfloat16 not supported
-        bf16 = torch.cuda.is_bf16_supported(), # Use bf16 if supported
-        logging_steps = 1,
-        optim = "adamw_8bit", # Use 8-bit AdamW optimizer
-        weight_decay = 0.01,
-        lr_scheduler_type = "linear",
-        seed = 3407,
-        output_dir = "outputs",
-        report_to = "none", # Disable reporting to W&B etc. for simplicity
+    model=model,
+    processing_class=tokenizer,
+    train_dataset=dataset,
+    args=SFTConfig(
+        output_dir=OUTPUT_DIR,
+        dataset_text_field="text",
+        max_length=MAX_SEQ_LENGTH,
+        dataset_num_proc=min(4, os.cpu_count() or 1),
+        packing=False,
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=4,
+        warmup_ratio=0.05,
+        num_train_epochs=2,
+        learning_rate=2e-4,
+        lr_scheduler_type="cosine",
+        optim="adamw_8bit",
+        weight_decay=0.01,
+        fp16=not is_bfloat16_supported(),
+        bf16=is_bfloat16_supported(),
+        logging_steps=10,
+        save_strategy="epoch",
+        seed=3407,
+        report_to="none",
     ),
 )
 
-# 6. Train the Model
+trainer = train_on_responses_only(
+    trainer,
+    instruction_part="<｜User｜>",
+    response_part="<｜Assistant｜>",
+)
+
 trainer.train()
 
-# 7. Save the LoRA Adapters
-model.save_pretrained("deepseek_r1_lora_adapters")
-tokenizer.save_pretrained("deepseek_r1_lora_adapters")
-
-print("Fine-tuning complete. LoRA adapters saved to deepseek_r1_lora_adapters.")
+model.save_pretrained(f"{OUTPUT_DIR}/adapter")
+tokenizer.save_pretrained(f"{OUTPUT_DIR}/adapter")
 ```
 
-### 主要なパラメータの説明:
+学習開始前に `print(dataset[0]["text"][:300])` で全角縦線を含む `<｜User｜>` / `<｜Assistant｜>` デリミタが実際のテンプレート出力と一致しているか確認してください。
 
-*   `max_seq_length`: メモリにとって非常に重要です。DeepSeek-R1-Distillモデルは、より大きなコンテキストでトレーニングされることがよくあります。データとVRAMに基づいて調整してください。
-*   `load_in_4bit = True`: QLoRAをアクティブにし、ベースモデルを4ビット精度でロードします。これが主要なVRAM節約メカニズムです。
-*   `target_modules`: トランスフォーマーアーキテクチャのどの線形層にLoRAアダプターが適用されるかを指定します。`q_proj`、`k_proj`、`v_proj`、`o_proj`、`gate_proj`、`up_proj`、`down_proj`をターゲットにすることは、包括的なファインチューニングの標準です。
-*   `use_gradient_checkpointing = "unsloth"`: Unslothの最適化された勾配チェックポイントを活用します。
-*   `formatting_prompts_func`: この関数は非常に重要です。構造化されたデータを受け取り、`<think>`と`<answer>`タグを含む、モデルが期待する正確な文字列形式に変換します。`tokenizer.apply_chat_template`メソッドがこれを行う推奨される方法です。
-*   `per_device_train_batch_size`と`gradient_accumulation_steps`: これらをGPUのVRAMに合わせて調整します。より小さな`per_device_train_batch_size`と`gradient_accumulation_steps`を組み合わせることで、ピークVRAMを増やすことなく、より大きな実効バッチサイズを可能にします。
-*   `optim = "adamw_8bit"`: 8ビットAdamWオプティマイザーを使用し、オプティマイザーの状態メモリをさらに削減します。
+---
 
-## デプロイメント: GGUFとvLLMのエクスポート
+## vLLM（16bit マージ）と Ollama / `llama.cpp`（GGUF）へのエクスポート
 
-ファインチューニング後、LoRAアダプターが作成されます。デプロイメントでは、通常、これらのアダプターをベースモデルの重みにマージし、適切な形式に変換します。
+Unsloth は重みマージと GGUF 変換を標準メソッドで提供しており、廃止された `llama.cpp/convert.py` を手動実行する必要はありません。
 
-### LoRAアダプターのマージ
+### パターン A：本番 vLLM 向け 16bit マージ出力
 
 ```python
-import torch
 from unsloth import FastLanguageModel
-from transformers import AutoTokenizer
 
-model_name = "deepseek-ai/deepseek-r1-3b-base"
-lora_adapters_path = "deepseek_r1_lora_adapters"
-output_merged_path = "deepseek_r1_merged_model"
-
-# Load the base model and tokenizer
 model, tokenizer = FastLanguageModel.from_pretrained(
-    model_name = model_name,
-    max_seq_length = 2048, # Must match training max_seq_length
-    dtype = None, # Use the same dtype as during training or float16/bfloat16
-    load_in_4bit = False, # Load in full precision for merging
+    model_name="outputs/r1-qwen7b-lora/adapter",
+    max_seq_length=4096,
+    load_in_4bit=True,
 )
 
-# Load the LoRA adapters
-model = FastLanguageModel.get_peft_model(
-    model,
-    r = 16, # Must match training r
-    target_modules = ["q_proj", "k_proj", "v_proj", "o_proj",
-                      "gate_proj", "up_proj", "down_proj"],
-    lora_alpha = 16,
-    lora_dropout = 0.05,
-    bias = "none",
-    use_gradient_checkpointing = False, # Not needed for inference/merging
-    random_state = 3407,
-    max_seq_length = 2048, # Must match training max_seq_length
+model.save_pretrained_merged(
+    "exports/r1-qwen7b-merged-16bit",
+    tokenizer,
+    save_method="merged_16bit",
 )
-model.load_adapter(lora_adapters_path)
-
-# Merge LoRA adapters and save the full model
-model.save_pretrained_merged(output_merged_path, tokenizer, save_method = "merged_16bit")
-print(f"Merged model saved to {output_merged_path}")
 ```
 
-### CPU/エッジデプロイメントのためのGGUFエクスポート
+vLLM 組み込みの DeepSeek-R1 パーサーを有効にして起動すると、OpenAI API レスポンス上で `reasoning_content` と `content` が自動分離されます。
 
-GGUFは、`llama.cpp`とそのバインディングを使用したCPU推論に最適化された形式です。さらなるメモリ削減のために量子化（例：Q4\_K\_M、Q5\_K\_M）をサポートしています。
+```bash
+vllm serve exports/r1-qwen7b-merged-16bit \
+  --dtype bfloat16 \
+  --max-model-len 8192 \
+  --enable-reasoning \
+  --reasoning-parser deepseek_r1
+```
+
+### パターン B：ローカル `llama.cpp` / Ollama 向け GGUF 出力
 
 ```python
-import os
-from transformers import AutoTokenizer, AutoModelForCausalLM
-from huggingface_hub import HfApi, create_repo
-from pathlib import Path
-
-merged_model_path = "deepseek_r1_merged_model"
-output_gguf_path = "deepseek_r1_merged_model_gguf"
-quantization_type = "q4_k_m" # Example: q4_k_m, q5_k_m, q8_0
-
-# Ensure llama.cpp is installed and converted.py is available
-# You might need to clone llama.cpp and build it:
-# git clone https://github.com/ggerganov/llama.cpp.git
-# cd llama.cpp && make
-
-# Load the merged model
-model = AutoModelForCausalLM.from_pretrained(
-    merged_model_path,
-    torch_dtype=torch.float16, # Or bfloat16
-    device_map="auto"
+model.save_pretrained_gguf(
+    "exports/r1-qwen7b-gguf",
+    tokenizer,
+    quantization_method="q4_k_m",
 )
-tokenizer = AutoTokenizer.from_pretrained(merged_model_path)
-
-# Save in a format compatible with llama.cpp's convert.py
-# This typically means saving as a standard Hugging Face model
-model.save_pretrained(output_gguf_path)
-tokenizer.save_pretrained(output_gguf_path)
-
-# Convert to GGUF using llama.cpp's convert.py
-# Make sure you have llama.cpp cloned and built, and its `convert.py` is accessible.
-# Adjust `llama_cpp_dir` to your llama.cpp installation path.
-llama_cpp_dir = "/path/to/llama.cpp" # IMPORTANT: Set this path
-convert_script = os.path.join(llama_cpp_dir, "convert.py")
-
-if not os.path.exists(convert_script):
-    raise FileNotFoundError(f"llama.cpp convert.py not found at {convert_script}. "
-                            "Please clone and build llama.cpp.")
-
-# Step 1: Convert PyTorch weights to ggml format (intermediate step for convert.py)
-# This step is often implicitly handled by newer convert.py versions,
-# but historically involved a separate script or specific arguments.
-# For DeepSeek, ensure convert.py supports its architecture.
-print(f"Converting {output_gguf_path} to GGUF...")
-os.system(f"python {convert_script} {output_gguf_path} --outfile {output_gguf_path}/model.gguf")
-
-# Step 2: Quantize the GGUF model
-quantize_script = os.path.join(llama_cpp_dir, "quantize")
-if not os.path.exists(quantize_script):
-    # For older llama.cpp versions, quantize might be part of convert.py or a separate script
-    # For newer versions, `quantize` is a compiled binary.
-    # If not found, try `python {convert_script} --quantize {quantization_type} ...`
-    raise FileNotFoundError(f"llama.cpp quantize binary not found at {quantize_script}. "
-                            "Please build llama.cpp or check its documentation for quantization.")
-
-os.system(f"{quantize_script} {output_gguf_path}/model.gguf {output_gguf_path}/model-{quantization_type}.gguf {quantization_type}")
-
-print(f"GGUF model ({quantization_type}) saved to {output_gguf_path}/model-{quantization_type}.gguf")
-
-# Optional: Upload to Hugging Face Hub
-# api = HfApi()
-# repo_id = "your_hf_username/deepseek-r1-3b-reasoning-gguf"
-# create_repo(repo_id, repo_type="model", exist_ok=True)
-# api.upload_file(
-#     path_or_fileobj=f"{output_gguf_path}/model-{quantization_type}.gguf",
-#     path_in_repo=f"deepseek-r1-3b-reasoning-{quantization_type}.gguf",
-#     repo_id=repo_id,
-# )
-# print(f"GGUF model uploaded to Hugging Face Hub: {repo_id}")
 ```
 
-### 高スループットGPU推論のためのvLLMエクスポート
+生成された `.gguf` は DeepSeek 推奨のサンプリング設定（`temperature 0.6`、`top_p 0.95`）を付けた `Modelfile` で Ollama に登録します。
 
-vLLMは、LLM向けの最適化された推論エンジンであり、連続バッチ処理とPagedAttentionにより高スループットを提供します。Hugging Face `transformers`モデルを直接使用します。
-
-```python
-import torch
-from transformers import AutoTokenizer, AutoModelForCausalLM
-
-merged_model_path = "deepseek_r1_merged_model"
-output_vllm_path = "deepseek_r1_vllm_model"
-
-# Load the merged model and tokenizer
-model = AutoModelForCausalLM.from_pretrained(
-    merged_model_path,
-    torch_dtype=torch.bfloat16, # Use bfloat16 for vLLM if supported, else float16
-    device_map="auto"
-)
-tokenizer = AutoTokenizer.from_pretrained(merged_model_path)
-
-# Save the model in a format vLLM can directly load
-# vLLM expects a standard Hugging Face model directory.
-model.save_pretrained(output_vllm_path)
-tokenizer.save_pretrained(output_vllm_path)
-
-print(f"vLLM-compatible model saved to {output_vllm_path}")
-
-# Example vLLM inference (requires vLLM to be installed)
-# from vllm import LLM, SamplingParams
-#
-# llm = LLM(model=output_vllm_path, dtype=torch.bfloat16)
-#
-# prompts = [
-#     "<|User|>\nWhat is the capital of France?<|EOT|>\n<|Bot|>",
-#     "<|User|>\nIf x = 5 and y = 3, what is x + y?<|EOT|>\n<|Bot|>"
-# ]
-#
-# sampling_params = SamplingParams(temperature=0.7, top_p=0.95, max_tokens=128)
-#
-# outputs = llm.generate(prompts, sampling_params)
-#
-# for output in outputs:
-#     prompt = output.prompt
-#     generated_text = output.outputs[0].text
-#     print(f"Prompt: {prompt!r}, Generated text: {generated_text!r}")
+```dockerfile
+FROM ./exports/r1-qwen7b-gguf/unsloth.Q4_K_M.gguf
+PARAMETER temperature 0.6
+PARAMETER top_p 0.95
+PARAMETER num_ctx 8192
 ```
 
-## アーキテクチャとトレードオフ
+---
 
-| 機能 | Unsloth LoRA/QLoRA | フルファインチューニング | GGUF (llama.cpp) | vLLM |
-|---|---|---|---|---|
-| VRAM使用量 (トレーニング) | 非常に低い (4ビット) | 非常に高い (16/32ビット) | N/A | N/A |
-| トレーニング速度 | 速い (Tritonカーネル) | 標準 | N/A | N/A |
-| モデルサイズ (ディスク) | アダプターのみ (MB) | フルモデル (GB) | 量子化済み (GB) | フルモデル (GB) |
-| 推論レイテンシ | 中程度 (アダプターマージ) | 低い | 低い (CPU) | 非常に低い (GPU) |
-| 推論スループット | 中程度 | 高い | 中程度 (CPU) | 非常に高い (GPU) |
-| ハードウェア | コンシューマーGPU | ハイエンドGPU | CPU、エッジデバイス | ハイエンドGPU |
-| 複雑さ | 低い (Unsloth抽象化) | 中程度 | 中程度 (変換) | 低い (HF互換) |
-| ユースケース | 迅速なイテレーション、リソース制約のあるトレーニング | 最大性能、大規模データセット | ローカル/オフライン、CPUのみ | 大規模API、GPUのみ |
+## 実践上の落とし穴とトラブルシューティング
 
-## 本番環境での注意点とトラブルシューティング
+1. **学習後に `<think>` が終わらない:** 大半は `MAX_SEQ_LENGTH` 超過による途中切断が原因です。学習前にトークン長超過サンプルを除外してください。
+2. **少量データでの過学習:** `num_train_epochs` は `1〜2` に抑え、未知の推論問題で構成した検証セットの損失を監視します。
+3. **Greedy デコード（`temperature=0`）での反復ループ:** DeepSeek-R1-Distill は `temperature=0.5〜0.7`（推奨 `0.6`）と `top_p=0.95` で安定します。
+4. **Unsloth なのに速度が出ない:** `lora_dropout=0`・`bias="none"`・Ampere 以降での `bf16=True` を確認してください。
 
-1.  **トレーニング中のVRAM OOM:**
-    *   **症状:** `CUDA out of memory`エラー。
-    *   **修正:**
-        *   `per_device_train_batch_size`を減らす。
-        *   小さいバッチサイズを補うために`gradient_accumulation_steps`を増やす。
-        *   `max_seq_length`を減らす。
-        *   `load_in_4bit = True`と`optim = "adamw_8bit"`が設定されていることを確認する。
-        *   `use_gradient_checkpointing = "unsloth"`を確認する。
-        *   `packing=True`を使用している場合、データセットに十分に長いシーケンスが含まれていることを確認するか、シーケンスが非常に短い場合はパッキングを無効にする（パッキングはピークメモリを増加させることがあるため）。
-2.  **不正確な`<think>`/`<answer>`フォーマット:**
-    *   **症状:** モデルが構造化されていないテキストを生成する、`<think>`タグを無視する、または不正な形式の応答を生成する。
-    *   **修正:** `formatting_prompts_func`と生のJSONデータを再確認する。`<think>`と`<answer>`タグがベースモデルが期待する通りであり、トレーニングデータのアシスタントの応答内に正しく囲まれていることを確認する。ここでは`tokenizer.apply_chat_template`が重要です。
-3.  **トレーニングが遅い:**
-    *   **症状:** トレーニングに予想よりも大幅に時間がかかる。
-    *   **修正:**
-        *   UnslothがCUDAサポート（`unsloth[cu121]`）で正しくインストールされていることを確認する。
-        *   `torch.cuda.is_available()`が`True`を返すことを確認する。
-        *   `nvidia-smi`でGPU使用率を確認する。使用率が低い場合は、データロードのボトルネックを示している可能性がある（`dataset_num_proc`を増やす）。
-        *   シーケンスが短い場合は、GPU使用率を向上させるために`packing=True`を確認する。
-4.  **GGUF変換の問題:**
-    *   **症状:** `convert.py`が失敗するか、使用できないGGUFファイルを生成する。
-    *   **修正:**
-        *   `llama.cpp`がクローンされ、正しくビルドされていることを確認する。
-        *   `convert.py`スクリプトと`quantize`バイナリのパスが正しいことを確認する。
-        *   新しいアーキテクチャのサポートは進化しているため、DeepSeekモデルの最新の変換手順については`llama.cpp`のGitHubを確認する。
-        *   一部のモデルでは、特定の`convert.py`バージョンまたはフラグが必要です。
-5.  **vLLM推論エラー:**
-    *   **症状:** vLLMがモデルをロードできない、または誤った出力を生成する。
-    *   **修正:**
-        *   マージされたモデルが、vLLMが認識できる標準のHugging Face形式で保存されていることを確認する。
-        *   vLLMでロードするために使用される`torch_dtype`が、マージされたモデルのdtype（例：`bfloat16`）と一致することを確認する。
-        *   DeepSeekとの特定のモデル互換性または既知の問題については、vLLMのドキュメントを確認する。
+---
 
+## よくある質問
 
-## こちらもおすすめ
+<FAQ>
+  <Question>16GB GPU で DeepSeek-R1-Distill-Qwen-7B をファインチューニングできますか？</Question>
+  <Answer>
+    はい。Unsloth の 4bit QLoRA（`load_in_4bit=True`）、`use_gradient_checkpointing="unsloth"`、`adamw_8bit`、`max_length=4096`（batch 1〜2）の組み合わせならピーク VRAM は 9.5〜12 GB 程度に収まり、RTX 4060 Ti 16GB・T4・L4 で動作します。
+  </Answer>
 
-- [LoRAとUnslothによるLlama3のファインチューニング：開発者ガイド](/ja/blog/fine-tuning-llama-3-lora-unsloth-guide)
-- [AIコーディングアシスタント:2026年のベストプラクティス](/ja/blog/ai-coding-assistants)
-- [CursorとClaude Code：2026年に本当に勝つAIコーディングツールはどれか？](/ja/blog/cursor-and-claude)
-- [Claude CodeとAgentic Workflows: 自律的なコーディングループ、評価ゲート、マルチエージェントアーキテクチャ](/ja/blog/claude-code-agentic-workflow-engineering)
+  <Question>ファインチューニング時に最終回答を `<answer>...</answer>` タグで囲むべきですか？</Question>
+  <Answer>
+    いいえ。DeepSeek-R1-Distill は `<think>...</think>` の直後にプレーンな最終回答を出す設計です。独自タグを追加するとベースモデルのチャットテンプレートや vLLM の `--reasoning-parser deepseek_r1` と整合しなくなります。
+  </Answer>
 
+  <Question>vLLM 向け 16bit マージと GGUF はどう使い分けますか？</Question>
+  <Answer>
+    専用 GPU 上で複数リクエストを連続バッチ処理する本番 API には `merged_16bit`（または AWQ/FP8）+ vLLM を使います。CPU や Apple Silicon での単一ユーザーローカル推論には `q4_k_m` GGUF + `llama.cpp` / Ollama が適しています。
+  </Answer>
+</FAQ>
 
-## 知識を確認する（インタラクティブクイズ）
+---
+
+## 知識を確認する
 
 <Quiz questions={
   [
     {
-      "question": "データサイエンティストが、特殊な医療診断タスクのためにDeepSeek-R1-Distillモデルをファインチューニングしています。彼らは、トレーニングセットで高い精度を達成しているにもかかわらず、モデルの推論プロセス（`<think>`タグ内のコンテンツ）が、最終的な`<answer>`が正しくても、しばしば無意味であったり、専門家の医療推論から大きく逸脱していることに気づきました。本番環境でのファインチューニングシナリオにおいて、この問題の最も可能性の高い根本原因は何ですか？",
+      "question": "長い数学推論データを使って `max_length=2048` で `DeepSeek-R1-Distill-Qwen-7B` をファインチューニングしたところ、推論時に `<think>` ブロックが閉じず永遠に思考を続けるようになりました。最も可能性が高い原因は何ですか？",
       "options": [
-        "ファインチューニングに使用された学習率が高すぎたため、モデルが基盤となる推論構造を学習せずに最終的な回答に過学習してしまった。",
-        "ファインチューニングデータセットは、正しい`<answer>`を提供していたものの、`<think>`タグ内の専門家レベルの推論を一貫して正確に反映していなかった。",
-        "UnslothのカスタムTritonカーネルが数値不安定性を引き起こし、バックプロパゲーション中の途中推論ステップを破損させている。",
-        "DeepSeek-R1-Distillモデルの基本アーキテクチャは、ファインチューニングに関わらず、複雑な医療推論を本質的に実行できない。"
+        "`lora_dropout=0` により EOS トークンが無効化されたため。",
+        "2048 トークンを超える学習サンプルが `</think>` の手前で切り捨てられ、閉じタグのない思考連鎖を学習してしまったため。",
+        "`adamw_8bit` が `</think>` の埋め込みベクトルを削除したため。",
+        "GGUF 量子化が XML 形式のトークンを語彙から除外するため。"
       ],
       "correctAnswer": 1,
-      "explanation": "DeepSeek-R1-Distillモデルは、明示的なCoTのために`<think>`トークンを使用するように設計されています。ファインチューニングデータの`<think>`セクションが不適切に構築されている、一貫性がない、または望ましい推論品質を反映していない場合、モデルは同様の低品質な推論を生成するように学習します。たとえ最終的な正解を導き出せたとしてもです。は、明示的なCoT構造の「ファインチューニング中の保存が最も重要である」こと、およびデータ準備には「慎重なアノテーションがしばしば必要である」ことが強調されています。高い学習率は問題を引き起こす可能性がありますが、特定の症状はCoTのデータ品質に直接的に関連しています。Unslothのカーネルは効率のために最適化されており、回答の正確性を維持しながら推論を特に破損させるような数値不安定性を引き起こすとは知られていません。ベースモデルは推論のために設計されており、正しくファインチューニングされていれば、本質的に不可能であるとは考えにくいです。"
+      "explanation": "推論トレースが `max_length` を超えると `</think>` と最終回答が切り捨てられます。そのまま学習するとモデルが `<think>` を閉じなくなるため、事前にトークン長を確認し、`max_length` を広げるか超過サンプルを除外する必要があります。"
     },
     {
-      "question": "あるスタートアップが、リアルタイムの顧客サポートのためにファインチューニングされたDeepSeek-R1-Distillモデルをデプロイしています。彼らは当初、UnslothとLoRAを使用して単一のA100 GPUでモデルをファインチューニングしました。本番環境では、低レイテンシで1日あたり数百万のリクエストを処理する必要があります。彼らは2つのデプロイ戦略を検討しています。GGUFにエクスポートしてCPUベースの推論を行うか、複数のA100 GPUでvLLMを使用するかです。本番環境でこれら2つのデプロイアプローチを選択する際に考慮すべき主要なトレードオフは何ですか？",
+      "question": "このワークフローで DeepSeek の `<｜User｜>` / `<｜Assistant｜>` デリミタを指定して `train_on_responses_only` を呼び出す目的は何ですか？",
       "options": [
-        "GGUFは量子化スキームにより優れた推論能力を提供し、vLLMは生の推論速度を優先する。",
-        "GGUFはモデルの`<think>`プロセスの解釈可能性を向上させ、vLLMはスループットとGPU利用率に焦点を当てる。",
-        "GGUFはメモリ制約のあるCPU推論に最適化されており、レイテンシとスループットを犠牲にする可能性がありますが、vLLMは高スループット、低レイテンシのGPU推論向けに設計されており、運用コストが高くなります。",
-        "vLLMは、単純なGGUFエクスポートと比較して、データ準備とファインチューニングのステップが大幅に複雑になる。"
+        "エクスポート時にモデル重みを 16bit から 4bit へ圧縮するため。",
+        "ユーザープロンプト部分のクロスエントロピー損失をマスクし、アシスタントの `<think>` 推論と最終回答だけに勾配を適用するため。",
+        "トークナイザに独自 `<answer>` タグを認識させるため。",
+        "推論時の vLLM `--reasoning-parser deepseek_r1` を代替するため。"
       ],
-      "correctAnswer": 2,
-      "explanation": "GGUFおよびvLLMエクスポートを含むデプロイの考慮事項」に言及しています。GGUFは主に効率的なCPU推論、しばしば量子化を伴うために使用されるフォーマットであり、メモリ制約のある環境に適していますが、通常、GPUアクセラレーションされた推論と比較してレイテンシが高く、スループットが低いというコストがかかります。一方、vLLMはGPU上のLLM向けに高度に最適化されたサービングエンジンであり、「低レイテンシで1日あたり数百万のリクエスト」に不可欠な高スループットと低レイテンシのために設計されています。これは、GPU使用による運用コストの増加というトレードオフを伴います。GGUFとvLLMは、推論能力や解釈可能性に本質的に影響を与えるものではなく、これらはモデルの特性です。データ準備とファインチューニングのステップは、選択されたデプロイランタイムとは大部分独立しています。"
+      "correctAnswer": 1,
+      "explanation": "`train_on_responses_only` はユーザー入力トークンのラベルを `-100` に設定し、モデルの学習容量をアシスタントの推論過程と回答品質の向上だけに集中させます。"
     }
   ]
 } />
 
+## こちらもおすすめ
 
-## よくある質問
-
-1.  **Unslothを使用して、単一の24GB GPU（例：RTX 3090/4090）でDeepSeek-R1-Distill-7Bをファインチューニングできますか？**
-    はい、Unslothの4ビットQLoRAと最適化された勾配チェックポイントを使用すれば、単一の24GB GPUでDeepSeek-R1-Distill-7Bをファインチューニングすることは可能です。おそらく、小さな`per_device_train_batch_size`（例：1または2）を使用し、`gradient_accumulation_steps`で補う必要があるでしょう。
-2.  **ファインチューニング後もモデルが`<think>`トークンを使用し続けるようにするにはどうすればよいですか？**
-    最も重要なステップは、ファインチューニングデータセットに、アシスタントの応答に`<think>`と`<answer>`トークンがベースモデルが期待する形式で明示的に含まれていることを確認することです。`tokenizer.apply_chat_template`関数を`add_generation_prompt=False`と組み合わせて正しく使用することで、これを強制するのに役立ちます。推論時には、同じチャットテンプレートでモデルにプロンプトを出し、`<think>`ブロックを生成することを期待する必要があります。
-3.  **4ビット量子化（QLoRA）がDeepSeek-R1-Distillに与える性能への影響はどれくらいですか？**
-    4ビット量子化はわずかな精度損失をもたらしますが、多くの推論タスクでは、性能の劣化は最小限であり、大幅なVRAM削減とより大きなモデルをファインチューニングできる能力によって相殺されることがよくあります。DeepSeekモデルは一般的に量子化に対して堅牢です。ファインチューニングされた4ビットモデルを特定のタスクメトリクスに対して評価することをお勧めします。
-4.  **Unslothをフルファインチューニング（LoRAだけでなく）に使用できますか？**
-    Unslothは主にLoRA/QLoRAファインチューニング用に設計されています。最適化されたカーネルを提供しますが、VRAM削減と速度における主な利点は、LoRAのパラメータ効率的な性質に関連しています。フルファインチューニングの場合、通常は標準のHugging Face `transformers`トレーニングを使用しますが、これには大幅に多くのVRAMが必要になります。
-5.  **`max_seq_length`を超える非常に長い推論チェーンをどのように処理すればよいですか？**
-    推論チェーンが頻繁に`max_seq_length`を超える場合、いくつかの選択肢があります。
-    *   VRAMが許せば`max_seq_length`を増やす。
-    *   データセット内の過度に長い推論チェーンを切り詰める（ただし、推論の品質に影響を与える可能性があります）。
-    *   モデルアーキテクチャがサポートしている場合は、「スライディングウィンドウアテンション」のような技術を検討するか、より大きなネイティブコンテキストウィンドウを持つモデルでファインチューニングする。DeepSeek-R1-Distillの場合、`max_seq_length`を増やすのが最も直接的なアプローチです。
-
-このガイドは、DeepSeek-R1-Distillモデルを効率的にファインチューニングするための堅牢なフレームワークを提供します。Unslothの最適化を活用し、データフォーマットを慎重に管理することで、限られたハードウェアリソースでも強力で専門的な推論モデルをデプロイできます。
+- [DeepSeek-R1と蒸留推論モデル：ローカルvLLMデプロイ、量子化、アーキテクチャ](/ja/blog/deepseek-r1-reasoning-patterns-local-vllm)
+- [DeepSeek V3アーキテクチャ詳細解説：Multi-Head Latent Attention (MLA)、DeepSeekMoE、FP8混合精度](/ja/blog/deepseek-v3-multi-head-latent-attention-mla)
+- [Llama 3.1のQLoRAファインチューニング実践（Unsloth 2026）: 応答限定LossマスクとGGUF出力](/ja/blog/fine-tuning-llama-3-lora-unsloth-guide)
+- [LLM推論における連続動的バッチ処理：Orca、vLLM、TGIのレイテンシベンチマーク](/ja/blog/continuous-batching-llm-serving-orca-tgi-vllm)
