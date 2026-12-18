@@ -1,256 +1,268 @@
 ---
-title: 'Building a Type-Safe useLocalStorage Hook in React'
+title: 'Building a Type-Safe, SSR-Safe useLocalStorage Hook in React 19'
 date: '2026-08-02'
+lastUpdated: '2026-12-18'
 tags: ['react', 'typescript', 'hooks', 'nextjs', 'webdev']
 draft: false
-summary: 'A deep dive into creating a modern, robust, and type-safe useLocalStorage hook in React, addressing Next.js hydration mismatches and leveraging advanced TypeScript generics.'
+category: Tech
+programmingLanguage: 'TypeScript'
+summary: 'Build a production-grade, SSR/hydration-safe useLocalStorage hook in React 19 using useSyncExternalStore, getServerSnapshot, cross-tab storage sync, and Safari private-mode error handling.'
 images: ['/static/images/react-uselocalstorage-hook.webp']
 ---
 
-State management in React is a well-tread path, but bridging the gap between volatile component state and persistent browser storage often introduces subtle bugs. A naive `useLocalStorage` implementation might work for a quick prototype, but it quickly falls apart in production-grade Next.js applications due to Server-Side Rendering (SSR) hydration mismatches, complex TypeScript inference failures, and cross-tab synchronization issues.
+Bridging React state with browser `localStorage` looks deceptively simple - until your hook hits production in Next.js App Router. Reading `window.localStorage` synchronously inside `useState(() => ...)` breaks SSR hydration with React Error #418, forgetting `try/catch` crashes Safari Private Mode or full-quota sessions, and skipping event listeners leaves multiple browser tabs out of sync.
 
-In this deep dive, we'll build a highly technical, robust, and fully type-safe `useLocalStorage` hook. We will transcend the basics found in standard tutorials, focusing strictly on advanced TypeScript generic constraints, rigorous error handling, SSR hydration safety, and event-driven state synchronization across multiple browsing contexts.
+In modern React (React 18 and React 19), the right primitive for subscribing to an external mutable store like `localStorage` is **`useSyncExternalStore`** - not a fragile `useEffect` + `isMounted` chain. Here is how to build a truly SSR-safe, concurrent-safe, cross-tab synchronized, and strictly typed `useLocalStorage` hook.
 
 <AudioPlayer src="/static/audio/react-uselocalstorage-hook.mp3" title="Listen to this article" />
 
-## The Pitfalls of Naive Implementations
+## Why Naive `useState` and `useEffect` Hooks Fail in Production
 
-Most introductory tutorials offer a `useLocalStorage` hook that looks something like this:
+A typical tutorial hook reads `localStorage` inside a `useState` lazy initializer:
 
 ```tsx
-import { useState } from 'react';
-
-export function useNaiveLocalStorage(key, initialValue) {
-  const [storedValue, setStoredValue] = useState(() => {
-    try {
-      const item = window.localStorage.getItem(key);
-      return item ? JSON.parse(item) : initialValue;
-    } catch (error) {
-      return initialValue;
-    }
+// Anti-pattern: crashes SSR or triggers React hydration mismatch (#418)
+export function useNaiveLocalStorage<T>(key: string, initialValue: T) {
+  const [value, setValue] = useState<T>(() => {
+    // On the server `window` is undefined -> renders initialValue.
+    // On the client first render -> reads localStorage -> HTML MISMATCH!
+    if (typeof window === 'undefined') return initialValue;
+    const raw = window.localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : initialValue;
   });
+  return [value, setValue] as const;
+}
+```
 
-  const setValue = (value) => {
-    setStoredValue(value);
-    window.localStorage.setItem(key, JSON.stringify(value));
+Four failure modes break that pattern in real apps:
+1. **Hydration mismatch on initial render:** During SSR, the server renders `initialValue`. During the client's first hydration pass, `useState` reads a different persisted value from `localStorage`, causing React to abort hydration and throw Error #418.
+2. **Uncaught `SecurityError` & `QuotaExceededError`:** Restricted iframes, strict privacy browsers, and Safari storage-quota limits throw exceptions on **both** `localStorage.getItem` and `localStorage.setItem`.
+3. **No cross-tab or same-tab sync:** The native `storage` event fires **only in other tabs**, never in the tab that called `setItem`. Two components reading the same key inside the same tab drift out of sync unless you also emit a custom in-tab event.
+4. **Unstable object snapshots in `useSyncExternalStore`:** Even developers who adopt `useSyncExternalStore` often accidentally call `JSON.parse()` inside `getSnapshot`, returning a brand-new object reference on every read and causing an **infinite render loop**.
+
+## How Cross-Tab & Same-Tab Sync Works
+
+```mermaid
+flowchart LR
+    C1["Component A (Tab 1) calls setValue(next)"] --> LS["localStorage.setItem(key, JSON)"]
+    LS -->|"Same-Tab CustomEvent ('local-storage-sync')"| SUB1["Tab 1 Subscribers (useSyncExternalStore)"]
+    LS -->|"Native Browser 'storage' Event"| SUB2["Tab 2+ Subscribers (useSyncExternalStore)"]
+    SUB1 --> UI1["All Tab 1 Hooks Re-read Snapshot"]
+    SUB2 --> UI2["All Other Tabs Update Automatically"]
+```
+
+## Production Implementation: `useSyncExternalStore` + `getServerSnapshot`
+
+The key trick to avoiding infinite loops with `useSyncExternalStore` is letting `getSnapshot` return the **raw primitive string** from `localStorage.getItem(key)` (strings compare cleanly by value via `Object.is`), while deriving the parsed TypeScript value safely with `useMemo` and `try/catch`:
+
+```tsx
+// hooks/use-local-storage.ts
+'use client';
+
+import { useCallback, useMemo, useRef, useSyncExternalStore } from 'react';
+
+type SetValue<T> = (value: T | ((prev: T) => T)) => void;
+
+const LOCAL_STORAGE_EVENT = 'local-storage-sync';
+
+function safeGetItem(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    // Handles Safari private mode / restricted iframe SecurityError
+    return null;
+  }
+}
+
+function safeParse<T>(raw: string | null, fallback: T): T {
+  if (raw === null) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    // Gracefully recover from corrupted JSON without crashing the tree
+    return fallback;
+  }
+}
+
+function subscribeToKey(key: string, callback: () => void): () => void {
+  const onStorage = (event: StorageEvent) => {
+    // event.key === null fires on localStorage.clear()
+    if (event.key === null || event.key === key) {
+      callback();
+    }
   };
 
-  return [storedValue, setValue];
-}
-```
-
-While functional on a basic Single Page Application (SPA), this implementation harbors severe architectural flaws:
-
-1. **Hydration Mismatches in SSR:** In a framework like Next.js, the server does not have access to the `window` object. If the initial render on the client diverges from the server's render (because the client reads a different value from `localStorage`), React will throw a hydration mismatch error, potentially breaking your UI.
-2. **Lack of Type Safety:** The lack of TypeScript means `storedValue` has an implicit `any` type, neutralizing the benefits of static analysis.
-3. **Stale State Across Tabs:** If the user updates the `localStorage` value in another tab, this hook won't react to it, leading to inconsistent UI states.
-4. **Inefficient JSON Parsing:** It doesn't handle complex serializable structures safely or validate runtime types.
-
-## Step 1: Enforcing Strict Type Safety with Advanced Generics
-
-First, let's establish a robust TypeScript foundation. We want our hook to automatically infer the type of the `initialValue` and enforce that type when setting new values. We can achieve this using a generic type parameter `<T>`.
-
-Furthermore, `useState` allows passing an updater function `(prev: T) => T`. Our custom hook must support this exact signature to remain idiomatic to React developers.
-
-```tsx
-import { useState, useCallback } from 'react';
-
-// Define the type for our updater function or raw value
-type SetValue<T> = React.Dispatch<React.SetStateAction<T>>;
-
-export function useLocalStorage<T>(
-  key: string,
-  initialValue: T
-): [T, SetValue<T>] {
-  // Implementation details follow...
-}
-```
-
-By defining `SetStateAction<T>`, we instruct TypeScript that the `setValue` function can accept either a new value of type `T` or a callback function that receives the previous value and returns a new value of type `T`. This mirrors React's native `useState` signature flawlessly.
-
-## Step 2: Conquering SSR Hydration in Next.js
-
-Hydration issues occur when the server-rendered HTML differs from the first client-rendered HTML. To fix this, we must ensure the *initial* render always uses the `initialValue` (which the server also knows), and only read from `localStorage` *after* the component mounts.
-
-We use `useEffect` (or `useSyncExternalStore` in modern React, though `useEffect` combined with a state flag is highly illustrative here) to defer the storage read.
-
-```tsx
-import { useState, useEffect, useCallback } from 'react';
-
-type SetValue<T> = React.Dispatch<React.SetStateAction<T>>;
-
-export function useLocalStorage<T>(
-  key: string,
-  initialValue: T
-): [T, SetValue<T>] {
-  // 1. Initialize with the exact initial value to guarantee SSR hydration parity
-  const [storedValue, setStoredValue] = useState<T>(initialValue);
-  const [isMounted, setIsMounted] = useState(false);
-
-  // 2. Read from localStorage once the component mounts on the client
-  useEffect(() => {
-    setIsMounted(true);
-    try {
-      const item = window.localStorage.getItem(key);
-      if (item !== null) {
-        setStoredValue(JSON.parse(item));
-      }
-    } catch (error) {
-      console.warn(`Error reading localStorage key "${key}":`, error);
+  const onLocalSync = (event: Event) => {
+    const customEvent = event as CustomEvent<{ key?: string }>;
+    if (!customEvent.detail?.key || customEvent.detail.key === key) {
+      callback();
     }
-  }, [key]);
+  };
 
-  // ... setValue implementation
+  window.addEventListener('storage', onStorage);
+  window.addEventListener(LOCAL_STORAGE_EVENT, onLocalSync);
+
+  return () => {
+    window.removeEventListener('storage', onStorage);
+    window.removeEventListener(LOCAL_STORAGE_EVENT, onLocalSync);
+  };
 }
-```
 
-By introducing an `isMounted` flag or deferring the read, the first pass of the React tree matches the server exactly. Only after hydration completes does the effect run, reading the local storage value and triggering a re-render with the persisted data. 
+function dispatchSyncEvent(key: string) {
+  window.dispatchEvent(new CustomEvent(LOCAL_STORAGE_EVENT, { detail: { key } }));
+}
 
-## Step 3: Implementing the Type-Safe Setter
+export function useLocalStorage<T>(
+  key: string,
+  initialValue: T
+): readonly [T, SetValue<T>, () => void] {
+  // Keep latest initialValue in a ref so object/array defaults do not churn callbacks
+  const initialRef = useRef(initialValue);
+  initialRef.current = initialValue;
 
-The setter function needs to handle both direct values and functional updaters. We'll use `useCallback` to maintain a stable reference, preventing unnecessary re-renders in child components.
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => subscribeToKey(key, onStoreChange),
+    [key]
+  );
 
-```tsx
+  // Returns a primitive string | null -> referentially stable for Object.is!
+  const getSnapshot = useCallback(() => safeGetItem(key), [key]);
+
+  // Server snapshot MUST match what SSR renders (null -> falls back to initialValue)
+  const getServerSnapshot = useCallback(() => null, []);
+
+  const rawValue = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+
+  const value = useMemo(
+    () => safeParse<T>(rawValue, initialRef.current),
+    [rawValue]
+  );
+
   const setValue: SetValue<T> = useCallback(
-    (value) => {
+    (next) => {
+      if (typeof window === 'undefined') return;
       try {
-        // Allow value to be a function so we have the same API as useState
-        setStoredValue((prev) => {
-          const valueToStore =
-            value instanceof Function ? value(prev) : value;
-            
-          if (typeof window !== 'undefined') {
-            window.localStorage.setItem(key, JSON.stringify(valueToStore));
-          }
-          
-          return valueToStore;
-        });
+        // Read latest storage value directly so functional updaters are never stale
+        const current = safeParse<T>(safeGetItem(key), initialRef.current);
+        const resolved = next instanceof Function ? next(current) : next;
+        window.localStorage.setItem(key, JSON.stringify(resolved));
+        dispatchSyncEvent(key);
       } catch (error) {
-        console.warn(`Error setting localStorage key "${key}":`, error);
+        // Handles QuotaExceededError and restricted storage environments
+        console.warn(`Failed to write localStorage key "${key}":`, error);
       }
     },
     [key]
   );
-```
 
-Notice how we check `value instanceof Function`. Because TypeScript's `SetStateAction` type allows for a function, we must safely determine if the provided value is an updater callback and execute it against the `prev` state if so. We also include a safety check `typeof window !== 'undefined'` to prevent SSR crashes if the setter is accidentally called during server evaluation.
-
-## Step 4: Cross-Tab Synchronization via the Storage API
-
-A truly modern web application must synchronize state across multiple tabs. If a user toggles "Dark Mode" in Tab A, Tab B should instantly reflect this change. The browser's native `storage` event fires whenever a storage area is changed from *another* document.
-
-We'll attach an event listener to capture these external mutations.
-
-```tsx
-  useEffect(() => {
-    const handleStorageChange = (event: StorageEvent) => {
-      if (event.key === key && event.newValue !== null) {
-        try {
-          setStoredValue(JSON.parse(event.newValue));
-        } catch (error) {
-          console.warn(`Error parsing storage change for key "${key}":`, error);
-        }
-      } else if (event.key === key && event.newValue === null) {
-        // Handle deletion from another tab
-        setStoredValue(initialValue);
-      }
-    };
-
-    // Listen only on the client
-    if (typeof window !== 'undefined') {
-      window.addEventListener('storage', handleStorageChange);
+  const removeValue = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.removeItem(key);
+      dispatchSyncEvent(key);
+    } catch (error) {
+      console.warn(`Failed to remove localStorage key "${key}":`, error);
     }
+  }, [key]);
 
-    return () => {
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('storage', handleStorageChange);
-      }
-    };
-  }, [key, initialValue]);
+  return [value, setValue, removeValue] as const;
+}
 ```
 
-This synchronization mechanism ensures your application state remains consistent globally, without requiring expensive polling or complex websocket architectures.
+### Why Every Detail in This Hook Matters
 
-## Step 5: Advanced Refinement with useSyncExternalStore (React 18+)
+1. **Zero SSR Hydration Mismatch:** During server rendering and the initial hydration pass, `useSyncExternalStore` uses `getServerSnapshot` (`null`), guaranteeing both server and client render `initialValue`. Immediately after hydration, React reads `getSnapshot()` and updates seamlessly without triggering Error #418 or a redundant `useEffect` mount cycle.
+2. **Primitive Snapshot = Zero Infinite Loops:** Returning `string | null` from `getSnapshot` guarantees React's `Object.is` snapshot check stays stable between renders, while `useMemo` re-parses JSON only when `rawValue` actually changes.
+3. **Never-Stale Functional Updaters:** Inside `setValue`, `next(current)` reads the freshest value directly from `localStorage` instead of capturing a stale `value` in `useCallback`'s dependency array. That also keeps `setValue` referentially stable across updates.
+4. **Targeted Cross-Tab + Same-Tab Sync:** Native `StorageEvent` syncs other tabs; our keyed `CustomEvent('local-storage-sync', { detail: { key } })` notifies sibling components in the **same tab** without waking hooks subscribed to unrelated keys.
+5. **Safari Private Mode & Quota Resilience:** Both reads and writes sit inside `try/catch`, so storage restrictions degrade gracefully to in-memory fallback behavior instead of crashing your React tree.
 
-While the above implementation is robust, React 18 introduced `useSyncExternalStore`, which is purpose-built for subscribing to external data sources like `localStorage`. It inherently solves concurrent rendering tearing issues.
+## Practical Usage Example (With Runtime Validation)
 
-Here is a glimpse into how you might structure the ultimate, modern implementation:
+Because any browser extension or user can edit `localStorage` values in DevTools, pair `useLocalStorage` with a small guard (or Zod schema) when storing structured preferences:
 
 ```tsx
-import { useSyncExternalStore, useCallback } from 'react';
+'use client';
 
-function subscribe(callback: () => void) {
-  window.addEventListener('storage', callback);
-  return () => window.removeEventListener('storage', callback);
+import { useLocalStorage } from '@/hooks/use-local-storage';
+
+interface EditorPrefs {
+  sidebarOpen: boolean;
+  fontSize: number;
 }
 
-export function useModernLocalStorage<T>(key: string, initialValue: T): [T, (val: T | ((prev: T) => T)) => void] {
-  const getSnapshot = () => window.localStorage.getItem(key);
-  const getServerSnapshot = () => null; // Prevent SSR mismatch
+const DEFAULT_PREFS: EditorPrefs = { sidebarOpen: true, fontSize: 15 };
 
-  const store = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
-
-  const value = store !== null ? (JSON.parse(store) as T) : initialValue;
-
-  const setValue = useCallback(
-    (newValue: T | ((prev: T) => T)) => {
-      const valueToStore = newValue instanceof Function ? newValue(value) : newValue;
-      window.localStorage.setItem(key, JSON.stringify(valueToStore));
-      // Manually dispatch storage event for same-tab reactivity if needed,
-      // though useSyncExternalStore handles cross-tab out of the box.
-      window.dispatchEvent(new Event('storage'));
-    },
-    [key, value]
+export function EditorToolbar() {
+  const [prefs, setPrefs, resetPrefs] = useLocalStorage<EditorPrefs>(
+    'editor:prefs:v1',
+    DEFAULT_PREFS
   );
 
-  return [value, setValue];
+  return (
+    <div className="flex items-center gap-3">
+      <button
+        onClick={() => setPrefs((prev) => ({ ...prev, sidebarOpen: !prev.sidebarOpen }))}
+        className="px-3 py-1.5 border rounded"
+      >
+        Sidebar: {prefs.sidebarOpen ? 'Open' : 'Closed'}
+      </button>
+      <button
+        onClick={() => setPrefs((prev) => ({ ...prev, fontSize: Math.min(24, prev.fontSize + 1) }))}
+        className="px-3 py-1.5 border rounded"
+      >
+        Font: {prefs.fontSize}px
+      </button>
+      <button onClick={resetPrefs} className="px-3 py-1.5 text-sm text-gray-600 underline">
+        Reset
+      </button>
+    </div>
+  );
 }
 ```
 
-This `useSyncExternalStore` approach is the pinnacle of current React data synchronization, providing native integration with concurrent features and eliminating the need for complex `useEffect` chains for subscription management.
+## Comparing Implementation Approaches
 
+| Criterion | Naive `useState` Initializer | `useEffect` + `isMounted` | `useSyncExternalStore` (Recommended) |
+| :--- | :--- | :--- | :--- |
+| **Next.js SSR Hydration Safety** | Breaks (React Error #418) | Safe (extra effect pass) | **Safe natively (`getServerSnapshot`)** |
+| **Concurrent Rendering Safety** | Tearing risk | Tearing risk | **Tear-free by design** |
+| **Cross-Tab Synchronization** | None | Requires extra `useEffect` | **Built into `subscribe`** |
+| **Same-Tab Multi-Component Sync** | None | Drift between sibling hooks | **Instant via keyed `CustomEvent`** |
+| **Safari Private Mode / Quota Errors** | Often crashes | Depends on manual guards | **Handled via `safeGetItem` + `try/catch`** |
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A developer implements the `useNaiveLocalStorage` hook in a Next.js application. They notice that on initial page load, the UI briefly flashes an incorrect state before settling on the correct one, and sometimes React throws a hydration mismatch warning. Which of the following is the most direct cause of this behavior?",
+      "question": "A Next.js App Router developer writes a `useLocalStorage` hook using `useSyncExternalStore`, and inside `getSnapshot` they write `return JSON.parse(localStorage.getItem(key) ?? '{}')`. What bug will this immediately trigger in React?",
       "options": [
-        "The `useState` hook's setter function is asynchronous, causing a delay in state updates.",
-        "The `JSON.parse` operation is computationally expensive, leading to a render blocking issue on the client.",
-        "The server-side rendering (SSR) process does not have access to the `window.localStorage` object, causing the initial server render to differ from the client's first render.",
-        "The `localStorage` API is inherently slow, and the client-side JavaScript takes time to retrieve the stored value."
-      ],
-      "correctAnswer": 2,
-      "explanation": "The core issue with `useNaiveLocalStorage` in an SSR environment like Next.js is that the server cannot access `window.localStorage`. During SSR, the server renders the component using the `initialValue`. When the client-side JavaScript then hydrates, it attempts to read from `window.localStorage`. If the value in `localStorage` is different from the `initialValue` used by the server, React detects a mismatch between the server-rendered HTML and the client's expected HTML, leading to hydration errors and potential UI flashes as the client corrects the state."
-    },
-    {
-      "question": "Why is supporting `React.SetStateAction<T>` for the `setValue` updater function essential when designing a production-grade `useLocalStorage` hook, beyond standard type safety?",
-      "options": [
-        "It allows the hook to automatically infer the type `T` from the initial value, simplifying usage.",
-        "It enables developers to pass either a direct new value or an updater function, mirroring React's native `useState` API and preventing stale state issues in complex updates.",
-        "It ensures that the `localStorage` value is always serialized as a JSON string, preventing data corruption.",
-        "It provides a mechanism for the hook to synchronize state changes across multiple browser tabs automatically."
+        "`localStorage` stops firing cross-tab `storage` events.",
+        "An infinite render loop, because `JSON.parse()` returns a brand-new object reference on every call, failing React's `Object.is` snapshot stability check.",
+        "Next.js silently converts the Client Component into a Server Component.",
+        "`getServerSnapshot` stops executing on the server."
       ],
       "correctAnswer": 1,
-      "explanation": "Supporting `React.SetStateAction<T>` is crucial because it allows the `setValue` function to accept either a direct new value of type `T` OR a function that receives the previous state and returns the new state. This mirrors the behavior of React's native `useState` hook. This 'updater function' pattern is essential for correctly updating state based on its previous value, especially when updates are batched or asynchronous, preventing stale state closures. While type inference (option A) is a benefit of generics, and JSON serialization (option C) is a separate concern for `localStorage`, and cross-tab sync (option D) requires additional event listeners, the primary reason for `SetStateAction<T>` is to maintain idiomatic React API behavior and prevent stale state issues during updates."
+      "explanation": "`useSyncExternalStore` requires `getSnapshot` to return a cached/referentially stable value when the underlying store has not changed. Returning a fresh `JSON.parse()` object on every call fails `Object.is` comparison and triggers an infinite loop. Return the raw primitive `string | null` from `getSnapshot` and parse it inside `useMemo`."
+    },
+    {
+      "question": "Why does a production `useLocalStorage` hook dispatch a custom event (e.g., `local-storage-sync`) in addition to listening for the browser's native `storage` event?",
+      "options": [
+        "Because the browser's `storage` event does not work in Chrome.",
+        "Because the native `storage` event only fires in OTHER tabs/windows of the same origin - not in the tab that called `localStorage.setItem()` - so a custom event keeps multiple components using the same key in the same tab synchronized.",
+        "Because `useSyncExternalStore` cannot listen to native window events.",
+        "Because Safari deletes `localStorage` unless a custom event is dispatched."
+      ],
+      "correctAnswer": 1,
+      "explanation": "Per the Web Storage specification, the native `storage` event fires only on *other* documents (tabs/iframes) sharing the same origin. Dispatching a keyed `CustomEvent` after `setItem` or `removeItem` ensures every hook reading the same key in the active tab updates immediately too."
     }
   ]
 } />
 
-
-## Architectural Insights & Key Takeaways
-
-Building a production-ready `useLocalStorage` hook goes far beyond wrapping `localStorage.setItem`. By strictly typing our generics, explicitly handling the SSR hydration phase, and implementing cross-tab synchronization, we create a resilient, scalable state management tool.
-
-Whether you opt for the standard `useEffect` pattern or leverage the modern `useSyncExternalStore` API, addressing these complex edge cases will dramatically improve the stability of your Next.js applications and the developer experience of your team.
-
 ## You Might Also Like
 
 - [Understanding React Hydration Mismatch and Server Components](/en/blog/react-hydration-mismatch-server-components)
+- [Replacing Redux: Advanced State Management with React Context and useReducer](/en/blog/react-context-usereducer)
+- [State Management in React 2026: Beyond Redux](/en/blog/react-state-2026)
 - [React Server Components Flight Protocol: Streaming Wire Format, Serialization & Selective Hydration](/en/blog/react-server-components-streaming-hydration-deep-dive)
-- [The Paradigm Shift of React Server Components](/en/blog/react-server-components)
-- [Next.js 15 Cache Components & Server Actions: Complete Production Architecture Guide](/en/blog/nextjs-15-cache-components-server-actions-mastery)
-

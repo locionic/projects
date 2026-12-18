@@ -2,350 +2,204 @@
 title: 'React Server Components Flight Protocol: Streaming Wire Format, Serialization & Selective Hydration'
 images: ['/static/images/react-server-components-streaming-hydration-deep-dive.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["react", "nextjs", "frontend", "architecture", "performance"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "TypeScript"
-summary: 'React Server Components Flight protocol under the microscope: binary streaming chunk formats, selective hydration, and boundary serialization.'
+summary: 'React 19 Flight protocol under the microscope: real line-delimited chunk tags, React 19 serialization (Date, Map, Set, Promises), Selective Hydration with Suspense, and avoiding client waterfalls.'
 ---
 
-React Server Components (RSC) fundamentally alter the mental model of React application development, shifting rendering and data fetching predominantly to the server. This paradigm introduces a new communication protocol, React Flight, which dictates how the server transmits UI updates to the client. Understanding this protocol, its serialization mechanisms, and the subsequent selective hydration process is critical for optimizing RSC-based applications.
+React Server Components (RSC) shift rendering and data loading to the server while preserving React's composable component model. The engine connecting server-rendered trees to the browser is the **React Flight protocol** - a line-delimited streaming wire format paired with React's **Selective Hydration** scheduler.
+
+Understanding how Flight rows, React 19 serialization rules, and `<Suspense>` hydration boundaries actually work under the hood lets you eliminate client waterfalls, prevent serialization crashes, and shrink hydration blocking time.
 
 <AudioPlayer src="/static/audio/react-server-components-streaming-hydration-deep-dive.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
-
 <InteractiveToolCard tool="hydration" />
 
-## The React Flight Protocol: A Streaming Wire Format
+## The React Flight Protocol: Real Line-Delimited Wire Format
 
-The React Flight protocol is a custom, streaming JSON-like format designed for efficient transmission of React element trees. Unlike traditional HTML, which is a static document, Flight is a dynamic, instruction-based stream. It's not raw HTML; it's a serialized representation of React elements, including their types, props, and children, along with instructions for the client to reconstruct the UI.
+Flight is **not** raw HTML and **not** a generic JSON blob. It is a **line-delimited stream of keyed chunks** formatted as `<hex-id>:<optional-tag><payload>\n`, where chunks can reference each other lazily (`"$L1"`, `"$@2"`) and arrive out of order as async Server Components resolve.
 
-The core principle is that the server renders components and sends a stream of "chunks" to the client. Each chunk can contain new UI elements, updates to existing ones, or instructions to load client-side code. This streaming nature is crucial for perceived performance, allowing the client to start rendering parts of the UI before the entire component tree is resolved.
-
-### Wire Format Structure
-
-The Flight wire format is a sequence of JSON arrays, each representing a specific instruction or data payload. The first element of each array is a numeric tag indicating the type of instruction.
-
-Consider a simple RSC:
+Consider a Server Component that fetches user data, streams a slow recommendations Promise, and renders a Client Component:
 
 ```tsx
 // app/page.tsx (Server Component)
-import ClientComponent from './ClientComponent';
+import { Suspense } from 'react';
+import { CounterButton } from './CounterButton';
+import { Recommendations } from './Recommendations';
 
-export default function Page() {
-  const data = fetchData(); // Server-side data fetching
+export default async function Page() {
+  const headline = 'Welcome to React 19 RSC';
+  const recsPromise = fetchSlowRecommendations(); // Unawaited Promise
+
   return (
-    <div>
-      <h1>Welcome to RSC</h1>
-      <p>{data}</p>
-      <ClientComponent />
-    </div>
-  );
-}
-
-// app/ClientComponent.tsx (Client Component)
-'use client';
-import { useState } from 'react';
-
-export default function ClientComponent() {
-  const [count, setCount] = useState(0);
-  return (
-    <button onClick={() => setCount(count + 1)}>
-      Client Count: {count}
-    </button>
+    <main>
+      <h1>{headline}</h1>
+      <CounterButton initialCount={0} />
+      <Suspense fallback={<p>Loading recommendations...</p>}>
+        <Recommendations promise={recsPromise} />
+      </Suspense>
+    </main>
   );
 }
 ```
 
-When `Page` is rendered on the server, the Flight protocol might emit a stream resembling this (simplified for clarity):
+A simplified React Flight stream for that tree looks like this:
 
 ```text
-0:["$","div",null,{"children":[["$","h1",null,{"children":"Welcome to RSC"}],["$","p",null,{"children":"Server Data"}],["$","@1",null,{}]]}]
-1:I{"id":"./app/ClientComponent.tsx","chunks":["app_ClientComponent_tsx"],"name":"default"}
+1:I["./app/CounterButton.tsx",["chunks/counter.js"],"CounterButton"]
+2:I["./app/Recommendations.tsx",["chunks/recs.js"],"Recommendations"]
+0:["$","main",null,{"children":[["$","h1",null,{"children":"Welcome to React 19 RSC"}],["$","$L1",null,{"initialCount":0}],["$","$Sreact.suspense",null,{"fallback":["$","p",null,{"children":"Loading recommendations..."}],"children":["$","$L2",null,{"promise":"$@3"}]}]]}]
+3:{"items":["Mechanical Keyboard","USB-C Dock"],"generatedAt":"$D2026-12-18T11:00:00.000Z"}
 ```
 
-Let's break down the common instruction types:
+### Decoding Real Flight Row Tags & References
 
--   `0: [type, key, ref, props]`
-    -   Represents a React element.
-    -   `type`: Can be a string (for intrinsic elements like `"div"`, `"p"`) or a reference to a client component module (e.g., `"$@1"`).
-    -   `key`: React `key` prop.
-    -   `ref`: React `ref` prop.
-    -   `props`: An object containing the element's props.
--   `1: I{id, chunks, name}`
-    -   Instruction to import a client component module.
-    -   `id`: Module identifier (e.g., path to the client component file).
-    -   `chunks`: Array of chunk names to load for this module.
-    -   `name`: Exported name from the module (e.g., `"default"`).
--   `2: [id, props]`
-    -   Represents a client component instance. `id` refers to a previously imported module.
--   `3: [id, value]`
-    -   Represents a serialized value (e.g., a promise that resolves to a component).
--   `4: [id, error]`
-    -   Represents an error boundary fallback.
--   `5: [id, promise_id]`
-    -   Represents a promise that needs to be resolved. The client will wait for another chunk with `promise_id` to resolve this.
+Each row begins with a **hexadecimal chunk ID** followed by a colon and an optional **single-letter type tag**:
 
-The client-side React runtime parses this stream, reconstructs the virtual DOM, and then renders it. When an `I` instruction is encountered, the client-side bundler (e.g., Webpack, Turbopack) is instructed to load the corresponding JavaScript chunk for the client component.
+- **`1:I[...]` (Module Import Reference):** Tells the client bundler (Turbopack/Webpack) which JavaScript chunk and export name satisfy a `'use client'` module reference. Referenced inside elements via `"$L1"`.
+- **`0:["$", type, key, props]` (No Tag - JSON Model Row):** Serialized React element tree or data payload. `"$"` marks a React element; `"$Sreact.suspense"` references `Symbol.for('react.suspense')`.
+- **`"$@3"` (Outlined Promise Reference):** Tells the client that chunk `3` is an async Promise whose resolved payload will arrive later in the stream - allowing chunk `0` to flush immediately without waiting.
+- **`"$D..."` / `"$Q..."` / `"$W..."` (Rich Value Tags):** Built-in React 19 Flight encoders for `Date` (`$D`), `Map` (`$Q`), `Set` (`$W`), `BigInt` (`$n`), and typed arrays.
+- **`4:E{"digest":"..."}` (Error Row):** Signals a server render rejection so the nearest client `<ErrorBoundary>` catches it gracefully without leaking server stack traces in production.
+- **`5:H[...]` (Resource Hint):** Instructs the browser to preload stylesheets, fonts, or scripts early.
 
-### Serialization of Props
+## React 19 Serialization Rules Across the Boundary
 
-Not all JavaScript types can be directly serialized over the wire. Functions, event handlers, and complex objects that are not plain data structures cannot be passed directly from a Server Component to a Client Component.
+A frequent myth is that Flight only serializes JSON primitives. **React 19's Flight serializer supports a much richer structured set - while strictly blocking unsafe non-serializable types:**
 
-**Server Component to Client Component Props:**
-Only serializable data (primitives, plain objects, arrays) can be passed. Functions, JSX elements, or class instances are not serializable.
+| Type Passed from Server to Client | Supported? | Behavior in React 19 Flight |
+| :--- | :--- | :--- |
+| Primitives, plain objects, arrays | **Yes** | Serialized directly in model rows |
+| **`Date`, `Map`, `Set`, `BigInt`, `TypedArray`, `FormData`** | **Yes** | Preserved as real JS instances on the client |
+| **Promises** | **Yes** | Streamed as `"$@<id>"` references; unwrapped in Client Components via React 19 `use(promise)` |
+| **Rendered JSX (`ReactNode` / `children`)** | **Yes** | Pre-rendered on the server into Flight element tuples before streaming |
+| **Server Functions (`'use server'`)** | **Yes** | Encoded as `"$F..."` server action references |
+| **Plain functions / event handlers** | **No** | Throws serialization error; define event handlers inside `'use client'` components |
+| **Custom class instances (with prototypes/methods)** | **No** | Rejected; convert class instances to plain DTOs before crossing the boundary |
+
+### Streaming a Promise into a Client Component with React 19 `use()`
+
+Instead of awaiting slow secondary data at the top of a Server Component (blocking the whole route) or fetching it inside a Client `useEffect` (creating a client waterfall), kick off the Promise on the server and pass it straight into a Client Component inside `<Suspense>`:
 
 ```tsx
-// ServerComponent.tsx
-import ClientComponent from './ClientComponent';
-
-export default function ServerComponent() {
-  const serverData = { message: 'Hello from server' };
-  // This is fine: serverData is serializable
-  return <ClientComponent data={serverData} />;
-}
-
-// ClientComponent.tsx
+// app/Recommendations.tsx
 'use client';
-export default function ClientComponent({ data }) {
-  // data.message will be 'Hello from server'
-  return <p>{data.message}</p>;
-}
-```
 
-**Client Component to Server Component Props (via children):**
-This is a common pattern. A Server Component can render a Client Component, and pass a Server Component as a child. The Server Component child is rendered on the server and its serialized output is passed to the Client Component.
+import { use } from 'react';
 
-```tsx
-// ServerComponent.tsx
-import ClientWrapper from './ClientWrapper';
-
-export default function ServerComponent() {
-  // Server-rendered content passed as children to a Client Component
-  return (
-    <ClientWrapper>
-      <h2>This is a Server Component child</h2>
-      <p>It was rendered on the server.</p>
-    </ClientWrapper>
-  );
+interface RecPayload {
+  items: string[];
+  generatedAt: Date; // Native Date preserved by React 19 Flight!
 }
 
-// ClientWrapper.tsx
-'use client';
-import { useState } from 'react';
+export function Recommendations({ promise }: { promise: Promise<RecPayload> }) {
+  const data = use(promise);
 
-export default function ClientWrapper({ children }) {
-  const [count, setCount] = useState(0);
   return (
-    <div>
-      <button onClick={() => setCount(count + 1)}>Click me: {count}</button>
-      {children} {/* Server-rendered content */}
-    </div>
+    <section className="rounded border p-4">
+      <ul className="list-disc pl-5">
+        {data.items.map((item) => (
+          <li key={item}>{item}</li>
+        ))}
+      </ul>
+      <p className="text-xs text-gray-500 mt-2">
+        Updated at {data.generatedAt.toLocaleTimeString()}
+      </p>
+    </section>
   );
 }
 ```
-In this scenario, `children` is not serialized as a function or JSX object. Instead, the `<h2>` and `<p>` elements are rendered on the server into their Flight wire format representation, and that serialized representation is passed to `ClientWrapper`. The client-side React runtime then processes this serialized `children` as part of the `ClientWrapper`'s props.
 
-## Client and Server Component Partitioning
+## Build-Time Partitioning & Streaming Pipeline
 
-The distinction between Client and Server Components is enforced at the build step. Bundlers (like Webpack or Turbopack in Next.js) analyze the `'use client'` directive.
-
--   **Server Components:** Are never bundled for the client. Their code remains exclusively on the server. Any imports within a Server Component are also assumed to be server-side unless they explicitly import a Client Component.
--   **Client Components:** Are bundled for the client. When a Server Component imports a Client Component, the bundler creates a separate JavaScript chunk for that Client Component. The Server Component then only transmits a reference to this chunk via the Flight protocol.
-
-This partitioning is critical for reducing client-side bundle size and enabling server-side data fetching without exposing sensitive logic or credentials to the client.
+Bundlers like Turbopack and Webpack split your module graph strictly at `'use client'` boundaries:
 
 ```mermaid
-graph TD
-    A[Server Component] --> B{Build Process};
-    B --> C[Server-side Code (No Client Bundle)];
-    A --> D[Client Component Import];
-    D --> E{Build Process};
-    E --> F[Client-side Bundle (JS Chunk)];
-    F --> G[Flight Protocol Reference];
-    G --> H[Client Runtime (Loads Chunk)];
+flowchart TD
+    A["Server Component Module Graph"] --> B["Build-Time Boundary Analysis"]
+    B --> C["Server Bundle Only (DB, Secrets, Heavy Parsers)"]
+    A -->|"Imports 'use client' file"| D["Client Module Reference Proxy"]
+    D --> E["Client JS Chunks (Code-Split Automatically)"]
+    C --> F["React Flight Stream + Initial HTML Shell"]
+    E --> G["Browser Selective Hydration"]
+    F --> G
 ```
 
-## Streaming HTML Shells and Suspense
+On initial document loads, frameworks pair Flight with SSR streaming (`renderToReadableStream` on Web Streams runtimes like Edge/Bun/Deno, or `renderToPipeableStream` on Node.js) to flush the initial HTML shell immediately while embedding Flight payloads in inline `<script>` chunks. On subsequent client-side navigations, the router fetches **only the compact Flight stream** - skipping full HTML generation altogether.
 
-RSC leverages React's Suspense mechanism for streaming. When a Server Component performs an asynchronous operation (e.g., data fetching) that hasn't resolved yet, React can suspend rendering that part of the tree.
+## Selective Hydration with `<Suspense>`
 
-Instead of waiting for all data to resolve, the server can send an initial HTML "shell" containing the resolved parts of the UI and placeholders (like `<template>` tags or `<div>`s with `data-rsc-id` attributes) for the suspended content.
+Traditional all-or-nothing hydration locked the entire page until every JavaScript chunk downloaded and hydrated sequentially. With React's **Selective Hydration**, wrapping independent interactive subtrees in `<Suspense>` gives you two runtime superpowers:
 
-```html
-<!-- Initial HTML Shell -->
-<!DOCTYPE html>
-<html>
-  <head>...</head>
-  <body>
-    <div id="__next">
-      <h1>Welcome to RSC</h1>
-      <!-- Placeholder for suspended content -->
-      <div id="rsc-123"></div>
-    </div>
-    <script src="/_next/static/chunks/main.js"></script>
-  </body>
-</html>
-```
+1. **Non-Blocking Streaming:** A slow database query inside one `<Suspense>` boundary never holds back the HTML shell or hydration of sibling components.
+2. **Interaction-Prioritized Hydration:** If a user clicks a `<Navbar>` menu or `<AddToCartButton>` while a heavy `<CommentsSection>` is still downloading or hydrating, React pauses background hydration, synchronously prioritizes hydrating the clicked subtree's ancestor path, and replays the click event immediately.
 
-As the suspended data resolves on the server, React sends additional Flight protocol chunks. These chunks contain the actual UI for the suspended parts, which the client-side React runtime then uses to replace the placeholders. This allows for faster Time To First Byte (TTFB) and First Contentful Paint (FCP).
+## Avoiding Client Waterfalls: Three Practical Patterns
 
-```text
-// Later Flight chunk resolving rsc-123
-3:["rsc-123",["$","p",null,{"children":"Resolved Server Data"}]]
-```
-
-This mechanism is powered by `ReactDOMServer.renderToReadableStream` (for Node.js environments) or `renderToPipeableStream`. These APIs return a stream that first emits the HTML shell, then continues to emit script tags that contain the Flight protocol chunks.
-
-## Selective Hydration
-
-Hydration is the process where client-side React takes over the server-rendered HTML, attaching event listeners and making the UI interactive. In traditional React, the entire application tree would be hydrated at once. If a large, non-critical component was slow to hydrate, it would block interactivity for the entire page.
-
-Selective Hydration, introduced with React 18, addresses this by prioritizing hydration. When the client-side React runtime starts, it doesn't immediately hydrate everything. Instead, it observes user interactions.
-
-1.  **Initial Hydration:** React starts hydrating from the root, but it can pause if it encounters a `<Suspense>` boundary or a component that is still loading.
-2.  **User Interaction:** If a user interacts with a specific part of the DOM (e.g., clicks a button), React prioritizes hydrating the component responsible for that interaction and its ancestors. This means critical interactive elements become responsive much faster.
-3.  **Background Hydration:** Non-critical components continue to hydrate in the background, without blocking user interactions.
-
-This prioritization is achieved by React internally tracking which parts of the tree are "blocked" (e.g., waiting for a chunk to load or a promise to resolve) and which are "interactive." When an event occurs, React determines the lowest common ancestor of the event target and the component that needs to handle it, then prioritizes hydrating that path.
-
-### Example Flow:
-
-1.  Server sends HTML shell with a button and a large, slow-loading component.
-2.  Client receives HTML. Button is visible but not interactive.
-3.  User clicks the button.
-4.  React detects the click, identifies the button's component, and prioritizes hydrating that component and its parents.
-5.  Button becomes interactive almost immediately.
-6.  Meanwhile, the slow-loading component continues to fetch its data and hydrate in the background, without blocking the button.
-
-## Architecture & Tradeoffs
-
-| Feature | Traditional SSR (e.g., Next.js Pages) | React Server Components (RSC) |
-|---|---|---|
-| Data Fetching | `getServerSideProps`, `getStaticProps`, `useEffect` on client | Direct `async`/`await` in Server Components |
-| Bundle Size | Client bundles include all component code | Client bundles only include Client Components |
-| Hydration | All-or-nothing (React 17), Selective (React 18) | Selective Hydration, enhanced by streaming |
-| Network Payload | HTML + JSON data (for `props`) | HTML shell + Flight Protocol stream |
-| Interactivity | After full hydration | Progressive, prioritized by user interaction |
-| Complexity | Clear client/server separation | Blended client/server model, new mental model |
-| Caching | HTML caching, CDN | HTML caching, RSC payload caching (experimental) |
+| Anti-Pattern | Resulting Bottleneck | RSC / Streaming Fix |
+| :--- | :--- | :--- |
+| Fetching in Client `useEffect` after mount | JS download -> mount -> network fetch -> re-render waterfall | Start queries in Server Components; pass data or unawaited Promises to Client leaves |
+| Sequential `await` calls at top of `page.tsx` | Total TTFB equals sum of all query latencies | Run independent reads via `Promise.all()`, or push non-critical queries into child `<Suspense>` components |
+| Wrapping the entire layout in one `'use client'` | Forces every child into the client JS bundle unless passed as `children` | Keep layouts Server Components; pass `{children}` into thin client providers |
 
 ## Production Gotchas & Troubleshooting
 
-1.  **"Functions are not valid as a React child" / "Objects are not valid as a React child" errors with RSC:**
-    *   **Problem:** Attempting to pass a function, JSX element, or non-serializable object directly from a Server Component to a Client Component as a prop. The Flight protocol cannot serialize these.
-    *   **Fix:**
-        *   If passing JSX, render it on the server and pass the *result* (serialized Flight payload) as `children` to the Client Component.
-        *   If passing a function, define it within the Client Component itself or pass only serializable data and let the Client Component construct the function.
-        *   Ensure all props passed from Server to Client Components are JSON-serializable.
-    *   **Example:**
-        ```tsx
-        // ❌ Bad: Passing a function from Server to Client
-        // ServerComponent.tsx
-        function handleClick() { console.log('clicked'); }
-        <ClientButton onClick={handleClick} />
-
-        // ✅ Good: Function defined in Client Component
-        // ClientButton.tsx
-        'use client';
-        export default function ClientButton() {
-          function handleClick() { console.log('clicked'); }
-          return <button onClick={handleClick}>Click</button>;
-        }
-        ```
-
-2.  **Client Component code accidentally running on the server:**
-    *   **Problem:** Forgetting the `'use client'` directive at the top of a file. The bundler will treat it as a Server Component, leading to errors if it uses client-only APIs (e.g., `window`, `useState`).
-    *   **Fix:** Always include `'use client'` at the very top of any file intended to be a Client Component.
-    *   **Troubleshooting:** Check stack traces for server-side errors originating from files you expected to be client-only.
-
-3.  **Large Client Component bundles due to transitive dependencies:**
-    *   **Problem:** A small Client Component imports a large library, pulling that entire library into the client bundle.
-    *   **Fix:**
-        *   Analyze client bundle sizes using tools like Next.js Bundle Analyzer.
-        *   Refactor to move as much logic as possible into Server Components.
-        *   Use dynamic imports (`import()`) with `React.lazy` for less critical client components to lazy-load them.
-        *   Ensure libraries are tree-shakable.
-    *   **Example:**
-        ```tsx
-        // ClientComponent.tsx
-        'use client';
-        import { SomeHeavyUtility } from 'heavy-library'; // This pulls heavy-library into client bundle
-
-        // Consider if SomeHeavyUtility can be used in a Server Component
-        // or if this Client Component can be dynamically imported.
-        ```
-
-4.  **Slow initial page load despite streaming:**
-    *   **Problem:** The root layout or critical components are suspending for too long, delaying the initial HTML shell.
-    *   **Fix:**
-        *   Identify the slowest data fetches or components at the root.
-        *   Move non-critical data fetching deeper into the component tree, wrapped in `<Suspense>` boundaries, so they don't block the initial shell.
-        *   Ensure your server-side data fetching is optimized (e.g., database queries, API calls).
-        *   Use `loading.tsx` in Next.js to provide immediate fallback UI.
-
-5.  **Mismatched HTML during hydration:**
-    *   **Problem:** The server-rendered HTML differs from what the client-side React expects to render, leading to hydration errors (`Warning: Prop 'className' did not match.`). This often happens with dynamic content or client-only logic that accidentally runs on the server.
-    *   **Fix:**
-        *   Ensure any client-only logic (e.g., `window` access, `localStorage`) is guarded by `typeof window !== 'undefined'` or placed within `useEffect` hooks.
-        *   Avoid using `Math.random()` or `Date.now()` directly in components that are both server and client rendered without careful synchronization.
-        *   If using a third-party library, ensure it's compatible with SSR/RSC. Sometimes, wrapping client-only libraries in a component with `suppressHydrationWarning` (as a last resort) or dynamic import can help.
-
+1. **Passing ORM / class instances across the boundary:** Returning a class instance with methods (or a non-plain object) from a Server Component to a Client Component fails Flight serialization. Select explicit plain fields (`select: { id: true, name: true }`) or map to a plain DTO.
+2. **Hydration mismatches caused by `typeof window !== 'undefined'` during render:** Branching JSX on `typeof window !== 'undefined'`, `Date.now()`, or `Math.random()` produces different HTML on server vs. client. Read browser-only state safely via `useSyncExternalStore` (with `getServerSnapshot`) or inside `useEffect`.
+3. **Oversized client chunks from barrel imports:** A tiny `'use client'` button importing one icon from a massive un-tree-shaken barrel file can double your hydration cost. Audit client chunks with `@next/bundle-analyzer` and enable `experimental.optimizePackageImports`.
+4. **Forgetting `Suspense` around async Server Components:** Without a `<Suspense>` boundary (or `loading.tsx`), an `await` inside a nested Server Component bubbles up and blocks the nearest ancestor shell from streaming.
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A development team is building a high-traffic e-commerce site using React Server Components. They observe that initial page loads are fast, but subsequent interactions involving client-side state updates on components that were initially rendered by the server feel sluggish. Which of the following is the MOST likely cause of this performance bottleneck, considering the React Flight protocol and selective hydration?",
+      "question": "A Server Component fetches a `user` record containing a `Date` (`createdAt`), starts a slow `recommendationsPromise` without awaiting it, and passes both plus a `UserModel` class instance (with prototype methods) into a Client Component. What happens under React 19's Flight protocol?",
       "options": [
-        "The server is re-rendering the entire component tree on every client-side interaction, leading to excessive network requests.",
-        "The client-side JavaScript bundle for interactive components is excessively large, delaying hydration and interactivity.",
-        "The React Flight protocol is inefficiently serializing static HTML, causing parsing overhead on the client.",
-        "The server is sending redundant UI instructions for already hydrated components, leading to unnecessary DOM reconciliation."
+        "All three props fail because Flight only supports JSON strings and numbers.",
+        "`Date` and the unawaited `Promise` serialize cleanly over Flight (the Promise can be unwrapped via `use()`), while the custom `UserModel` class instance throws a serialization error and must be converted to a plain object.",
+        "The `UserModel` class instance serializes cleanly, but `Date` and `Promise` are rejected.",
+        "React automatically converts the Client Component into a Server Component."
       ],
       "correctAnswer": 1,
-      "explanation": "The React Flight protocol streams UI components as a serialized virtual DOM tree while client-side interactive chunks load concurrently in background chunks. Progressive hydration activates individual client boundaries as they finish streaming, preventing large JavaScript payloads from blocking time to interactive."
+      "explanation": "React 19's Flight protocol natively serializes `Date`, `Map`, `Set`, `BigInt`, Promises (streamed as outlined chunks and read with `use()`), rendered JSX, and Server Functions. Custom class instances with prototypes/methods and plain non-action functions are rejected and must be mapped to plain serializable DTOs."
     },
     {
-      "question": "A critical section of an application uses React Server Components to display a complex data table. The data for this table is fetched from a slow external API. To improve perceived performance, the team decides to stream the table rows as they become available. How would the React Flight protocol facilitate this streaming behavior, and what is a potential trade-off?",
+      "question": "A page streams a fast interactive `<CheckoutButton />` alongside a heavy `<ReviewsWidget />` wrapped in its own `<Suspense>` boundary. Before `<ReviewsWidget />` finishes hydrating, the user clicks `<CheckoutButton />`. How does React's Selective Hydration respond?",
       "options": [
-        "The Flight protocol would send a single, large JSON object containing all table data once the API call completes, ensuring data consistency but delaying initial render.",
-        "The Flight protocol, being a streaming JSON-like format, would send individual table row elements as separate 'chunks' as they are resolved, allowing the client to progressively render the table. A trade-off is increased complexity in managing partial UI states on the client.",
-        "The Flight protocol would convert the table data into raw HTML on the server and stream it, which is efficient but prevents any client-side interactivity for the table.",
-        "The Flight protocol would pre-fetch all data on the client before requesting the server component, leading to faster server responses but increased initial client-side loading."
+        "React drops the click event until `<ReviewsWidget />` finishes downloading and hydrating.",
+        "React prioritizes hydrating the `<CheckoutButton />` subtree immediately, replays the captured click event, and resumes hydrating `<ReviewsWidget />` in the background.",
+        "React aborts the Flight stream and forces a full browser page reload.",
+        "React renders `<CheckoutButton />` exclusively on the server with no client hydration."
       ],
       "correctAnswer": 1,
-      "explanation": "The React Flight protocol is a 'streaming JSON-like format' and that 'Each chunk can contain new UI elements.' This directly supports the idea of sending individual table rows as they are resolved, allowing for progressive rendering. The trade-off is indeed increased complexity on the client to handle and display these partial updates gracefully, potentially dealing with loading states for missing parts or reordering. Option 0 contradicts the streaming nature. Option 2 is incorrect because Flight is not raw HTML and aims for interactivity. Option 3 misrepresents the data flow and purpose of RSCs."
+      "explanation": "Selective Hydration tracks user interactions during progressive hydration. When the user clicks an unhydrated boundary, React pauses lower-priority background hydration, prioritizes the clicked component's subtree, replays the event, and finishes hydrating remaining `<Suspense>` boundaries afterward."
     }
   ]
 } />
 
-
 ## You Might Also Like
 
 - [The Paradigm Shift of React Server Components](/en/blog/react-server-components)
+- [Next.js 15 Partial Prerendering (PPR): Hybrid Streaming, Cache Life & Suspense Architecture](/en/blog/nextjs-15-ppr-partial-prerendering-deep-dive)
 - [Next.js 15 Cache Components & Server Actions: Complete Production Architecture Guide](/en/blog/nextjs-15-cache-components-server-actions-mastery)
-- [TanStack Query v5 with Next.js 15: Optimistic Updates, Cache Sync & Server Actions](/en/blog/tanstack-query-v5-server-actions-nextjs)
-- [React 19 Server Actions & Optimistic Updates (Zero Lag)](/en/blog/react-19-server-actions-optimistic-updates)
-
+- [Building a Type-Safe useLocalStorage Hook in React](/en/blog/react-uselocalstorage-hook)
 
 ## Frequently Asked Questions
 
 ### 1. Can I use `useState` or `useEffect` in a Server Component?
-No. Server Components are stateless and do not have access to React Hooks like `useState`, `useEffect`, `useRef`, or `useContext`. These hooks are client-side constructs for managing state and side effects in the browser. Any component using these must be marked with `'use client'`.
+No. Server Components execute once on the server per render and never mount in the browser, so client lifecycle hooks (`useState`, `useEffect`, `useRef`) are only allowed inside `'use client'` modules.
 
-### 2. How do I share data between Server and Client Components?
-Data can be passed from a Server Component to a Client Component via props, provided the data is serializable (primitives, plain objects, arrays). To pass data from a Client Component to a Server Component, you typically need to use a server action or an API route. Server actions allow you to invoke server-side functions directly from client components.
+### 2. Does React 19 Flight require converting `Date` objects to ISO strings?
+No. React 19 Flight natively encodes `Date`, `Map`, `Set`, `BigInt`, and `TypedArray` values and reconstructs them on the client - just watch out for locale/timezone differences when formatting dates inside SSR-rendered Client Components to avoid hydration mismatches.
 
-### 3. What happens if a Server Component imports a client-only library (e.g., one that uses `window`)?
-If a Server Component imports a library that relies on browser-specific APIs (like `window` or `document`) without proper safeguards, it will cause a server-side runtime error. The bundler will not automatically exclude this code from the server build unless it's part of a Client Component. You must ensure such imports are only made within files marked `'use client'`, or dynamically import them with `ssr: false` if using Next.js's `next/dynamic`.
+### 3. Why does a client-side navigation feel faster than a full page reload with RSC?
+On an initial document load, the server streams both SSR HTML and embedded Flight chunks. On subsequent client-side navigations, the router fetches only the compact Flight payload and reconciles the diff into the live React tree without tearing down client state or re-parsing CSS/HTML.
 
-### 4. How does the Flight protocol handle errors during streaming?
-When an error occurs on the server during the rendering of a Server Component, React can send an error instruction (`4: [id, error]`) in the Flight stream. This allows the client to display an error boundary fallback for the affected part of the UI, rather than crashing the entire application. This is similar to how `<Suspense>` boundaries catch promises.
-
-### 5. Is the Flight protocol specific to Next.js?
-No, the React Flight protocol is a core part of React Server Components and is not exclusive to Next.js. Next.js is an early adopter and provides a robust framework for implementing RSC. Other frameworks or custom setups could theoretically implement the Flight protocol to leverage RSC, but Next.js provides the integrated tooling (bundling, routing, data fetching) that makes it practical.
+### 4. Is React Flight exclusive to Next.js?
+No. Flight is part of React 19's core RSC architecture and is used across Next.js App Router, Waku, React Router v7 RSC previews, and custom Vite/Parcel RSC setups.

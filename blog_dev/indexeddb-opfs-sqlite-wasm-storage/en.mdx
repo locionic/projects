@@ -2,424 +2,280 @@
 title: 'High-Performance Browser Storage: SQLite Wasm, Origin Private File System (OPFS) & Web Workers'
 images: ['/static/images/indexeddb-opfs-sqlite-wasm-storage.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["webassembly", "sqlite", "frontend", "database", "performance"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "TypeScript"
-summary: 'Client-side storage architecture: comparing IndexedDB, OPFS (Origin Private File System), and SQLite WASM for local-first web applications.'
+summary: 'Client-side storage architecture comparing IndexedDB, OPFS (Origin Private File System), and SQLite Wasm: createSyncAccessHandle() in Dedicated Web Workers, OpfsDb vs OpfsSAHPoolVfs, and COOP/COEP headers.'
 ---
 
-Client-side data persistence in web applications has historically been a compromise between capability and performance. IndexedDB, while robust, introduces significant overheads due to its asynchronous, event-driven API, transaction management, and serialization/deserialization penalties. For applications requiring high-throughput, low-latency data operations, particularly those involving complex queries or large datasets, IndexedDB often becomes a bottleneck.
+IndexedDB was designed around asynchronous transactions and structured-clone serialization, which makes it solid for key-value blobs - and painfully slow when a local-first web app needs relational joins, full-text search, or thousands of sequential page reads.
 
-This guide details an architecture leveraging SQLite compiled to WebAssembly (Wasm) running atop the Origin Private File System (OPFS), with all database operations offloaded to a dedicated Web Worker. This combination unlocks synchronous file I/O via `createSyncAccessHandle`, dramatically reducing latency and increasing throughput compared to traditional browser storage mechanisms. Multi-tab concurrency is managed using the Web Locks API.
+Pairing **SQLite Wasm** (`@sqlite.org/sqlite-wasm`) with the browser's **Origin Private File System (OPFS)** inside a **Dedicated Web Worker** replaces IndexedDB's async event-loop round-trips with synchronous, byte-level file I/O (`FileSystemSyncAccessHandle`).
+
+<Callout type="idea" title="TL;DR: OPFS & SQLite Wasm Rules That Prevent Production Crashes">
+- **`createSyncAccessHandle()` only exists inside a Dedicated Web Worker:** Calling it on the main thread (or inside a Service Worker) throws an error. Always isolate SQLite Wasm in a Dedicated Worker.
+- **Two OPFS VFS options in `@sqlite.org/sqlite-wasm`:** `OpfsDb` (the `opfs` VFS) requires `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` headers because it uses `SharedArrayBuffer` + `Atomics`. If you cannot ship COOP/COEP headers, use **`installOpfsSAHPoolVfs()`**, which runs on `FileSystemSyncAccessHandle` directly with zero `SharedArrayBuffer` requirement.
+- **Multi-tab safety:** `OpfsSAHPoolVfs` locks its file pool per worker - use the **Web Locks API** (`navigator.locks.request`) or a SharedWorker coordinator so two tabs do not race on the same database.
+</Callout>
 
 <AudioPlayer src="/static/audio/indexeddb-opfs-sqlite-wasm-storage.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
-
 <InteractiveToolCard tool="sqlite" />
 
-## Architectural Overview
+---
 
-The proposed architecture consists of:
+## Architecture: Main Thread, Web Worker, OPFS & Web Locks
 
-1.  **SQLite Wasm:** The SQLite database engine compiled to WebAssembly. This provides a full-featured relational database with SQL capabilities directly in the browser.
-2.  **Origin Private File System (OPFS):** A sandboxed file system accessible only to the origin. Crucially, it offers `createSyncAccessHandle` within a Web Worker, enabling synchronous, low-latency file operations essential for SQLite's performance.
-3.  **Dedicated Web Worker:** All SQLite database operations are confined to a single Web Worker. This isolates the potentially blocking synchronous I/O from the main thread, preventing UI freezes.
-4.  **Comlink:** A library simplifying inter-thread communication between the main thread and the Web Worker, abstracting away `postMessage` complexities.
-5.  **Web Locks API:** Used for coordinating access to the SQLite database across multiple browser tabs from the same origin, preventing data corruption.
+Because `FileSystemSyncAccessHandle` performs blocking synchronous reads and writes, the browser forbids it on the main UI thread. Offloading SQLite Wasm to a Dedicated Web Worker wrapped with **Comlink** keeps the UI at 60 FPS while SQLite writes directly to OPFS:
 
 ```mermaid
-graph TD
-    A[Main Thread] --> B{Comlink Proxy};
-    B --> C[Web Worker];
-    C --> D[SQLite Wasm];
-    D --> E[OPFS FileSystemSyncAccessHandle];
-    E --> F[Origin Private File System];
-    A --> G[Web Locks API];
-    G --> C;
-    subgraph Browser Tab 1
-        A
-        B
-    end
-    subgraph Browser Tab 2
-        H[Main Thread] --> I{Comlink Proxy};
-        I --> C;
-        H --> G;
-    end
+flowchart TD
+    UI1["Tab 1 Main Thread (Comlink Proxy)"] --> Locks["Web Locks API (navigator.locks)"]
+    UI2["Tab 2 Main Thread (Comlink Proxy)"] --> Locks
+    Locks --> Worker["Dedicated Web Worker (db.worker.ts)"]
+    Worker --> SQLite["@sqlite.org/sqlite-wasm"]
+    SQLite --> VFS{"OPFS VFS Mode"}
+    VFS -- "With COOP/COEP" --> OpfsDb["opfs VFS (SharedArrayBuffer + Async Proxy)"]
+    VFS -- "No COOP/COEP" --> SAHPool["opfs-sahpool VFS (Direct SyncAccessHandle)"]
+    OpfsDb --> OPFS["Origin Private File System (navigator.storage.getDirectory)"]
+    SAHPool --> OPFS
 ```
 
-## Setting Up SQLite Wasm with OPFS
+---
 
-We'll use the official `sqlite-wasm` package from SQLite.org, which provides a pre-compiled Wasm build and a JavaScript API.
+## Choosing Between `OpfsDb` (COOP/COEP) and `OpfsSAHPoolVfs`
 
-### Project Structure
+Before writing a single line of worker code, check your HTTP response headers:
 
+1. **Standard `opfs` VFS (`new sqlite3.oo1.OpfsDb('/app.sqlite3')`):** Uses an async OPFS proxy worker bridged via `SharedArrayBuffer` and `Atomics.wait()`. Requires your server to send both cross-origin isolation headers:
+   ```http
+   Cross-Origin-Opener-Policy: same-origin
+   Cross-Origin-Embedder-Policy: require-corp
+   ```
+   (Watch out: `COEP: require-corp` blocks third-party images, scripts, or OAuth popups that do not send `Cross-Origin-Resource-Policy: cross-origin` or CORS.)
+2. **SAHPool VFS (`sqlite3.installOpfsSAHPoolVfs()`):** Pre-allocates an opaque pool of `FileSystemSyncAccessHandle` files inside OPFS and runs synchronously inside your Dedicated Worker - **no `SharedArrayBuffer` and no COOP/COEP headers required**. It is also faster than the async proxy VFS, with the single trade-off that only one tab/worker can hold the SAHPool at a time.
+
+---
+
+## Implementing SQLite Wasm + OPFS in a Dedicated Worker
+
+Install the official package and Comlink:
+
+```bash
+npm install @sqlite.org/sqlite-wasm comlink
 ```
-.
-├── public/
-│   └── sqlite3.wasm
-│   └── sqlite3-opfs-async-proxy.js
-├── src/
-│   ├── db.worker.ts
-│   ├── db.ts
-│   └── main.ts
-├── package.json
-└── tsconfig.json
-```
 
-The `sqlite3.wasm` and `sqlite3-opfs-async-proxy.js` files are copied from the `sqlite-wasm` distribution into the `public` directory, making them accessible to the Web Worker.
+Note for **Vite** users: add `optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] }` in `vite.config.ts` so Vite does not pre-bundle and break the internal `.wasm` URL resolution.
 
-### `db.worker.ts`: The Database Worker
+### 1. `src/db.worker.ts` (Dedicated Worker)
 
-This worker initializes SQLite, opens the database on OPFS, and exposes an API via Comlink.
+This worker initializes `@sqlite.org/sqlite-wasm` using `sqlite3InitModule()`, prefers `installOpfsSAHPoolVfs()` (so it works with or without COOP/COEP headers), and coordinates multi-tab safety via `navigator.locks.request`:
 
 ```typescript
 // src/db.worker.ts
 import * as Comlink from 'comlink';
-import { SQLite3, SQLite3JS } from '@sqlite.org/sqlite-wasm';
+import sqlite3InitModule, { type Database, type SqlValue } from '@sqlite.org/sqlite-wasm';
 
-// Declare global types for SQLite3, as it's loaded dynamically
-declare global {
-  interface Window {
-    sqlite3Worker1: SQLite3JS;
-  }
-}
+let db: Database | null = null;
+const DB_PATH = '/app_state.sqlite3';
+const LOCK_NAME = 'app_sqlite_opfs_lock';
 
-let db: SQLite3.DB | null = null;
-let sqlite3: SQLite3JS | null = null;
-const DB_NAME = 'my_app_db.sqlite';
-const LOCK_NAME = 'my_app_db_lock';
-
-/**
- * Initializes the SQLite Wasm module and opens the database on OPFS.
- * This function must be called before any database operations.
- */
 async function initDb(): Promise<void> {
-  if (db) {
-    console.warn('Database already initialized.');
-    return;
-  }
+  if (db) return;
 
-  // Acquire a Web Lock to ensure single-tab access during initialization
-  // and subsequent operations. This prevents multiple tabs from trying
-  // to open/modify the database simultaneously, which would lead to corruption.
-  await navigator.locks.request(LOCK_NAME, { mode: 'exclusive' }, async (lock) => {
+  // Hold an exclusive Web Lock for the lifetime of the worker's DB session
+  // or wrap individual transactions when sharing across tabs.
+  await navigator.locks.request(LOCK_NAME, { ifAvailable: true }, async (lock) => {
     if (!lock) {
-      console.error('Failed to acquire Web Lock. Another tab might be holding it.');
-      throw new Error('Failed to acquire database lock.');
+      throw new Error('Another tab currently holds the OPFS database lock.');
     }
 
-    console.log('Web Lock acquired.');
+    const sqlite3 = await sqlite3InitModule({
+      print: console.log,
+      printErr: console.error,
+    });
 
-    try {
-      // Dynamically import the SQLite Wasm module.
-      // The `sqlite3-opfs-async-proxy.js` acts as a bridge for OPFS access.
-      // It expects `sqlite3.wasm` to be in the same directory or configured via `url`.
-      sqlite3 = await window.sqlite3Worker1.sqlite3.init(
-        {
-          // Path to the sqlite3.wasm file relative to the worker script.
-          // In a typical setup, this would be in the public directory.
-          url: '/sqlite3-opfs-async-proxy.js',
-          wasmUrl: '/sqlite3.wasm',
-          // Use OPFS for persistent storage
-          opfs: true,
-        }
+    // Option A: SAHPool VFS (no COOP/COEP headers needed, fastest sync I/O)
+    const poolUtil = await sqlite3.installOpfsSAHPoolVfs({
+      name: 'opfs-sahpool',
+      initialCapacity: 6,
+    });
+    db = new poolUtil.OpfsSAHPoolDb(DB_PATH);
+
+    // Option B (if COOP/COEP headers ARE enabled and you want standard OPFS):
+    // db = new sqlite3.oo1.OpfsDb(DB_PATH, 'c');
+
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP
       );
-
-      // Open the database file on OPFS.
-      // The 'c' flag creates the database if it doesn't exist.
-      db = new sqlite3.oo1.DB(DB_NAME, 'c');
-      console.log(`Database ${DB_NAME} opened successfully.`);
-
-      // Example: Create a table if it doesn't exist
-      db.exec(`
-        CREATE TABLE IF NOT EXISTS users (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          name TEXT NOT NULL,
-          email TEXT UNIQUE NOT NULL,
-          created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-        );
-      `);
-      console.log('Users table ensured.');
-
-    } catch (e) {
-      console.error('Failed to initialize SQLite Wasm or open database:', e);
-      // Ensure db is null if initialization fails
-      db = null;
-      throw e;
-    } finally {
-      // The lock is automatically released when the callback finishes.
-      console.log('Web Lock released.');
-    }
+    `);
   });
 }
 
-/**
- * Executes a SQL query with optional parameters.
- * @param sql The SQL query string.
- * @param params Optional parameters for the query.
- * @returns An array of result rows.
- */
-function exec(sql: string, params: SQLite3.Value[] = []): SQLite3.Row[] {
-  if (!db) {
-    throw new Error('Database not initialized. Call initDb() first.');
-  }
-  console.log(`Executing SQL: ${sql} with params:`, params);
-  const rows: SQLite3.Row[] = [];
+function exec(sql: string, params: SqlValue[] = []): Record<string, SqlValue>[] {
+  if (!db) throw new Error('Database not initialized. Call initDb() first.');
+  const rows: Record<string, SqlValue>[] = [];
   db.exec({
-    sql: sql,
+    sql,
     bind: params,
-    rowMode: 'object', // Return rows as objects
-    callback: (row: SQLite3.Row) => rows.push(row),
+    rowMode: 'object',
+    callback: (row) => {
+      rows.push(row as Record<string, SqlValue>);
+    },
   });
   return rows;
 }
 
-/**
- * Executes a SQL query that does not return rows (e.g., INSERT, UPDATE, DELETE).
- * @param sql The SQL query string.
- * @param params Optional parameters for the query.
- */
-function run(sql: string, params: SQLite3.Value[] = []): void {
-  if (!db) {
-    throw new Error('Database not initialized. Call initDb() first.');
-  }
-  console.log(`Running SQL: ${sql} with params:`, params);
-  db.exec({
-    sql: sql,
-    bind: params,
+function run(sql: string, params: SqlValue[] = []): void {
+  if (!db) throw new Error('Database not initialized. Call initDb() first.');
+  db.exec({ sql, bind: params });
+}
+
+function runTransaction(statements: Array<{ sql: string; params?: SqlValue[] }>): void {
+  if (!db) throw new Error('Database not initialized. Call initDb() first.');
+  db.transaction(() => {
+    for (const stmt of statements) {
+      db!.exec({ sql: stmt.sql, bind: stmt.params ?? [] });
+    }
   });
 }
 
-/**
- * Closes the database connection.
- */
 function closeDb(): void {
   if (db) {
     db.close();
     db = null;
-    console.log('Database closed.');
   }
 }
 
-// Expose the API via Comlink
-Comlink.expose({
-  initDb,
-  exec,
-  run,
-  closeDb,
-});
+Comlink.expose({ initDb, exec, run, runTransaction, closeDb });
+export type DbWorkerApi = {
+  initDb: typeof initDb;
+  exec: typeof exec;
+  run: typeof run;
+  runTransaction: typeof runTransaction;
+  closeDb: typeof closeDb;
+};
 ```
 
-**Key aspects of `db.worker.ts`:**
+### 2. Using Raw OPFS Directly (`navigator.storage.getDirectory()`)
 
-*   **`sqlite3Worker1.sqlite3.init`**: This is the entry point for initializing SQLite Wasm. The `opfs: true` flag is critical; it instructs SQLite to use the OPFS for its database file.
-*   **`navigator.locks.request`**: The Web Locks API is used to acquire an `exclusive` lock named `my_app_db_lock`. This ensures that only one tab (or worker) at a time can initialize or operate on the database, preventing race conditions and data corruption.
-*   **`db.exec`**: The primary method for executing SQL queries. `rowMode: 'object'` is used for convenience to return results as JavaScript objects.
-*   **Comlink.expose**: Makes the `initDb`, `exec`, `run`, and `closeDb` functions available to the main thread.
+Even without SQLite, you can verify OPFS persistence and `createSyncAccessHandle()` in any Dedicated Worker for binary blobs, embeddings, or Wasm snapshots:
 
-### `db.ts`: Main Thread Interface
+```typescript
+// Inside a Dedicated Web Worker ONLY
+async function writeBinarySnapshot(filename: string, bytes: Uint8Array): Promise<void> {
+  const root = await navigator.storage.getDirectory();
+  const fileHandle = await root.getFileHandle(filename, { create: true });
+  const syncHandle = await fileHandle.createSyncAccessHandle();
+  try {
+    syncHandle.truncate(0);
+    syncHandle.write(bytes, { at: 0 });
+    syncHandle.flush();
+  } finally {
+    syncHandle.close();
+  }
+}
+```
 
-This file provides a convenient interface for the main thread to interact with the database worker using Comlink.
+### 3. `src/db.ts` (Main Thread Client)
 
 ```typescript
 // src/db.ts
 import * as Comlink from 'comlink';
+import type { DbWorkerApi } from './db.worker';
 
-// Define the type for our database worker API
-export interface DbWorkerApi {
-  initDb(): Promise<void>;
-  exec(sql: string, params?: Comlink.Remote<any[]>): Promise<Comlink.Remote<any[]>>;
-  run(sql: string, params?: Comlink.Remote<any[]>): Promise<void>;
-  closeDb(): Promise<void>;
-}
-
-// Create a new Web Worker instance
 const worker = new Worker(new URL('./db.worker.ts', import.meta.url), {
   type: 'module',
 });
 
-// Wrap the worker with Comlink to get a proxy object
-export const dbWorker: Comlink.Remote<DbWorkerApi> = Comlink.wrap(worker);
+export const dbWorker = Comlink.wrap<DbWorkerApi>(worker);
 
-// Optional: Handle worker errors
-worker.onerror = (event) => {
-  console.error('Database Worker Error:', event.message, event);
-};
+export async function runDemo(): Promise<void> {
+  await dbWorker.initDb();
 
-// Optional: Terminate worker on page unload
-window.addEventListener('beforeunload', () => {
-  dbWorker.closeDb().then(() => {
-    worker.terminate();
-    console.log('Database worker terminated.');
-  });
-});
-```
+  await dbWorker.runTransaction([
+    { sql: 'INSERT OR IGNORE INTO users (name, email) VALUES (?, ?)', params: ['Alice', 'alice@example.com'] },
+    { sql: 'INSERT OR IGNORE INTO users (name, email) VALUES (?, ?)', params: ['Bob', 'bob@example.com'] },
+  ]);
 
-### `main.ts`: Application Entry Point
-
-Demonstrates how to use the `dbWorker` from the main thread.
-
-```typescript
-// src/main.ts
-import { dbWorker } from './db';
-
-async function initializeAndUseDb() {
-  try {
-    console.log('Initializing database...');
-    await dbWorker.initDb();
-    console.log('Database initialized successfully.');
-
-    // Insert data
-    await dbWorker.run(
-      'INSERT INTO users (name, email) VALUES (?, ?)',
-      ['Alice', 'alice@example.com']
-    );
-    await dbWorker.run(
-      'INSERT INTO users (name, email) VALUES (?, ?)',
-      ['Bob', 'bob@example.com']
-    );
-    console.log('Users inserted.');
-
-    // Query data
-    const users = await dbWorker.exec('SELECT * FROM users');
-    console.log('All users:', users);
-
-    const specificUser = await dbWorker.exec(
-      'SELECT * FROM users WHERE name = ?',
-      ['Alice']
-    );
-    console.log('Specific user (Alice):', specificUser);
-
-    // Update data
-    await dbWorker.run(
-      'UPDATE users SET email = ? WHERE name = ?',
-      ['alice.updated@example.com', 'Alice']
-    );
-    console.log('User Alice updated.');
-
-    const updatedUsers = await dbWorker.exec('SELECT * FROM users');
-    console.log('Users after update:', updatedUsers);
-
-    // Delete data
-    await dbWorker.run('DELETE FROM users WHERE name = ?', ['Bob']);
-    console.log('User Bob deleted.');
-
-    const remainingUsers = await dbWorker.exec('SELECT * FROM users');
-    console.log('Remaining users:', remainingUsers);
-
-  } catch (error) {
-    console.error('Application error:', error);
-  }
+  const users = await dbWorker.exec('SELECT id, name, email FROM users ORDER BY id');
+  console.log('OPFS SQLite users:', users);
 }
-
-initializeAndUseDb();
 ```
 
-## Performance Benchmarking
+---
 
-To quantify the benefits, consider a benchmark involving 10,000 records, each with a few string and number fields.
+## IndexedDB vs. SQLite Wasm + OPFS
 
-| Feature / Metric       | IndexedDB (async)                               | SQLite Wasm + OPFS (sync in worker)                               |
-| :--------------------- | :---------------------------------------------- | :---------------------------------------------------------------- |
-| **API Paradigm**       | Asynchronous, event-driven                      | Synchronous (within worker), SQL-based                            |
-| **Transaction Model**  | Auto-commit or explicit, event-based            | Explicit SQL transactions (`BEGIN`, `COMMIT`)                     |
-| **I/O Latency**        | High (async overhead, serialization)            | Low (direct `FileSystemSyncAccessHandle` access)                  |
-| **Throughput (Writes)**| ~500-1,000 records/sec (batching helps)         | ~10,000-50,000 records/sec (single transaction)                   |
-| **Throughput (Reads)** | ~1,000-5,000 records/sec (index-dependent)      | ~20,000-100,000 records/sec (complex queries benefit more)        |
-| **Query Complexity**   | Limited by object store queries, manual indexing| Full SQL, joins, aggregates, custom functions                     |
-| **Concurrency**        | Multi-process, internal locking                 | Single-writer (Web Locks API for multi-tab), multi-reader         |
-| **Data Serialization** | Automatic (structured clone algorithm)          | Manual (SQL parameters), minimal overhead for primitive types     |
-| **Footprint**          | Built-in                                        | ~500KB-1MB (Wasm binary + JS glue)                                |
-| **Browser Support**    | Excellent                                       | Good (OPFS requires secure context, Chrome/Edge/Firefox)          |
+| Dimension | IndexedDB (Async) | SQLite Wasm + OPFS (Sync in Worker) |
+|---|---|---|
+| **I/O Model** | Asynchronous event-driven transactions | Synchronous `FileSystemSyncAccessHandle` inside Dedicated Worker |
+| **Query Capabilities** | Key-range scans + manual secondary indexes | Full SQL, multi-column indexes, CTEs, FTS5 full-text search |
+| **Bulk Insert Pattern** | Batched `IDBObjectStore.put()` per transaction | Single `BEGIN ... COMMIT` transaction (10x–50x faster on bulk writes) |
+| **Serialization** | Structured clone per record | Compact SQLite B-tree pages on disk |
+| **Cross-Origin Isolation** | Not required | Not required for `opfs-sahpool`; COOP/COEP required for `opfs` (`SharedArrayBuffer`) VFS |
+| **Multi-Tab Concurrency** | Built-in multi-tab locking | Must coordinate via `navigator.locks` or SharedWorker |
 
-**Benchmark Notes:**
-
-*   **Writes:** For IndexedDB, bulk inserts often require manual batching and `IDBTransaction` management to achieve reasonable performance. SQLite Wasm benefits immensely from wrapping multiple inserts in a single `BEGIN TRANSACTION; ... COMMIT;` block.
-*   **Reads:** IndexedDB's performance degrades significantly with complex queries or large result sets due to object deserialization and cursor iteration overhead. SQLite's SQL engine is highly optimized for these scenarios.
-*   **50x Improvement:** This figure is achievable for specific workloads, particularly those involving numerous small, synchronous operations or complex analytical queries that would be cumbersome and slow in IndexedDB. Simple key-value lookups might see less dramatic gains.
+---
 
 ## Production Gotchas & Troubleshooting
 
-1.  **`DOMException: The request is not allowed by the user agent or the platform in the current context.` (OPFS)**
-    *   **Cause:** OPFS (and `createSyncAccessHandle`) is only available in secure contexts (HTTPS) and within Web Workers. Attempting to use it on `http://` or directly on the main thread will fail.
-    *   **Fix:** Ensure your application is served over HTTPS. All OPFS interactions must originate from a Web Worker.
+1. **`createSyncAccessHandle is not a function` or `NotAllowedError`:**
+   - **Cause:** Calling `createSyncAccessHandle()` on the main thread, inside a Service Worker, or on an insecure `http://` origin (other than `localhost`).
+   - **Fix:** Serve over HTTPS and execute all OPFS sync handles inside a Dedicated Web Worker.
+2. **`SharedArrayBuffer is not defined` when using `OpfsDb`:**
+   - **Cause:** Missing `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` response headers.
+   - **Fix:** Either add those COOP/COEP headers on your server/CDN, or switch to `installOpfsSAHPoolVfs()` which needs no `SharedArrayBuffer`.
+3. **Vite fails to load `.wasm` in dev mode:**
+   - **Fix:** Exclude `@sqlite.org/sqlite-wasm` in `vite.config.ts` (`optimizeDeps: { exclude: ['@sqlite.org/sqlite-wasm'] }`).
+4. **Database locked across two open browser tabs:**
+   - **Fix:** Coordinate ownership with `navigator.locks.request(..., { ifAvailable: true })` (or route queries through a BroadcastChannel/SharedWorker leader tab) so a background tab yields cleanly instead of corrupting OPFS handles.
 
-2.  **`Failed to acquire Web Lock.`**
-    *   **Cause:** Another browser tab or worker from the same origin is holding the exclusive lock. This is expected behavior for concurrency control.
-    *   **Fix:** This is often not an error but an indication that the lock is correctly preventing simultaneous database access. If it happens unexpectedly, ensure your lock acquisition and release logic is sound. For development, closing other tabs might resolve it. In production, users might have multiple tabs open, so your application should gracefully handle this (e.g., retry, inform the user).
-
-3.  **`Error: Database not initialized. Call initDb() first.`**
-    *   **Cause:** A database operation (e.g., `exec`, `run`) was called before `initDb()` completed successfully.
-    *   **Fix:** Always `await dbWorker.initDb()` before performing any other database operations. Ensure your application flow guarantees initialization.
-
-4.  **`Uncaught (in promise) Error: file is not a database` or `malformed database schema`**
-    *   **Cause:** Database corruption. This can happen if the browser crashes, the tab is abruptly closed during a write, or if multiple tabs/workers access the database without proper locking.
-    *   **Fix:** The Web Locks API is crucial for preventing this in multi-tab scenarios. For single-tab crashes, SQLite's journaling should mitigate most issues, but extreme cases can still lead to corruption. Consider implementing a mechanism to detect corruption (e.g., `PRAGMA integrity_check;`) and offer a way to reset the database (e.g., delete the OPFS file and re-initialize).
-
-5.  **Wasm Module Loading Errors (`Failed to load module`, `NetworkError`)**
-    *   **Cause:** The `sqlite3.wasm` or `sqlite3-opfs-async-proxy.js` files are not found at the specified `url` or `wasmUrl` paths relative to the worker script.
-    *   **Fix:** Verify the paths in `sqlite3.init()` within `db.worker.ts`. Ensure these files are correctly placed in your `public` directory and served by your web server. Use your browser's network tab to check if the Wasm files are being fetched correctly.
-
-6.  **Memory Usage Concerns**
-    *   **Cause:** SQLite Wasm, especially with large datasets or complex queries, can consume significant memory. If not managed, this can lead to tab crashes.
-    *   **Fix:** Monitor memory usage in browser developer tools. Optimize queries, fetch data in smaller batches if possible, and ensure `db.close()` is called when the database is no longer needed (e.g., on tab close). SQLite's memory management can be configured, but for most browser use cases, default settings are reasonable.
-
+---
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A critical web application uses the described SQLite Wasm/OPFS/Web Worker architecture. During a peak usage period, users report occasional UI freezes and slow responses, despite the database operations being offloaded to a Web Worker. What is the MOST likely cause of this issue?",
+      "question": "A web app attempts to call `fileHandle.createSyncAccessHandle()` directly inside a React `useEffect` hook on the main thread and throws an error. Why does the browser block this?",
       "options": [
-        "The Web Locks API is causing contention, blocking the main thread.",
-        "The `createSyncAccessHandle` within the Web Worker is inherently blocking, and its operations are occasionally long-running.",
-        "Comlink's serialization/deserialization overhead for large data transfers between the main thread and worker is impacting performance.",
-        "The SQLite Wasm module itself is not fully asynchronous and occasionally executes blocking operations on the main thread."
+        "OPFS requires IndexedDB to be opened first before creating file handles.",
+        "`createSyncAccessHandle()` performs synchronous blocking file I/O and is only exposed inside Dedicated Web Workers on secure contexts.",
+        "`createSyncAccessHandle()` only works in Firefox Nightly.",
+        "React 19 strips `navigator.storage` during hydration."
       ],
       "correctAnswer": 1,
-      "explanation": "The core benefit of `createSyncAccessHandle` is synchronous file I/O, which is crucial for SQLite's performance. However, 'synchronous' means it blocks the thread it's running on. While offloading to a Web Worker prevents blocking the main UI thread, if a database operation (e.g., a complex query, large write) within the worker takes a long time, it will block that specific Web Worker. If the main thread is waiting for a response from this blocked worker (e.g., via Comlink), it can still lead to perceived UI freezes or slow responses as the main thread waits for the worker to become available. The Web Locks API blocks other tabs, not the main thread directly. Comlink's overhead is generally minor compared to I/O. SQLite Wasm, when properly configured in a worker with OPFS, does not execute blocking operations on the main thread."
+      "explanation": "Because `FileSystemSyncAccessHandle` methods (`read`, `write`, `flush`) are synchronous and block the executing thread, browsers restrict `createSyncAccessHandle()` strictly to Dedicated Web Workers in secure contexts (HTTPS / localhost) so UI threads cannot freeze."
     },
     {
-      "question": "An advanced web application developer is considering this SQLite Wasm/OPFS/Web Worker architecture for a new feature. They are concerned about the potential for data loss or corruption if a user's browser crashes or the tab is abruptly closed during a critical database transaction. How does this architecture primarily mitigate such risks, and what is a key consideration?",
+      "question": "Your app cannot enable `COOP: same-origin` and `COEP: require-corp` headers because it embeds third-party OAuth and CDN assets without CORP headers, yet you still want persistent SQLite Wasm over OPFS. Which `@sqlite.org/sqlite-wasm` VFS should you use?",
       "options": [
-        "The Web Locks API ensures transaction atomicity across tabs, preventing partial writes.",
-        "SQLite's ACID properties, combined with OPFS's atomic write guarantees for `FileSystemSyncAccessHandle`, ensure data integrity even on abrupt termination.",
-        "Comlink automatically retries failed database operations, ensuring eventual consistency.",
-        "The dedicated Web Worker buffers all writes in memory and flushes them periodically, minimizing the window for data loss."
+        "`OpfsDb` (`opfs` VFS), because it never uses `SharedArrayBuffer`.",
+        "`installOpfsSAHPoolVfs()`, because it uses `FileSystemSyncAccessHandle` directly inside a Dedicated Worker without requiring `SharedArrayBuffer` or COOP/COEP headers.",
+        "`localStorage` VFS, because it supports multi-gigabyte binary B-trees.",
+        "Service Worker `CacheStorage`, which provides synchronous SQLite page writes."
       ],
       "correctAnswer": 1,
-      "explanation": "SQLite is a transactional database engine (ACID compliant), meaning it guarantees atomicity, consistency, isolation, and durability. When SQLite writes to the underlying file system, it does so in a way that respects these properties. Crucially, the `FileSystemSyncAccessHandle` provided by OPFS offers atomic write operations. This means that a write operation either completes entirely or not at all, preventing partial or corrupted writes to the database file on disk, even if the browser or tab crashes mid-operation. The Web Locks API manages multi-tab access, not transaction atomicity within a single tab. Comlink is for inter-thread communication, not data recovery. Buffering writes in memory without flushing would actually increase the risk of data loss upon crash."
+      "explanation": "The standard `opfs` VFS (`OpfsDb`) bridges worker calls via `SharedArrayBuffer` and `Atomics`, which requires COOP/COEP headers (`crossOriginIsolated === true`). `installOpfsSAHPoolVfs()` manages a pool of synchronous OPFS access handles directly inside the Dedicated Worker without `SharedArrayBuffer`."
     }
   ]
 } />
 
+---
 
 ## You Might Also Like
 
 - [DuckDB-Wasm in Next.js: Blazing-Fast Client-Side Analytics on 10M Rows](/en/blog/duckdb-wasm-in-browser-analytics)
-- [Next.js performance Tips: From Good to Lighthouse-Perfect](/en/blog/nextjs-performance-tips-you-should-know)
-- [Next.js 15 Partial Prerendering (PPR): Hybrid Streaming, Cache Life & Suspense Architecture](/en/blog/nextjs-15-ppr-partial-prerendering-deep-dive)
-- [Next.js 15 Security Architecture: Hardening Server Actions Against CSRF, SSRF & State Injection](/en/blog/nextjs-15-security-best-practices-csrf-ssrf-xss)
-
-
-## Frequently Asked Questions
-
-1.  **Why not just use IndexedDB? What are the primary drawbacks it solves?**
-    IndexedDB's primary drawbacks for high-performance scenarios are its asynchronous, event-driven API, which introduces callback hell or `Promise` chaining overhead for complex operations, and its inherent serialization/deserialization costs for every data access. Its query capabilities are limited to key-path indexing, making complex SQL-like queries inefficient or impossible. SQLite Wasm on OPFS provides synchronous (within the worker) SQL access, direct file I/O, and a full-featured relational database engine, bypassing these limitations for significant performance gains.
-
-2.  **Is `createSyncAccessHandle` truly synchronous? Won't it block the UI?**
-    Yes, `createSyncAccessHandle` operations are truly synchronous. However, they are *only* available within a Web Worker. By confining all database operations to a dedicated worker, the main thread (and thus the UI) remains unblocked. The main thread communicates with the worker asynchronously via `postMessage` (or Comlink), ensuring a smooth user experience.
-
-3.  **How does multi-tab concurrency work with this setup?**
-    Multi-tab concurrency is managed using the Web Locks API. When a tab (or its associated worker) needs to perform database operations, it requests an `exclusive` lock. If another tab already holds the lock, the request will wait until the lock is released. This ensures that only one tab can modify the database at any given time, preventing data corruption. For read-heavy scenarios, `shared` locks could be used, but for simplicity and to prevent write conflicts, an `exclusive` lock for all operations is often sufficient.
-
-4.  **What are the browser compatibility concerns for OPFS and Web Locks API?**
-    The Origin Private File System (OPFS) and `createSyncAccessHandle` are well-supported in Chromium-based browsers (Chrome, Edge, Opera) and Firefox. Safari's support is still developing. The Web Locks API has broader support across Chrome, Edge, Firefox, and Safari. Always check MDN Web Docs for the latest compatibility tables for your target browsers. For unsupported browsers, a fallback to IndexedDB or a server-side solution would be necessary.
-
-5.  **How do I handle database migrations or schema changes?**
-    Database migrations are handled similarly to traditional SQLite applications. You would typically store a schema version in a `PRAGMA user_version` or a dedicated `schema_version` table. On `initDb`, check the current version and apply necessary `ALTER TABLE` statements or other schema modifications to bring the database up to the latest version. This logic would reside within your `db.worker.ts` `initDb` function.
+- [Introduction to WebAssembly](/en/blog/intro-to-webassembly)
+- [Supercharging React with Rust and WebAssembly: A Comprehensive Guide](/en/blog/rust-wasm-react)
+- [SQLite WAL Mode in Production: Fixing SQLITE_BUSY and Scaling Concurrent Reads](/en/blog/sqlite-wal-mode-production-concurrency)

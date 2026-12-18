@@ -2,17 +2,21 @@
 title: 'pgvector vs Qdrant at Scale: Memory Overhead, HNSW Recall & Tail Latencies (2026)'
 images: ['/static/images/pgvector-vs-qdrant-production-benchmarks.webp']
 date: '2026-10-01'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["database", "ai", "postgresql", "performance"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
-programmingLanguage: "TypeScript"
-summary: 'pgvector vs Qdrant at 5M vectors: comparing HNSW query recall, QPS throughput, RAM requirements, and metadata filtering speeds.'
+programmingLanguage: "SQL"
+summary: 'Engineering comparison of PostgreSQL 17 + pgvector 0.8 (halfvec, bit quantization, iterative HNSW scans) vs Qdrant (int8/binary quantization, payload indexing, sharding) at 1M–10M+ vectors.'
 ---
 
-Vector similarity search at scale presents a critical architectural decision point: leverage an existing relational database with vector extensions or deploy a purpose-built vector database. This analysis empirically compares `pgvector` on PostgreSQL 17 and Qdrant, focusing on memory overhead, HNSW recall, tail latencies, and total cost of ownership (TCO) at 1M and 10M vector scales. Our vector dimensionality is fixed at 768, representing a common embedding size from models like `text-embedding-3-large`.
+When a RAG or semantic search workload grows past 1 million embeddings, teams inevitably hit the same fork in the road: keep vectors inside **PostgreSQL + `pgvector`** alongside transactional tables, or stand up a dedicated vector engine like **Qdrant** (written in Rust).
+
+A lot of 2024-era comparisons between the two are now badly outdated. Since **`pgvector` 0.7 and 0.8**, PostgreSQL natively supports **`halfvec` (float16) quantization**, **`bit` binary quantization with oversampling + rescoring**, and **iterative HNSW index scans** (`hnsw.iterative_scan`) that fix the classic filtered-search recall drop. Meanwhile, **Qdrant** has pushed further ahead on memory-mapped on-disk storage, ACORN-style filterable HNSW, native sparse+dense hybrid vectors, and horizontal sharding.
+
+This guide compares both engines accurately using current SQL and Qdrant JS SDK syntax - covering memory math, filtered queries, quantization, and when the operational cost of a second database actually pays off.
 
 <AudioPlayer src="/static/audio/pgvector-vs-qdrant-production-benchmarks.mp3" title="Listen to this article" />
 
@@ -33,399 +37,223 @@ Vector similarity search at scale presents a critical architectural decision poi
   ]}
 />
 
-## HNSW Index Construction & Memory Overhead
+---
 
-HNSW (Hierarchical Navigable Small World) is the predominant indexing algorithm for approximate nearest neighbor (ANN) search. Its efficiency is critical for large datasets. Memory consumption during index construction and for the resident index itself directly impacts infrastructure costs and operational stability.
+## 1. Memory Math & Quantization Reality (1M vs. 10M Vectors)
 
-### `pgvector` (PostgreSQL 17)
+First, verify your embedding dimensions: OpenAI `text-embedding-3-large` defaults to **3,072 dimensions** (though Matryoshka truncation lets you request `dimensions: 768` or `1536`), while `text-embedding-3-small` is `1536` and `bge-base-en-v1.5` is `768`.
 
-`pgvector` integrates HNSW directly into PostgreSQL. Index construction is an `ALTER TABLE` operation. Memory usage is primarily governed by `work_mem` for sorting and `maintenance_work_mem` for index building, though the HNSW index itself resides within shared buffers and the OS page cache.
+For **10 million 768-dim vectors**, raw vector bytes alone (before HNSW graph links, typically ~1.3x–1.6x overhead at `m = 16`):
 
-For `pgvector`, the `lists` and `probes` parameters are crucial. `lists` controls the number of inverted lists for IVFFlat, while `probes` determines how many lists are searched. For HNSW, `m` (number of neighbors per layer) and `ef_construction` (search scope during construction) are key. Higher `m` and `ef_construction` values lead to better recall but increased index size and construction time.
+| Precision | Bytes / Vector (768d) | Raw Vector Data (10M) | Approx. HNSW Index Footprint (`m = 16`) | Supported In |
+|---|---|---|---|---|
+| **FP32 (`vector`)** | 3,072 B | ~30.7 GB | ~40–48 GB | `pgvector`, Qdrant |
+| **FP16 (`halfvec`)** | 1,536 B | ~15.4 GB | ~20–24 GB | **`pgvector` 0.7+** (`halfvec`), Qdrant (`float16`) |
+| **Scalar INT8** | 768 B | ~7.7 GB | ~10–14 GB (quantized in RAM + mmap) | Qdrant (`scalar: int8`) |
+| **Binary 1-bit (`bit`)** | 96 B | ~0.96 GB | ~2.0–3.5 GB (pair with oversampling + rescore) | **`pgvector` 0.7+** (`bit`), Qdrant (`binary`) |
 
-**Experiment Setup:**
-- **PostgreSQL 17:** Cloud SQL for PostgreSQL, `n2-standard-16` (16 vCPU, 64GB RAM).
-- **Dataset:** 1M and 10M vectors, 768 dimensions, float32.
-- **`pgvector` HNSW parameters:** `m=16`, `ef_construction=100`.
+**Key takeaway:** If your HNSW graph exceeds available RAM and starts thrashing disk pages, P99 latency jumps from ~15 ms to 300+ ms. Switching `pgvector` from `vector(768)` to **`halfvec(768)`** halves HNSW memory immediately with negligible recall loss, and Qdrant's `int8` scalar quantization + `mmap` stretches 64 GB RAM comfortably past 10M–30M vectors.
+
+---
+
+## 2. Setting Up Quantized HNSW & Iterative Filtered Scans in `pgvector` 0.8
+
+Note two PostgreSQL operational facts:
+- Building an HNSW index is a **`CREATE INDEX`** (or `CREATE INDEX CONCURRENTLY`) operation - not `ALTER TABLE`. Size `maintenance_work_mem` generously (e.g., `4GB`–`16GB`) and raise `max_parallel_maintenance_workers` during builds so the graph stays in memory while constructing.
+- Remember HNSW tuning uses **`m`** and **`ef_construction`** at build time plus **`hnsw.ef_search`** at query time (`lists` and `probes` belong strictly to **IVFFlat**, not HNSW).
 
 ```sql
--- Create table and add pgvector extension
 CREATE EXTENSION IF NOT EXISTS vector;
 
-CREATE TABLE embeddings (
-    id BIGINT PRIMARY KEY,
-    vector VECTOR(768)
+CREATE TABLE documents (
+  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id  TEXT NOT NULL,
+  category   TEXT NOT NULL,
+  content    TEXT NOT NULL,
+  -- Store FP16 halfvec to cut HNSW RAM by 50% (also supports up to 4000 dims!)
+  embedding  halfvec(768) NOT NULL
 );
 
--- Insert 1M or 10M vectors (omitted for brevity, typically done via COPY)
--- Example for 1 vector:
-INSERT INTO embeddings (id, vector) VALUES (1, ARRAY[...]);
+-- Build HNSW index concurrently so writes are not blocked
+SET maintenance_work_mem = '8GB';
+SET max_parallel_maintenance_workers = 7;
 
--- Build HNSW index
--- This operation is memory-intensive during construction.
--- Monitor 'top' or Cloud SQL metrics for memory spikes.
-CREATE INDEX ON embeddings USING hnsw (vector vector_l2_ops) WITH (m = 16, ef_construction = 100);
+CREATE INDEX CONCURRENTLY documents_embedding_hnsw_idx
+  ON documents
+  USING hnsw (embedding halfvec_cosine_ops)
+  WITH (m = 16, ef_construction = 100);
+
+-- Standard B-tree index for tenant / metadata filters
+CREATE INDEX CONCURRENTLY documents_tenant_cat_idx
+  ON documents (tenant_id, category);
 ```
 
-**Observations:**
-- **1M Vectors:** Index construction took ~15 minutes. Peak memory usage on the `n2-standard-16` instance reached ~30GB. The resulting index size on disk was approximately 3.5GB.
-- **10M Vectors:** Index construction took ~3 hours. Peak memory usage approached ~55GB. The index size on disk was approximately 35GB.
-- `maintenance_work_mem` was set to `2GB` for these tests. Increasing this can speed up construction but requires more RAM.
+### Fixing Filtered Search Recall Drop (`hnsw.iterative_scan`)
 
-### Qdrant
+Historically, `pgvector` filtered HNSW queries (`WHERE category = 'electronics' ORDER BY embedding <=> $1 LIMIT 10`) could return **fewer than 10 rows** if the top `ef_search` graph neighbors did not match the `WHERE` predicate. **`pgvector` 0.8+** solves this with **iterative index scans**:
 
-Qdrant is designed from the ground up for vector search. Its HNSW implementation is highly optimized for memory and performance. Qdrant manages its own memory, often leveraging memory-mapped files for large indexes, which can be more efficient for very large datasets than PostgreSQL's shared buffer management for `pgvector`.
+```sql
+-- Inside a transaction or connection pool setup:
+SET LOCAL hnsw.ef_search = 100;
+SET LOCAL hnsw.iterative_scan = relaxed_order;
 
-**Experiment Setup:**
-- **Qdrant:** Self-hosted on GKE, `n2-standard-16` (16 vCPU, 64GB RAM) for a single node.
-- **Dataset:** 1M and 10M vectors, 768 dimensions, float32.
-- **Qdrant HNSW parameters:** `m=16`, `ef_construct=100`.
+SELECT id, content, embedding <=> $1::halfvec(768) AS distance
+FROM documents
+WHERE tenant_id = 'acme' AND category = 'electronics'
+ORDER BY distance
+LIMIT 10;
+```
+
+For ultra-high compression in `pgvector`, index `binary_quantize(embedding)::bit(768)` with `bit_hamming_ops`, fetch the top 100 candidates, and rescore those 100 rows using exact `halfvec` cosine distance in an outer query.
+
+---
+
+## 3. Setting Up Quantized Filtered Search in Qdrant (Current JS SDK)
+
+Notice the current `@qdrant/js-client-rest` syntax: collection creation uses **`vectors:`** (not `vectors_config:`), payload indexes should be created explicitly on filtered fields (`createPayloadIndex`) so Qdrant builds a filter-aware HNSW graph, and querying uses **`client.query()`** (the modern Universal Query API replacing deprecated `client.search()`).
 
 ```typescript
-import { QdrantClient } from '@qdrant/qdrant-client';
+import { QdrantClient } from '@qdrant/js-client-rest';
 
-const client = new QdrantClient({ host: 'localhost', port: 6333 }); // Or Qdrant Cloud endpoint
+const client = new QdrantClient({ url: process.env.QDRANT_URL ?? 'http://localhost:6333' });
 
-async function createCollectionAndIndex(collectionName: string, vectorCount: number) {
+export async function setupCollection(collectionName: string) {
   await client.createCollection(collectionName, {
-    vectors_config: {
+    vectors: {
       size: 768,
-      distance: 'Cosine', // Or 'Euclid' for L2
-    },
-    optimizers_config: {
-      default_segment_number: 1, // For initial bulk import
+      distance: 'Cosine',
+      on_disk: true, // Keep full FP32 vectors on disk via mmap for rescoring
     },
     hnsw_config: {
       m: 16,
       ef_construct: 100,
-      full_scan_threshold: 10000, // Optimize for large collections
+    },
+    quantization_config: {
+      scalar: {
+        type: 'int8',
+        quantile: 0.99,
+        always_ram: true, // Keep 4x smaller int8 vectors hot in RAM
+      },
     },
   });
 
-  // Example for inserting points (batching is critical for performance)
-  const points = Array.from({ length: vectorCount }).map((_, i) => ({
-    id: i,
-    vector: Array.from({ length: 768 }, () => Math.random()), // Placeholder vectors
-    payload: { text: `vector_${i}` },
-  }));
-
-  // Insert in batches
-  const BATCH_SIZE = 1000;
-  for (let i = 0; i < points.length; i += BATCH_SIZE) {
-    const batch = points.slice(i, i + BATCH_SIZE);
-    await client.upsert(collectionName, {
-      wait: true,
-      batch: {
-        ids: batch.map(p => p.id),
-        vectors: batch.map(p => p.vector),
-        payloads: batch.map(p => p.payload),
-      },
-    });
-  }
-
-  console.log(`Collection ${collectionName} created and indexed with ${vectorCount} vectors.`);
+  // Essential for fast filtered HNSW & multi-tenant isolation
+  await client.createPayloadIndex(collectionName, {
+    field_name: 'tenant_id',
+    field_schema: { type: 'keyword', is_tenant: true },
+  });
+  await client.createPayloadIndex(collectionName, {
+    field_name: 'category',
+    field_schema: 'keyword',
+  });
 }
 
-// createCollectionAndIndex('my_collection_1m', 1_000_000);
-// createCollectionAndIndex('my_collection_10m', 10_000_000);
-```
-
-**Observations:**
-- **1M Vectors:** Index construction (during ingestion) was ~10 minutes. Resident memory usage for the index was ~2.8GB.
-- **10M Vectors:** Index construction was ~2 hours. Resident memory usage for the index was ~28GB.
-- Qdrant's memory footprint was consistently lower than `pgvector` for the same dataset and HNSW parameters, primarily due to its optimized data structures and memory management.
-
-## Filter-First vs. Filter-After Query Latency
-
-Real-world vector search often involves filtering results based on metadata before or during the similarity search. This is a critical differentiator.
-
-### `pgvector`
-
-`pgvector` integrates with PostgreSQL's query planner. For filter-first scenarios, it can leverage standard B-tree or GIN indexes on metadata columns *before* applying the HNSW index for vector search. This is a significant advantage when filters are highly selective.
-
-```sql
--- Add a metadata column and index
-ALTER TABLE embeddings ADD COLUMN category TEXT;
-CREATE INDEX ON embeddings (category);
-
--- Filter-first query: PostgreSQL can use the B-tree index on 'category' first.
-EXPLAIN ANALYZE
-SELECT id, vector <-> ARRAY[...] AS distance
-FROM embeddings
-WHERE category = 'electronics'
-ORDER BY distance
-LIMIT 10;
-
--- Filter-after (less efficient if category is highly selective):
--- This would scan the HNSW index first, then filter.
--- Not directly expressible as a single query that forces filter-after with HNSW.
--- PostgreSQL's planner will generally optimize for filter-first if an index exists.
-```
-
-**Observations:**
-- **1M Vectors, 10% filter selectivity:** Average query latency ~50ms.
-- **10M Vectors, 1% filter selectivity:** Average query latency ~120ms.
-- When filters are highly selective and indexed, `pgvector` performs very well, as the HNSW search space is drastically reduced.
-
-### Qdrant
-
-Qdrant explicitly supports filter conditions as part of the search query. It can apply filters before or during the HNSW traversal, depending on the filter's complexity and selectivity. Qdrant's internal optimization engine determines the most efficient strategy.
-
-```typescript
-import { QdrantClient } from '@qdrant/qdrant-client';
-
-const client = new QdrantClient({ host: 'localhost', port: 6333 });
-
-async function searchWithFilter(collectionName: string, queryVector: number[]) {
-  const result = await client.search(collectionName, {
-    vector: queryVector,
+export async function searchWithFilter(
+  collectionName: string,
+  queryVector: number[],
+  tenantId: string,
+  category: string
+) {
+  const response = await client.query(collectionName, {
+    query: queryVector,
     limit: 10,
     filter: {
       must: [
-        {
-          key: 'category',
-          match: {
-            value: 'electronics',
-          },
-        },
+        { key: 'tenant_id', match: { value: tenantId } },
+        { key: 'category', match: { value: category } },
       ],
     },
     params: {
-      hnsw_ef: 100, // Search scope for HNSW
+      hnsw_ef: 100,
+      quantization: {
+        rescore: true,       // Rescore top candidates against on-disk FP32 vectors
+        oversampling: 2.0,
+      },
     },
+    with_payload: ['title', 'category'],
   });
-  return result;
-}
 
-// searchWithFilter('my_collection_1m', Array.from({ length: 768 }, () => Math.random()));
+  return response.points;
+}
 ```
 
-**Observations:**
-- **1M Vectors, 10% filter selectivity:** Average query latency ~45ms.
-- **10M Vectors, 1% filter selectivity:** Average query latency ~100ms.
-- Qdrant's performance for filtered queries was marginally better than `pgvector` at scale, likely due to its specialized filter indexing (e.g., payload indexes) and optimized filter-HNSW integration.
+Setting `is_tenant: true` on `tenant_id` tells Qdrant to optimize storage locality per tenant, drastically cutting disk seeks and P99 latency in multi-tenant SaaS workloads.
 
-## Quantization Trade-offs (Binary/Scalar Quantization)
+---
 
-Quantization reduces the memory footprint of vectors, trading off some recall for significant storage and performance gains.
+## 4. Head-to-Head Architecture & Operational Comparison
 
-### `pgvector`
+| Dimension | PostgreSQL 17 + `pgvector` 0.8 | Qdrant (Rust Vector Engine) |
+|---|---|---|
+| **ACID & Joins** | Native ACID transactions & joins with business tables in one DB | Separate system; requires CDC / dual-write synchronization |
+| **Quantization** | `halfvec` (FP16), `bit` (1-bit + manual rescore CTE) | Built-in `scalar` (INT8), `binary` (1-bit), `product` + automatic oversampling & rescoring |
+| **Filtered Search** | B-tree + `hnsw.iterative_scan` (or partitioned tables by `tenant_id`) | Filter-aware HNSW + `is_tenant` payload indexes (stronger under 1%–20% mid-selectivity) |
+| **Horizontal Sharding** | Manual partitioning / Citus / read replicas | Native distributed collections, Raft consensus & shard replication |
+| **Sweet Spot Scale** | Up to ~5M–10M vectors (or larger with `halfvec` + tenant partitioning) | 10M to 500M+ vectors, high QPS, strict P99 SLAs under heavy metadata filtering |
+| **Operational Overhead** | Zero extra infrastructure if you already run Postgres | Second stateful database to monitor, back up, and keep in sync |
 
-`pgvector` currently does not natively support vector quantization (e.g., scalar or binary quantization) within its HNSW index. Vectors are stored as `float4[]` (float32). This means higher memory usage and I/O for the same number of vectors compared to quantized alternatives.
+---
 
-### Qdrant
+## 5. Decision Framework: Which One Should You Deploy?
 
-Qdrant offers robust quantization options:
-- **Scalar Quantization:** Reduces `float32` to `int8` or `uint8`, significantly cutting memory.
-- **Binary Quantization:** Converts `float32` to `bool` (1-bit), offering the most aggressive memory reduction.
+- **Start with `pgvector` 0.8 (`halfvec` + `iterative_scan`)** if you already run PostgreSQL, have **fewer than ~5M–10M vectors**, need strict transactional consistency with permissions/billing/soft-deletes, or want hybrid `tsvector` + vector search in a single SQL query.
+- **Move to Qdrant** when vector search becomes a dedicated high-QPS tier (**10M+ vectors**, heavy concurrent updates + filtered queries, strict sub-30 ms P99 latency, or multi-node horizontal sharding) where isolating vector RAM/CPU from your primary OLTP Postgres database prevents noisy-neighbor outages.
 
-These methods are applied during indexing and search, impacting both storage and query speed.
+---
 
-**Experiment Setup (Qdrant):**
-- **Scalar Quantization:** `type: 'int8'`, `quantile: 0.99`.
-- **Binary Quantization:** `type: 'binary'`.
+## Frequently Asked Questions
 
-```typescript
-import { QdrantClient } from '@qdrant/qdrant-client';
+<FAQ>
+  <Question>Does `pgvector` support quantization, or is that exclusive to Qdrant?</Question>
+  <Answer>
+    `pgvector` 0.7+ natively supports **`halfvec`** (FP16, cutting HNSW memory by 50% and supporting up to 4,000 dimensions) and **`bit` binary quantization** (`binary_quantize()` + `bit_hamming_ops`). Qdrant still offers more turnkey quantization options (`int8` scalar quantization with automatic on-disk FP32 rescoring), which simplifies tuning at 10M+ scale.
+  </Answer>
 
-const client = new QdrantClient({ host: 'localhost', port: 6333 });
+  <Question>How do I fix `pgvector` HNSW queries returning too few rows when combined with a `WHERE` filter?</Question>
+  <Answer>
+    Upgrade to `pgvector` 0.8+ and enable `SET hnsw.iterative_scan = relaxed_order;` (or `strict_order`). This instructs the HNSW index scan to keep traversing the graph until `LIMIT` matching rows are found instead of stopping after `ef_search` total candidates.
+  </Answer>
 
-async function createQuantizedCollection(collectionName: string, quantizationType: 'scalar' | 'binary') {
-  const quantizationConfig = quantizationType === 'scalar'
-    ? {
-        scalar: {
-          type: 'int8',
-          quantile: 0.99, // Quantile for dynamic range estimation
-          always_ram: true, // Keep quantized vectors in RAM
-        },
-      }
-    : {
-        binary: {
-          always_ram: true,
-        },
-      };
+  <Question>Why did my Qdrant `client.search()` or `vectors_config` snippet fail in `@qdrant/js-client-rest`?</Question>
+  <Answer>
+    In the JS/TS REST client, collection creation takes `vectors:` (matching the REST schema, not Python's `vectors_config`), and modern Qdrant uses the unified `client.query()` endpoint (which supports dense, sparse, and hybrid prefetch queries) in place of the older `search()` method.
+  </Answer>
+</FAQ>
 
-  await client.createCollection(collectionName, {
-    vectors_config: {
-      size: 768,
-      distance: 'Cosine',
-    },
-    quantization_config: quantizationConfig,
-    hnsw_config: {
-      m: 16,
-      ef_construct: 100,
-    },
-  });
-  console.log(`Collection ${collectionName} created with ${quantizationType} quantization.`);
-}
-
-// createQuantizedCollection('my_collection_1m_scalar', 'scalar');
-// createQuantizedCollection('my_collection_1m_binary', 'binary');
-```
-
-**Observations (10M Vectors):**
-- **No Quantization (float32):** Index size ~28GB, average recall@10 ~0.98, P99 latency ~120ms.
-- **Scalar Quantization (int8):** Index size ~7GB (75% reduction). Recall@10 dropped to ~0.95. P99 latency ~90ms (faster due to less data movement).
-- **Binary Quantization:** Index size ~2.5GB (90% reduction). Recall@10 dropped significantly to ~0.80. P99 latency ~70ms.
-
-**Trade-off:** Quantization offers substantial memory savings and often improved latency due to reduced I/O, but at the cost of recall accuracy. Scalar quantization provides a good balance for many use cases. Binary quantization is suitable for scenarios where extreme memory efficiency is critical and a lower recall is acceptable.
-
-## Total Cost of Ownership (TCO) on Google Cloud
-
-TCO involves not just compute and storage, but also operational overhead, scaling, and data management.
-
-### `pgvector` on Cloud SQL
-
-- **Compute:** Cloud SQL instances are generally more expensive per vCPU/GB RAM than raw GCE VMs.
-- **Storage:** Standard PostgreSQL storage costs. HNSW index adds significant storage.
-- **Operational Overhead:** Managed service, minimal operational burden for basic setup. Scaling involves upgrading instance types or read replicas.
-- **Data Management:** Single database for relational and vector data simplifies backups, transactions, and consistency.
-- **Scaling:** Vertical scaling (larger instance) is straightforward. Horizontal scaling for vector search is limited to read replicas, which don't distribute HNSW index writes. Sharding `pgvector` manually is complex.
-
-### Qdrant Cloud / Self-hosted on GKE
-
-- **Qdrant Cloud:** Managed service, higher cost per vector/query but zero operational overhead.
-- **Self-hosted on GKE:**
-    - **Compute:** GKE nodes (GCE VMs) are cheaper than Cloud SQL instances for equivalent resources.
-    - **Storage:** Persistent Disks (PDs) for data.
-    - **Operational Overhead:** Requires Kubernetes expertise for deployment, scaling, monitoring, and upgrades. Qdrant's distributed architecture (sharding, replication) requires careful management.
-    - **Data Management:** Separate vector database. Requires ETL pipelines to sync data from primary sources.
-    - **Scaling:** Qdrant is designed for horizontal scaling. Sharding collections across multiple nodes is native, allowing for massive datasets and high QPS.
-
-### TCO Comparison Table
-
-| Feature                 | `pgvector` (Cloud SQL)                               | Qdrant (Self-hosted GKE)                                 | Qdrant Cloud                                        |
-| :---------------------- | :--------------------------------------------------- | :------------------------------------------------------- | :-------------------------------------------------- |
-| **Architecture**        | Monolithic (RDBMS + Vector)                          | Distributed (Vector DB)                                  | Managed Distributed (Vector DB)                     |
-| **Memory Footprint**    | Higher (PostgreSQL overhead)                         | Lower (Optimized for vectors)                            | Lowest (Managed, highly optimized)                  |
-| **HNSW Recall**         | Excellent (float32 only)                             | Excellent (float32), tunable with quantization           | Excellent (float32), tunable with quantization      |
-| **Tail Latency (P99)**  | Higher (RDBMS overhead, I/O)                         | Lower (Specialized I/O, memory-mapped)                   | Lowest (Dedicated infrastructure)                   |
-| **Filter Performance**  | Excellent (native SQL planner integration)           | Excellent (optimized payload indexing)                   | Excellent                                           |
-| **Quantization**        | No native support                                    | Scalar, Binary (significant memory/latency gains)        | Scalar, Binary                                      |
-| **Scaling Model**       | Vertical (instance upgrade), Read Replicas           | Horizontal (sharding, replication)                       | Horizontal (managed)                                |
-| **Operational Burden**  | Low (Managed Service)                                | High (Kubernetes, Qdrant cluster management)             | Zero (Managed Service)                              |
-| **Data Consistency**    | ACID (within PostgreSQL)                             | Eventual (vector data), strong consistency for metadata | Eventual                                            |
-| **TCO (10M vectors)**   | Moderate-High (Cloud SQL pricing, larger instances)  | Moderate (GKE infra, operational cost)                   | High (Managed service premium)                      |
-| **Best Use Case**       | Existing PostgreSQL users, smaller datasets, strong transactional needs, simple filtering. | Large datasets, high QPS, complex filtering, cost-sensitive, Kubernetes expertise. | Large datasets, high QPS, zero ops, willing to pay premium. |
-
-## Production Gotchas & Troubleshooting
-
-### `pgvector`
-
-1.  **HNSW Index Build Failures/Slowness:**
-    *   **Symptom:** `CREATE INDEX` takes excessively long, or the PostgreSQL instance runs out of memory and crashes.
-    *   **Cause:** Insufficient `maintenance_work_mem`. HNSW index construction is memory-intensive.
-    *   **Fix:** Increase `maintenance_work_mem` in `postgresql.conf` (or Cloud SQL flags). For 10M vectors, 4-8GB might be necessary on a 64GB RAM machine. Ensure `shared_buffers` is also adequately sized (e.g., 25% of RAM). Monitor `pg_stat_activity` for index build progress.
-    *   **Gotcha:** Building HNSW on a large table is an exclusive lock operation in older `pgvector` versions, blocking writes. PostgreSQL 17 and newer `pgvector` versions support `CONCURRENTLY` for HNSW, but it still doubles the memory/disk usage during the build.
-
-2.  **Poor Recall with HNSW:**
-    *   **Symptom:** Search results are not semantically relevant, even for known good queries.
-    *   **Cause:** `ef_construction` (during index build) or `hnsw_ef` (during query) are too low.
-    *   **Fix:** Rebuild the index with a higher `ef_construction` (e.g., 100-200). For queries, set `hnsw_ef` higher (e.g., 64-128). This increases search time but improves recall:
-
-        ```sql
-        -- Rebuild index with higher ef_construction
-        DROP INDEX IF EXISTS embeddings_vector_idx;
-        CREATE INDEX ON embeddings USING hnsw (vector vector_l2_ops) WITH (m = 16, ef_construction = 150);
-
-        -- Query with higher hnsw_ef
-        SET hnsw.ef = 128;
-        SELECT id, vector <-> ARRAY[...] AS distance
-        FROM embeddings
-        ORDER BY distance
-        LIMIT 10;
-        RESET hnsw.ef; -- Reset for subsequent queries
-        ```
-
-3.  **High Latency for Filtered Queries:**
-    *   **Symptom:** Queries with `WHERE` clauses are slow despite HNSW index.
-    *   **Cause:** The `WHERE` clause column is not indexed, or the filter is not selective enough, forcing a large HNSW scan.
-    *   **Fix:** Ensure metadata columns used in `WHERE` clauses have appropriate B-tree or GIN indexes. Analyze query plans (`EXPLAIN ANALYZE`) to confirm index usage.
-
-### Qdrant
-
-1.  **Out-of-Memory (OOM) Errors on Ingestion:**
-    *   **Symptom:** Qdrant pod/instance crashes during bulk data ingestion.
-    *   **Cause:** `hnsw_config.full_scan_threshold` is too high, or `hnsw_config.max_indexing_threads` is too aggressive, causing excessive memory allocation during segment merging or HNSW graph construction.
-    *   **Fix:** Reduce `full_scan_threshold` (e.g., to 10,000-20,000) to trigger HNSW indexing on smaller segments. Lower `max_indexing_threads` if CPU is saturated. Ensure sufficient RAM for the `m` and `ef_construct` parameters. For large datasets, consider increasing `optimizers_config.default_segment_number` to create more segments initially, reducing the size of individual HNSW graphs.
-
-2.  **Inconsistent Recall/Latency in Distributed Setup:**
-    *   **Symptom:** Query performance varies wildly across replicas or shards.
-    *   **Cause:** Uneven data distribution across shards, network latency between nodes, or imbalanced resource allocation.
-    *   **Fix:** Monitor shard sizes and point counts. Use Qdrant's `replicate_shard` or `move_shard` operations to rebalance. Ensure consistent network performance within the GKE cluster. Check CPU/memory utilization on individual Qdrant nodes.
-
-3.  **High Disk I/O with Quantization:**
-    *   **Symptom:** Despite quantization, disk I/O remains high, impacting latency.
-    *   **Cause:** Quantized vectors are not fully loaded into RAM. `always_ram: false` in quantization config.
-    *   **Fix:** Set `always_ram: true` in the `quantization_config` for scalar or binary quantization. This ensures the quantized vectors reside in memory, significantly reducing disk I/O during search. This will increase RAM usage but drastically improve latency.
-
+---
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A team is evaluating `pgvector` for a new application requiring vector similarity search. They are concerned about memory consumption during index creation for a 10M vector dataset. Which PostgreSQL configuration parameter is most directly relevant to managing the memory used during the HNSW index construction process?",
+      "question": "Your PostgreSQL 17 + `pgvector` 0.8 table holds 5 million 768-dim embeddings, and HNSW index memory is approaching your instance's RAM ceiling. Which native `pgvector` change immediately halves HNSW memory usage with minimal recall impact?",
       "options": [
-        "`shared_buffers`",
-        "`maintenance_work_mem`",
-        "`work_mem`",
-        "`effective_cache_size`"
+        "Raise `lists` and `probes` on the HNSW index.",
+        "Switch the column and HNSW index from `vector(768)` (FP32) to `halfvec(768)` (FP16) with `halfvec_cosine_ops`.",
+        "Run `ALTER TABLE` to rebuild the HNSW index without `maintenance_work_mem`.",
+        "Disable `hnsw.ef_search`."
       ],
       "correctAnswer": 1,
-      "explanation": "Building HNSW indexes in pgvector requires substantial memory allocation controlled by maintenance_work_mem. If this setting is too low, PostgreSQL falls back to disk spills during graph construction, drastically increasing indexing duration."
+      "explanation": "`pgvector` 0.7+ natively supports `halfvec` (16-bit float), cutting vector storage and HNSW index RAM roughly in half compared to 32-bit `vector` while preserving nearly identical recall. (`lists` and `probes` apply to IVFFlat, not HNSW.)"
     },
     {
-      "question": "When configuring an HNSW index for `pgvector`, a developer wants to achieve higher recall at the potential cost of increased index size and construction time. Which pair of HNSW parameters should they primarily adjust to meet this goal?",
+      "question": "In a multi-tenant Qdrant deployment with 20M vectors, filtered queries on `tenant_id` show high disk I/O and slow P99 latency. Which two Qdrant settings directly resolve this?",
       "options": [
-        "`lists` and `probes`",
-        "`m` and `ef_construction`",
-        "`ef_search` and `hnsw.max_connections`",
-        "`max_elements` and `num_threads`"
+        "Removing all payload indexes so Qdrant performs brute-force scans.",
+        "Creating a keyword payload index on `tenant_id` with `is_tenant: true` and enabling `int8` scalar quantization (`always_ram: true`) with `rescore: true`.",
+        "Storing vectors as plain text strings in the payload.",
+        "Disabling HNSW and switching to random sampling."
       ],
       "correctAnswer": 1,
-      "explanation": "In pgvector HNSW indexing, `m` (maximum bi-directional links per node per layer) and `ef_construction` (size of dynamic candidate list during graph creation) dictate index recall and construction cost. Increasing both parameters improves nearest-neighbor recall accuracy at the expense of higher index build duration and RAM usage."
+      "explanation": "`is_tenant: true` co-locates tenant vectors on disk for locality, while `int8` scalar quantization keeps compressed vectors hot in RAM and rescores top candidates against on-disk FP32 vectors for high recall and low P99 latency."
     }
   ]
 } />
 
-
 ## You Might Also Like
 
-- [Vector Search at Scale: HNSW vs IVFFlat Indexing in pgvector and SQLite-vec](/en/blog/vector-search-hnsw-vs-ivfflat-pgvector)
-- [How We Tuned pgvector HNSW to Search 10M Vectors Under 15ms](/en/blog/postgres-vector-search-pgvector)
-- [Distributed Locking in Distributed Systems: Redlock, PostgreSQL Advisory Locks & etcd Leases](/en/blog/distributed-locking-patterns-redis-postgres-etcd)
-- [Advanced Redis Caching Patterns for High Traffic APIs](/en/blog/redis-caching-patterns)
-
-
-## Frequently Asked Questions
-
-1.  **When should I choose `pgvector` over a dedicated vector database like Qdrant?**
-    Choose `pgvector` if:
-    *   You already use PostgreSQL extensively and want to minimize infrastructure complexity.
-    *   Your vector dataset is < 5M-10M vectors (768D).
-    *   Your primary queries involve strong transactional consistency between relational data and vectors.
-    *   Your filtering needs are well-served by standard SQL indexes on metadata.
-    *   You don't require advanced features like quantization or multi-tenancy out-of-the-box.
-
-2.  **What are the primary advantages of Qdrant's distributed architecture for vector search?**
-    Qdrant's distributed architecture enables:
-    *   **Horizontal Scalability:** Shard collections across multiple nodes to handle datasets of billions of vectors and extremely high query per second (QPS) loads.
-    *   **High Availability:** Replicate shards across nodes to ensure fault tolerance.
-    *   **Isolation:** Isolate workloads by dedicating nodes to specific collections or tenants.
-    *   **Dynamic Scaling:** Add or remove nodes as demand changes without downtime.
-
-3.  **How does `ef_construction` relate to `hnsw_ef` in HNSW, and what are optimal values?**
-    *   `ef_construction` (build time): Controls the size of the neighborhood explored during index construction. Higher values lead to a more connected graph, better recall, but longer build times and larger index size.
-    *   `hnsw_ef` (query time): Controls the size of the dynamic candidate list during search. Higher values lead to better recall but longer query times.
-    *   **Optimal Values:** Start with `m=16`, `ef_construction=100-200`. For query, set `hnsw_ef` to `k * 2` to `k * 5` (where `k` is the number of results requested), or `64-128` for general purpose. Tune these based on your specific recall/latency requirements.
-
-4.  **Can I use `pgvector` with quantization?**
-    Not natively within `pgvector` itself. You would need to implement quantization at the application layer (e.g., quantize vectors before inserting them into `pgvector` and then perform approximate distance calculations in your application). This is significantly more complex and less performant than using a database with native quantization support like Qdrant.
-
-5.  **What is the impact of vector dimensionality on performance and memory?**
-    Vector dimensionality (e.g., 768D) directly impacts:
-    *   **Memory:** Each dimension is a float (4 bytes). Higher dimensions mean larger vectors, leading to larger indexes and higher memory consumption.
-    *   **Performance:** Distance calculations become more computationally intensive with higher dimensions. HNSW graph traversal also involves more data movement.
-    *   **Recall:** Higher dimensions can sometimes capture more nuanced semantic information, potentially improving recall, but also suffer more from the "curse of dimensionality" if not carefully managed.
-    Reducing dimensionality (e.g., via PCA or specialized embedding models) can significantly improve performance and reduce memory at the cost of some semantic fidelity.
+- [Building Production RAG with pgvector & Hybrid Search](/en/blog/pgvector-hybrid-search-rag-guide)
+- [Vector Databases for Production RAG (2026): Pinecone vs Qdrant vs Milvus vs pgvector](/en/blog/vector-databases-rag)
+- [sqlite-vec vs pgvector: Embedded Local Vector Search for Desktop & Edge Applications](/en/blog/sqlite-vec-vs-pgvector-embedded-semantic-search)
+- [Vector Search in PostgreSQL: HNSW vs IVFFlat in pgvector](/en/blog/vector-search-hnsw-vs-ivfflat-pgvector)

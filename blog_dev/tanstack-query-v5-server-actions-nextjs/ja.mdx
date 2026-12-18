@@ -2,17 +2,19 @@
 title: "TanStack Query v5とNext.js 15: Optimistic Updates、Cache Sync、Server Actions"
 images: ['/static/images/tanstack-query-v5-server-actions-nextjs.webp']
 date: '2026-10-01'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["nextjs", "react", "frontend", "performance"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Intermediate"
 programmingLanguage: "TypeScript"
-summary: "TanStack Query v5とNext.js 15を組み合わせたOptimistic Updates、Cache Sync、Server Actionsの実装を、本番環境レベルのアーキテクチャとコード例で解説する包括的なガイドです。"
+summary: "Next.js 15+とTanStack Query v5の本番統合ガイド：SSR安全なgetQueryClient、HydrationBoundary + dehydrate、v5単一オブジェクトAPI（isPending・gcTime）、DAL認証付きServer ActionのuseMutation連携。"
 ---
 
-このガイドでは、TanStack Query v5とNext.js 15 App RouterおよびServer Actionsの統合について、楽観的UI、キャッシュ同期、効率的なデータフェッチングのための高度なパターンに焦点を当てて詳しく説明します。自動ロールバックによる回復力のある楽観的更新、サーバーサイドの状態のデハイドレーション/ハイドレーション、堅牢な無限スクロールの実装について解説します。
+**TanStack Query v5**と**Next.js 15+ App Router**を組み合わせると、`HydrationBoundary`による初期HTML即時描画と、クライアント側でのバックグラウンド再取得・重複排除・無限スクロール・堅牢な楽観的UI更新を両立できます。
+
+ただし素朴な実装では2つの重大な本番バグに陥りがちです。1つはモジュール直下に`QueryClient`シングルトンを作って**並行SSRリクエスト間で他ユーザーのキャッシュを漏洩させるバグ**、もう1つは`useQuery`の読み取りに`'use server'` Server Actionsを使って**直列`POST`ウォーターフォールを起こすバグ**です。本ガイドではNext.js 15+とTanStack Query v5の正しい本番アーキテクチャを解説します。
 
 <AudioPlayer src="/static/audio/tanstack-query-v5-server-actions-nextjs-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -33,552 +35,389 @@ summary: "TanStack Query v5とNext.js 15を組み合わせたOptimistic Updates�
   ]}
 />
 
-## アーキテクチャの概要
+## アーキテクチャ概要：読み取りと書き込みの責務分離
 
-Next.js 15のApp RouterとServer Actionsは、データフェッチングとミューテーションにパラダイムシフトをもたらします。Server Actionsは、クライアントコンポーネントからサーバーサイド関数を直接呼び出すことを可能にし、データミューテーションを簡素化します。一方、TanStack Queryは、クライアントサイドのデータフェッチング、キャッシング、同期を管理します。課題は、これら2つのシステムを連携させ、特に共有データに影響を与えるミューテーションを扱う際に、一貫性のある高性能なユーザーエクスペリエンスを提供することにあります。
-
-核となる原則は、ミューテーションにはServer Actionsを、サーバーサイドのキャッシュ無効化には`revalidatePath`/`revalidateTag`を活用し、楽観的更新やローカルキャッシュ無効化を含むクライアントサイドのデータ管理にはTanStack Queryを使用することです。
+読み取りと書き込みを明確に分けることが要です。
+- **初回サーバー読み取り:** Server Component内でData Access Layer（DAL）から直接`queryClient.prefetchQuery`を実行し、`<HydrationBoundary state={dehydrate(queryClient)}>`でクライアントへ渡します。
+- **クライアント再取得・無限スクロール:** 並列実行可能な`GET` Route Handler（`/api/posts`）へ問い合わせます。直列`POST`になる`'use server'` Server Actionsは読み取りに使いません。
+- **ミューテーション（書き込み）:** `useMutation({ mutationFn })`からDAL認証＋Zod検証済みの`'use server'` Server Actionを呼び出し、`onMutate`で楽観的更新、`onError`でロールバック、サーバー側`revalidateTag`＋クライアント側`invalidateQueries`で両キャッシュを同期します。
 
 ```mermaid
-graph TD
-    A[Client Component] --> B{User Action: Mutate Data};
-    B --> C[TanStack Query `useMutation`];
-    C --> D[Optimistic Update (Client Cache)];
-    C --> E[Server Action Call];
-    E --> F[Server-side Logic (DB Update)];
-    F --> G[Next.js `revalidatePath`/`revalidateTag`];
-    G --> H[Next.js Data Cache Invalidated];
-    F --> I[Return Response];
-    I --> J[TanStack Query `onSuccess`/`onError`];
-    J --> K[Client Cache Invalidation/Refetch];
-    D -- Rollback on Error --> K;
-    H -- Subsequent Request --> L[Fresh Data from Server];
-    K -- Subsequent Client Render --> M[Updated UI];
+flowchart TD
+    RSC["Server Component (prefetchQuery + dehydrate)"] --> HB["HydrationBoundary (初回スピナーなし)"]
+    HB --> UI["Client Component (useQuery + useMutation)"]
+    UI -->|"読み取り / 再取得"| GET["GET /api/posts Route Handler (並列)"]
+    UI -->|"楽観的更新 (onMutate)"| CACHE["TanStack Query クライアントキャッシュ"]
+    UI -->|"Mutation (mutationFn)"| SA["Server Action ('use server' + DAL認証 + Zod)"]
+    SA --> DB["DB書き込み + revalidateTag('posts')"]
+    DB -->|"onError -> ロールバック / onSettled -> invalidateQueries"| CACHE
 ```
 
-## 初期設定とデハイドレーション
+## 1. SSR安全な`QueryClient`構成（リクエスト横断共有の禁止）
 
-特に初期ページロード時にシームレスなユーザーエクスペリエンスを確保するため、TanStack Queryのキャッシュをサーバーでデハイドレートし、クライアントでハイドレートします。これにより、SSR/SSG中にフェッチできたデータに対して、最初のレンダリング時にローディングスピナーが表示されるのを防ぎます。
+Next.js App RouterではClient ComponentもSSR時にサーバー上で実行されます。**`providers.tsx`のモジュール直下に`const queryClient = new QueryClient()`を書いてはいけません。** サーバーのNode.jsメモリ上で共有され、ユーザーAのキャッシュがユーザーBのSSR結果へ漏洩します。
 
-まず、`QueryClientProvider`と`HydrationBoundary`を設定します。
+公式の`isServer`ファクトリパターンとTanStack Query v5のオプション（v4の`cacheTime`から改名された`gcTime`および`staleTime`）を使用します。
 
-```tsx filename="app/providers.tsx"
-'use client';
+```tsx
+// app/get-query-client.ts
+import { isServer, QueryClient } from '@tanstack/react-query';
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { HydrationBoundary, dehydrate } from '@tanstack/react-query';
-import React from 'react';
-
-// Create a client
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      // Aggressively refetch on mount to ensure data freshness,
-      // especially after server-side revalidation.
-      staleTime: 5 * 1000, // 5 seconds
-      refetchOnWindowFocus: true,
-      refetchOnMount: true,
-      refetchOnReconnect: true,
+function makeQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        // SSRハイドレーション直後の不要な即時再取得を防止
+        staleTime: 60 * 1000, // 60秒
+        gcTime: 10 * 60 * 1000, // 非アクティブキャッシュを10分間保持（v5でのcacheTime後継）
+      },
     },
-  },
-});
+  });
+}
 
-export function Providers({ children }: { children: React.ReactNode }) {
-  return (
-    <QueryClientProvider client={queryClient}>
-      <HydrationBoundary state={dehydrate(queryClient)}>
-        {children}
-      </HydrationBoundary>
-    </QueryClientProvider>
-  );
+let browserQueryClient: QueryClient | undefined;
+
+export function getQueryClient() {
+  if (isServer) {
+    // サーバー：リクエストごとに必ず新しいQueryClientを生成
+    return makeQueryClient();
+  }
+  // ブラウザ：レンダーやSuspense境界をまたいでシングルトンを再利用
+  if (!browserQueryClient) {
+    browserQueryClient = makeQueryClient();
+  }
+  return browserQueryClient;
 }
 ```
 
-次に、ルートレイアウトまたは特定のページでデータをプリフェッチし、状態をデハイドレートします。
+```tsx
+// app/providers.tsx
+'use client';
 
-```tsx filename="app/layout.tsx"
-import { QueryClient, HydrationBoundary, dehydrate } from '@tanstack/react-query';
-import { Providers } from './providers';
-import { getPosts } from '@/lib/data'; // Example data fetching function
+import type { ReactNode } from 'react';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { getQueryClient } from './get-query-client';
 
-export default async function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const queryClient = new QueryClient();
+export function Providers({ children }: { children: ReactNode }) {
+  const queryClient = getQueryClient();
+  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+}
+```
 
-  // Prefetch data on the server
+### `HydrationBoundary` + `dehydrate`によるサーバープリフェッチ
+
+Server Componentページ内で`getQueryClient()`からリクエスト専用の`QueryClient`を取得し、サーバーDALから直接プリフェッチして`<HydrationBoundary>`で包みます。
+
+```tsx
+// app/posts/page.tsx（Server Component）
+import { HydrationBoundary, dehydrate } from '@tanstack/react-query';
+import { getQueryClient } from '@/app/get-query-client';
+import { listPostsFromDb } from '@/lib/dal/posts';
+import { PostsBoard } from './PostsBoard';
+
+export default async function PostsPage() {
+  const queryClient = getQueryClient();
+
   await queryClient.prefetchQuery({
     queryKey: ['posts'],
-    queryFn: getPosts,
+    queryFn: () => listPostsFromDb(),
   });
 
   return (
-    <html lang="en">
-      <body>
-        <Providers>
-          <HydrationBoundary state={dehydrate(queryClient)}>
-            {children}
-          </HydrationBoundary>
-        </Providers>
-      </body>
-    </html>
+    <HydrationBoundary state={dehydrate(queryClient)}>
+      <PostsBoard />
+    </HydrationBoundary>
   );
 }
 ```
 
-ネストされた`HydrationBoundary`に注目してください。外側の`layout.tsx`は、初期ページロードのためにSSR中にプリフェッチされたデータをハイドレートします。内側の`providers.tsx`は、初期ロードでは技術的に冗長ですが、`Providers`コンテキスト内のその後のクライアントサイドナビゲーションやコンポーネントマウントが、異なるコンテキスト（例：ネストされたレイアウト）で`dehydrate(queryClient)`が再度呼び出された場合でもハイドレーションを活用できるようにします。一般的な設定では、外側の`HydrationBoundary`で十分です。
+## 2. 認証付きServer Action + 楽観的`useMutation`（TanStack Query v5）
 
-## Server Actionsによる楽観的更新
+すべての`'use server'`関数は公開`POST`エンドポイントです。DB更新と`revalidateTag`の前に、必ずDALでセッションを検証しZodで入力を検証します。
 
-楽観的更新は、即座のUIフィードバックを提供し、知覚されるパフォーマンスを向上させます。ユーザーがアクション（例：投稿の追加）を実行すると、アクションが成功すると仮定してUIが即座に更新されます。サーバーアクションが失敗した場合、UIは以前の状態にロールバックします。
-
-ユーザーが新しい投稿を追加できるシナリオを考えてみましょう。
-
-```tsx filename="app/actions.ts"
+```ts
+// app/actions/post-actions.ts
 'use server';
 
-import { revalidatePath, revalidateTag } from 'next/cache';
-import { Post } from '@/lib/types'; // Assume Post type is defined
+import { revalidateTag } from 'next/cache';
+import { z } from 'zod';
+import { getVerifiedSession } from '@/lib/dal';
+import { db } from '@/lib/db';
 
-let posts: Post[] = [
-  { id: '1', title: 'Initial Post', content: 'This is the first post.' },
-];
-let nextId = 2;
+const createPostSchema = z.object({
+  title: z.string().trim().min(3).max(140),
+  content: z.string().trim().min(5).max(5000),
+});
 
-export async function addPostAction(title: string, content: string): Promise<Post> {
-  // Simulate network delay
-  await new Promise((resolve) => setTimeout(resolve, Math.random() * 1000 + 500));
-
-  // Simulate an error 20% of the time
-  if (Math.random() < 0.2) {
-    throw new Error('Failed to add post: Network error or server issue.');
-  }
-
-  const newPost: Post = { id: String(nextId++), title, content };
-  posts.unshift(newPost); // Add to the beginning for easier optimistic update
-  console.log('Server: Added post', newPost);
-
-  // Invalidate Next.js cache for the path where posts are displayed
-  revalidatePath('/posts');
-  revalidateTag('posts'); // Invalidate a specific tag if used
-
-  return newPost;
+export interface Post {
+  id: string;
+  title: string;
+  content: string;
 }
 
-export async function getPosts(): Promise<Post[]> {
-  // Simulate network delay
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  return posts;
+export async function createPostAction(input: {
+  title: string;
+  content: string;
+}): Promise<Post> {
+  const session = await getVerifiedSession();
+  if (!session) {
+    throw new Error('Unauthorized: サインインしてください。');
+  }
+
+  const parsed = createPostSchema.safeParse(input);
+  if (!parsed.success) {
+    throw new Error(parsed.error.issues[0]?.message ?? '入力データが不正です。');
+  }
+
+  const created = await db.post.create({
+    data: {
+      title: parsed.data.title,
+      content: parsed.data.content,
+      authorId: session.userId,
+    },
+    select: { id: true, title: true, content: true },
+  });
+
+  revalidateTag('posts');
+  return created;
 }
 ```
 
-次に、クライアントコンポーネントです。
+クライアント側ではTanStack Query v5の単一オブジェクトフックを使用します。ミューテーションの実行中フラグは**`mutation.isPending`**、`useQuery`は`GET /api/posts` Route Handlerへ接続し、`onError`で安全にロールバックします。
 
-```tsx filename="app/posts/page.tsx"
+```tsx
+// app/posts/PostsBoard.tsx
 'use client';
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { addPostAction, getPosts } from '@/app/actions';
-import { Post } from '@/lib/types'; // Assume Post type is defined
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { createPostAction, type Post } from '@/app/actions/post-actions';
 
-export default function PostsPage() {
+async function fetchPosts(): Promise<Post[]> {
+  const res = await fetch('/api/posts');
+  if (!res.ok) throw new Error('投稿の取得に失敗しました');
+  return res.json();
+}
+
+export function PostsBoard() {
   const queryClient = useQueryClient();
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
 
-  const { data: posts, isLoading, isError, error } = useQuery<Post[]>({
+  const { data: posts, isPending, isError, error } = useQuery({
     queryKey: ['posts'],
-    queryFn: getPosts,
+    queryFn: fetchPosts,
   });
 
   const addPostMutation = useMutation({
-    mutationFn: async ({ title, content }: { title: string; content: string }) => {
-      return addPostAction(title, content);
-    },
-    onMutate: async (newPostData) => {
-      // Cancel any outgoing refetches (so they don't overwrite our optimistic update)
+    mutationFn: (payload: { title: string; content: string }) => createPostAction(payload),
+    onMutate: async (newPost) => {
+      // 1. 進行中の再取得をキャンセルし楽観的更新の上書きを防ぐ
       await queryClient.cancelQueries({ queryKey: ['posts'] });
 
-      // Snapshot the previous value
+      // 2. ロールバック用に現在キャッシュをスナップショット
       const previousPosts = queryClient.getQueryData<Post[]>(['posts']);
 
-      // Optimistically update to the new value
-      queryClient.setQueryData<Post[]>(['posts'], (old) => {
-        const tempId = `optimistic-${Date.now()}`; // Temporary ID for optimistic item
-        const optimisticPost: Post = { ...newPostData, id: tempId };
-        return old ? [optimisticPost, ...old] : [optimisticPost];
-      });
+      // 3. 新規投稿を先頭へ楽観的に追加
+      const optimisticPost: Post = { id: `temp-${Date.now()}`, ...newPost };
+      queryClient.setQueryData<Post[]>(['posts'], (old) =>
+        old ? [optimisticPost, ...old] : [optimisticPost]
+      );
 
-      // Return a context object with the snapshotted value
       return { previousPosts };
     },
-    onError: (err, newPostData, context) => {
-      // If the mutation fails, use the context for an immediate rollback
-      console.error('Optimistic update failed:', err);
-      queryClient.setQueryData(['posts'], context?.previousPosts);
-      // Optionally, show a toast notification
-      alert(`Failed to add post: ${err.message}`);
+    onError: (_err, _variables, context) => {
+      // 4. Server Actionがエラーを投げたら元のスナップショットへ復元
+      if (context?.previousPosts !== undefined) {
+        queryClient.setQueryData(['posts'], context.previousPosts);
+      }
     },
-    onSettled: () => {
-      // Always refetch after error or success:
-      // This ensures our client-side cache is eventually consistent with the server.
-      // It also handles cases where the server-side revalidation might not immediately
-      // propagate to the client's data fetching mechanism (e.g., if the client
-      // is still using stale data from its own cache).
-      queryClient.invalidateQueries({ queryKey: ['posts'] });
-    },
-    onSuccess: (data) => {
-      // Optionally, if the server returns the full updated list or a specific ID,
-      // you could update the optimistic item with the real ID.
-      // For simplicity, `onSettled`'s `invalidateQueries` handles this.
-      console.log('Post added successfully:', data);
+    onSuccess: () => {
       setTitle('');
       setContent('');
     },
+    onSettled: () => {
+      // 5. revalidateTag('posts')後の最新サーバー状態とクライアントキャッシュを同期
+      queryClient.invalidateQueries({ queryKey: ['posts'] });
+    },
   });
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!title || !content) return;
+    if (!title.trim() || !content.trim()) return;
     addPostMutation.mutate({ title, content });
   };
 
-  if (isLoading) return <div>Loading posts...</div>;
-  if (isError) return <div>Error: {error?.message}</div>;
+  if (isPending) return <p>投稿を読み込み中...</p>;
+  if (isError) return <p className="text-red-600">エラー: {error.message}</p>;
 
   return (
-    <div className="max-w-2xl mx-auto p-4">
-      <h1 className="text-2xl font-bold mb-4">Posts</h1>
-
-      <form onSubmit={handleSubmit} className="mb-8 p-4 border rounded-lg shadow-sm">
-        <h2 className="text-xl font-semibold mb-3">Add New Post</h2>
-        <div className="mb-3">
-          <label htmlFor="title" className="block text-sm font-medium text-gray-700">Title</label>
-          <input
-            type="text"
-            id="title"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            className="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm p-2"
-            disabled={addPostMutation.isPending}
-          />
-        </div>
-        <div className="mb-3">
-          <label htmlFor="content" className="block text-sm font-medium text-gray-700">Content</label>
-          <textarea
-            id="content"
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            rows={3}
-            className="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm p-2"
-            disabled={addPostMutation.isPending}
-          ></textarea>
-        </div>
+    <div className="max-w-2xl mx-auto p-4 space-y-6">
+      <form onSubmit={handleSubmit} className="space-y-3 border rounded-lg p-4">
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="タイトル"
+          disabled={addPostMutation.isPending}
+          className="w-full border rounded p-2"
+        />
+        <textarea
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          placeholder="本文を入力..."
+          rows={3}
+          disabled={addPostMutation.isPending}
+          className="w-full border rounded p-2"
+        />
         <button
           type="submit"
-          className="inline-flex justify-center py-2 px-4 border border-transparent shadow-sm text-sm font-medium rounded-md text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
           disabled={addPostMutation.isPending}
+          className="px-4 py-2 rounded bg-indigo-600 text-white disabled:opacity-50"
         >
-          {addPostMutation.isPending ? 'Adding...' : 'Add Post'}
+          {addPostMutation.isPending ? '投稿中...' : '投稿する'}
         </button>
         {addPostMutation.isError && (
-          <p className="text-red-500 text-sm mt-2">Error: {addPostMutation.error?.message}</p>
+          <p className="text-red-600 text-sm">{addPostMutation.error.message}</p>
         )}
       </form>
 
-      <div className="space-y-4">
-        {posts?.map((post) => (
-          <div key={post.id} className="p-4 border rounded-lg shadow-sm bg-white">
-            <h3 className="text-lg font-semibold">{post.title}</h3>
+      <ul className="space-y-3">
+        {posts.map((post) => (
+          <li key={post.id} className="border rounded-lg p-4">
+            <h3 className="font-semibold">{post.title}</h3>
             <p className="text-gray-600">{post.content}</p>
-          </div>
+          </li>
         ))}
-      </div>
+      </ul>
     </div>
   );
 }
 ```
 
-### 楽観的更新の主要な側面：
+## 3. `useInfiniteQuery`による無限スクロール（v5必須の`initialPageParam`）
 
-1.  **`onMutate`**:
-    *   `queryClient.cancelQueries`: 進行中のバックグラウンドリフェッチが楽観的更新を上書きするのを防ぎます。
-    *   `queryClient.getQueryData`: 変更前の現在のデータをスナップショットします。これはロールバックに不可欠です。
-    *   `queryClient.setQueryData`: 新しく楽観的に追加されたアイテムでクライアントサイドキャッシュを即座に更新します。一時的なID（`optimistic-${Date.now()}`）は、サーバーで確認されたアイテムと区別するために使用されます。
-    *   コンテキストオブジェクトに`previousPosts`を返します。これは`onError`に渡されます。
+TanStack Query v5では`useInfiniteQuery`に`initialPageParam`が**必須**です。ページ取得にはカーソルベースの`GET` Route Handlerを使い、SSR時は1ページ目だけをプリフェッチします。
 
-2.  **`onError`**:
-    *   `addPostAction`が失敗した場合、`onError`が呼び出されます。
-    *   `queryClient.setQueryData`は`context.previousPosts`とともに使用され、クライアントサイドキャッシュを楽観的更新前の状態に戻します。
-
-3.  **`onSettled`**:
-    *   このコールバックは、成功または失敗に関わらず実行されます。
-    *   `queryClient.invalidateQueries({ queryKey: ['posts'] })`: `['posts']`クエリをstaleとしてマークします。これにより、バックグラウンドリフェッチがトリガーされ、クライアントサイドキャッシュが最終的に真のサーバー状態を反映するようにします。これは、サーバー上の`revalidatePath`/`revalidateTag`との同期に不可欠です。サーバーがキャッシュを正常に再検証した場合でも、クライアントは最新のデータを取得するためにリフェッチする必要があります。
-
-## `useInfiniteQuery`による無限スクロール
-
-無限スクロールの実装には、データの集約とハイドレーションの不一致の防止を慎重に扱う必要があります。TanStack Queryの`useInfiniteQuery`はこれに最適です。
-
-```tsx filename="app/actions.ts"
-// ... (previous actions)
-
-export async function getPaginatedPosts(pageParam: number, limit: number = 5): Promise<{ posts: Post[]; nextPage: number | undefined }> {
-  await new Promise((resolve) => setTimeout(resolve, 500)); // Simulate network delay
-
-  const startIndex = (pageParam - 1) * limit;
-  const endIndex = startIndex + limit;
-  const paginatedPosts = posts.slice(startIndex, endIndex);
-
-  const nextPage = endIndex < posts.length ? pageParam + 1 : undefined;
-
-  return { posts: paginatedPosts, nextPage };
-}
-```
-
-```tsx filename="app/infinite-posts/page.tsx"
+```tsx
 'use client';
 
 import { useInfiniteQuery } from '@tanstack/react-query';
-import { getPaginatedPosts } from '@/app/actions';
-import { Post } from '@/lib/types';
-import { useEffect, useRef } from 'react';
+import type { Post } from '@/app/actions/post-actions';
 
-export default function InfinitePostsPage() {
+interface PostsPageResponse {
+  items: Post[];
+  nextCursor: string | null;
+}
+
+export function InfinitePostsFeed() {
   const {
     data,
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
-    isLoading,
+    isPending,
     isError,
-    error,
-  } = useInfiniteQuery({
-    queryKey: ['infinitePosts'],
-    queryFn: ({ pageParam }) => getPaginatedPosts(pageParam as number),
-    initialPageParam: 1,
-    getNextPageParam: (lastPage) => lastPage.nextPage,
-    staleTime: 1000 * 60 * 5, // 5 minutes
-    gcTime: 1000 * 60 * 60, // 1 hour
+  } = useInfiniteQuery<PostsPageResponse>({
+    queryKey: ['posts', 'infinite'],
+    queryFn: async ({ pageParam }) => {
+      const cursor = pageParam ? `?cursor=${encodeURIComponent(String(pageParam))}` : '';
+      const res = await fetch(`/api/posts${cursor}`);
+      if (!res.ok) throw new Error('ページの読み込みに失敗しました');
+      return res.json();
+    },
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor,
+    staleTime: 60 * 1000,
+    gcTime: 15 * 60 * 1000,
   });
 
-  const observerTarget = useRef<HTMLDivElement>(null);
+  if (isPending) return <p>フィードを読み込み中...</p>;
+  if (isError) return <p className="text-red-600">フィードを読み込めませんでした。</p>;
 
-  useEffect(() => {
-    if (!observerTarget.current) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting && hasNextPage && !isFetchingNextPage) {
-          fetchNextPage();
-        }
-      },
-      { threshold: 1 }
-    );
-
-    observer.observe(observerTarget.current);
-
-    return () => {
-      if (observerTarget.current) {
-        observer.unobserve(observerTarget.current);
-      }
-    };
-  }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
-
-  if (isLoading) return <div>Loading infinite posts...</div>;
-  if (isError) return <div>Error: {error?.message}</div>;
-
-  const allPosts = data?.pages.flatMap((page) => page.posts) || [];
+  const allPosts = data.pages.flatMap((page) => page.items);
 
   return (
-    <div className="max-w-2xl mx-auto p-4">
-      <h1 className="text-2xl font-bold mb-4">Infinite Posts</h1>
-      <div className="space-y-4">
-        {allPosts.map((post) => (
-          <div key={post.id} className="p-4 border rounded-lg shadow-sm bg-white">
-            <h3 className="text-lg font-semibold">{post.title}</h3>
-            <p className="text-gray-600">{post.content}</p>
-          </div>
-        ))}
-      </div>
-      <div ref={observerTarget} className="h-1 bg-transparent my-4" />
-      {isFetchingNextPage && <div className="text-center py-2">Loading more...</div>}
-      {!hasNextPage && allPosts.length > 0 && (
-        <div className="text-center py-2 text-gray-500">No more posts to load.</div>
+    <div className="space-y-4">
+      {allPosts.map((post) => (
+        <article key={post.id} className="border rounded p-4">
+          <h3 className="font-semibold">{post.title}</h3>
+          <p className="text-gray-600">{post.content}</p>
+        </article>
+      ))}
+      {hasNextPage && (
+        <button
+          onClick={() => fetchNextPage()}
+          disabled={isFetchingNextPage}
+          className="px-4 py-2 border rounded"
+        >
+          {isFetchingNextPage ? '読み込み中...' : 'さらに読み込む'}
+        </button>
       )}
     </div>
   );
 }
 ```
 
-### 無限スクロールにおけるハイドレーションの不一致に関する考慮事項
+## TanStack Query v4 → v5 クイック対照表
 
-サーバーサイドレンダリング（SSR）または静的サイト生成（SSG）で`useInfiniteQuery`を使用する場合、一般的な落とし穴はハイドレーションの不一致です。サーバーで最初のページのみをプリフェッチし、クライアントサイドの`useInfiniteQuery`がより多くのページをレンダリングしようとする場合（例：高速な接続やプリレンダリングロジックのため）、サーバーでレンダリングされたHTMLはクライアントでレンダリングされたHTMLと異なります。
+| v4の書き方（旧） | v5の書き方（現行） | 補足 |
+| :--- | :--- | :--- |
+| `useQuery(['posts'], fn, opts)` | `useQuery({ queryKey: ['posts'], queryFn: fn, ...opts })` | 単一オブジェクト引数が必須 |
+| `mutation.isLoading` | `mutation.isPending` | 状態の意味を明確化（実行中・初期データなし） |
+| `cacheTime: 300000` | `gcTime: 300000` | 非アクティブキャッシュのGC保持時間 |
+| `Hydrate`コンポーネント | `HydrationBoundary` | App Routerのストリーミング／ハイドレーション向け改名 |
+| `initialPageParam`省略可 | **`initialPageParam`必須** | `useInfiniteQuery`の初期カーソル／ページ番号を明示 |
 
-**ハイドレーションの不一致を避けるための戦略：**
+## 本番運用の落とし穴と対策
 
-1.  **サーバーでは最初のページのみをプリフェッチします。** これが最も一般的で安全なアプローチです。クライアントはその後、後続のページをフェッチします。
-    ```tsx filename="app/infinite-posts/layout.tsx"
-    import { QueryClient, HydrationBoundary, dehydrate } from '@tanstack/react-query';
-    import { getPaginatedPosts } from '@/app/actions';
-    import { Providers } from '@/app/providers'; // Your existing providers
-
-    export default async function InfinitePostsLayout({
-      children,
-    }: {
-      children: React.ReactNode;
-    }) {
-      const queryClient = new QueryClient();
-
-      // Prefetch only the first page
-      await queryClient.prefetchInfiniteQuery({
-        queryKey: ['infinitePosts'],
-        queryFn: ({ pageParam }) => getPaginatedPosts(pageParam as number),
-        initialPageParam: 1,
-      });
-
-      return (
-        <Providers>
-          <HydrationBoundary state={dehydrate(queryClient)}>
-            {children}
-          </HydrationBoundary>
-        </Providers>
-      );
-    }
-    ```
-    これにより、初期レンダリングの一貫性が保証されます。後続のページはクライアントサイドでフェッチされます。
-
-2.  **絶対に必要で、一貫したレンダリングを保証できる場合を除き、サーバーで複数のページをプリフェッチすることは避けてください。** 複数のページをプリフェッチする場合、`useInfiniteQuery`のクライアントサイドレンダリングロジックが、デハイドレートされた状態に基づいて同じHTML構造を正しく再構築できることを確認してください。これは複雑であり、しばしば問題を引き起こします。
-
-## キャッシュ同期：`revalidatePath` vs. `revalidateTag`
-
-Next.js 15は、データキャッシュを無効化するための2つの主要な方法を提供します。
-
-*   **`revalidatePath(path: string)`**: 特定のパスのキャッシュを無効化します。次にそのパスがリクエストされたときに、再レンダリングされます。単一のソースからのデータを表示するページに役立ちます。
-*   **`revalidateTag(tag: string)`**: 特定のタグでフェッチされたすべてのデータのキャッシュを無効化します。これはより粒度が高く強力で、共通のデータソースを共有する複数のパス（例：すべての投稿、すべての製品）にわたるデータの無効化を可能にします。
-
-**どちらをいつ使用するか：**
-
-| 機能           | `revalidatePath`                                  | `revalidateTag`                                    |
-| :--------------- | :------------------------------------------------ | :------------------------------------------------- |
-| **粒度**         | ページレベル                                        | データレベル（ページをまたぐ）                          |
-| **ユースケース**     | 特定のページを更新する（例：`/blog/post-123`）   | 「投稿」または「製品」を表示するすべてのページを更新する     |
-| **設定**         | パス内の`fetch`呼び出しに対して自動         | `fetch`呼び出しのタグ付けが必要                     |
-| **複雑さ**       | 独立したページではよりシンプル                        | 設定は多いが、共有データに対してより柔軟      |
-| **影響**         | 次のリクエストで指定されたパスを再レンダリングする     | 無効化されたタグを使用するすべてのパスを再レンダリングする     |
-
-**`revalidateTag`の例：**
-
-`revalidateTag`を使用するには、`fetch`リクエストにタグを付ける必要があります。カスタムのデータフェッチングレイヤー（私たちの`getPosts`の例など）を使用している場合、通常は`fetch`をラップするか、タグ付けをサポートするライブラリを使用します。Server Actionsの場合、`revalidateTag`は直接機能します。
-
-```tsx filename="app/actions.ts"
-// ... (previous actions)
-
-// Example of how you might tag a fetch request if you were fetching directly
-// async function getPostsFromAPI(): Promise<Post[]> {
-//   const res = await fetch('https://api.example.com/posts', { next: { tags: ['posts'] } });
-//   if (!res.ok) throw new Error('Failed to fetch posts');
-//   return res.json();
-// }
-
-// Our current `getPosts` is a direct function call, so `revalidateTag`
-// in `addPostAction` directly invalidates the tag, assuming Next.js
-// tracks this for Server Actions. For `fetch` calls, explicit tagging is needed.
-// For simplicity in this example, `revalidateTag('posts')` is called,
-// implying that any data fetching mechanism that Next.js tracks under 'posts'
-// will be invalidated. In a real app, ensure your data fetching is tagged.
-```
-
-私たちの`addPostAction`では、`revalidatePath('/posts')`と`revalidateTag('posts')`の両方を使用しています。これにより、堅牢な無効化戦略が提供されます。
-*   `revalidatePath('/posts')`は、特定の`/posts`ページが次のリクエストで再レンダリングされることを保証します。
-*   `revalidateTag('posts')`は、「投稿」としてタグ付けされたデータをフェッチする可能性のある他のページやコンポーネントを無効化します。
-
-クライアントサイドでは、TanStack Queryの`queryClient.invalidateQueries({ queryKey: ['posts'] })`により、`['posts']`のクライアントキャッシュがstaleとしてマークされ、リフェッチがトリガーされます。このリフェッチはNext.jsサーバーにヒットし、`revalidatePath`/`revalidateTag`により、新しいデータが提供されます。
-
-## 本番環境での落とし穴とトラブルシューティング
-
-1.  **Server Action後の古いデータ：**
-    *   **症状：** ユーザーがアクションを実行し、楽観的更新は機能するが、Server Action完了後にデータが元に戻るか、正しく更新されない。
-    *   **原因：** サーバーでの`revalidatePath`/`revalidateTag`の欠落または誤り、またはクライアントでの`queryClient.invalidateQueries`の欠落。
-    *   **修正：** Server Actionが影響を受けるページに対して明示的に`revalidatePath`を呼び出すか、関連するデータタグに対して`revalidateTag`を呼び出すことを確認してください。クライアントでは、常に`queryClient.invalidateQueries`の`onSettled`または`onSuccess`で`useMutation`を呼び出して、リフェッチを強制してください。
-
-2.  **ハイドレーションの不一致（`Warning: Prop `className` did not match. Server: "..." Client: "..."`）：**
-    *   **症状：** コンソールに`hydration`または`did not match`に関連するエラーが表示される。無限スクロールや動的コンテンツでよく発生する。
-    *   **原因：** サーバーでレンダリングされたHTMLが、ReactがクライアントでレンダリングするHTMLと異なる。これは、クライアントサイドのエフェクト（例：DOMを変更する`useEffect`、`Date.now()`、`Math.random()`）がハイドレーション前に実行される場合、または`useInfiniteQuery`がサーバーとクライアントで異なる量のデータをプリフェッチする場合に発生する可能性があります。
-    *   **修正：**
-        *   無限スクロールの場合、サーバーでは*最初の*ページのみをプリフェッチします。クライアントに後続のページをフェッチさせます。
-        *   不一致を引き起こす可能性のあるクライアント専用コンポーネントは、`<ClientOnly>`でラップするか、`ssr: false`で動的にインポートされていることを確認してください。
-        *   サーバーでレンダリングされるコンポーネントで、クライアントサイド固有のロジック（`Date.now()`など）を避けてください。
-
-3.  **初期ロード時の過剰フェッチ/不足フェッチ：**
-    *   **症状：** 利用可能であるべきデータに対してページがスピナーを表示してロードされるか、または過剰なデータをフェッチする。
-    *   **原因：** `prefetchQuery`または`HydrationBoundary`の設定が誤っている。
-    *   **修正：** `queryClient.prefetchQuery`が`dehydrate(queryClient)`の*前に*呼び出されていることを確認してください。`HydrationBoundary`がプリフェッチされたデータを消費するコンポーネントをラップしていることを確認してください。無限クエリの場合、最初のページのみをプリフェッチします。
-
-4.  **楽観的更新のロールバックの問題：**
-    *   **症状：** 楽観的更新が失敗するが、UIが元に戻らないか、誤って元に戻る。
-    *   **原因：** `onMutate`のスナップショット作成または`onError`のロールバックロジックが誤っている。
-    *   **修正：** `onMutate`が`previousPosts`を正しくキャプチャし、`onError`がこのスナップショットを使用して元の状態に`setQueryData`していることを再確認してください。競合状態を防ぐために`queryClient.cancelQueries`が呼び出されていることを確認してください。
-
-5.  **Server Actionのエラーが伝播しない：**
-    *   **症状：** Server Actionが失敗するが、`useMutation`の`onError`がトリガーされないか、エラーメッセージが一般的である。
-    *   **原因：** Server Actionが明示的に`Error`オブジェクトをスローしていないか、エラーがキャッチされて再スローされていない。
-    *   **修正：** Server Actionsが失敗時に`throw new Error('...')`していることを確認してください。Next.jsはその後、このエラーをクライアントサイドの`useMutation`の`onError`コールバックに正しく伝播します。
-
-
-## こちらもおすすめ
-
-- [React 19: サーバーアクションとオプティミスティックUI（ゼロラグ体験）](/ja/blog/react-19-server-actions-optimistic-updates)
-- [React 19 Actions実践ガイド: useActionState, useOptimistic & Server Actionの回復性](/ja/blog/react-19-actions-useoptimistic-useactionstate)
-- [Next.js14でのフォーム処理：Server Actions vs Client Components](/ja/blog/nextjs-forms-server-actions)
-- [Next.js14:サーバー・クライアント境界のデバッグ](/ja/blog/nextjs-debugging-server-client-boundary)
-
+1. **グローバル`QueryClient`によるユーザー間データ漏洩:** サーバー上でモジュール直下に`new QueryClient()`を置かないでください。必ず`isServer ? makeQueryClient() : browserSingleton`パターンを使います。
+2. **SSRハイドレーション直後の重複フェッチ:** `staleTime`が`0`のままだと、`HydrationBoundary`で新鮮なデータを渡した直後にクライアントがマウント時再取得してしまいます。最低30〜60秒の`staleTime`を設定してください。
+3. **`useQuery`からの`'use server'`アクション呼び出し:** Server Actionsは常に`POST`かつブラウザセッション単位で直列実行されるため並列読み取りを阻害します。読み取りは`GET` Route Handler、書き込みは`useMutation` + Server Actionへ分離します。
+4. **サーバー・クライアント片側のキャッシュ無効化漏れ:** Next.js側のキャッシュとTanStack Query側のキャッシュは別物です。Server Actionの`revalidateTag()`と`onSettled`の`queryClient.invalidateQueries()`をセットで呼び出してください。
 
 ## 知識を確認する（インタラクティブクイズ）
 
 <Quiz questions={
   [
     {
-      "question": "TanStack Query v5とServer Actionsを使用するNext.js 15アプリケーションで、ユーザーがデータミューテーションをトリガーするアクションを実行します。アプリケーションはoptimistic updatesを実装しています。データとUI更新のフローを最もよく説明し、回復力とデータの一貫性を保証するシーケンスは次のうちどれですか？",
+      "question": "Next.js 15 App Routerのチームが`app/providers.tsx`（`'use client'`）のモジュールトップレベルで`const queryClient = new QueryClient()`を定義しました。これが本番環境で重大なセキュリティ・正確性のバグになる理由はどれですか？",
       "options": [
-        "Client Component -> Server Action Call -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> TanStack Query `useMutation` -> Optimistic Update (Client Cache) -> Client Cache Invalidation/Refetch on success.",
-        "Client Component -> TanStack Query `useMutation` -> Optimistic Update (Client Cache) -> Server Action Call -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> TanStack Query `onSuccess`/`onError` (Client Cache Invalidation/Refetch or Rollback).",
-        "Client Component -> TanStack Query `useMutation` -> Server Action Call -> Optimistic Update (Client Cache) -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> Client Cache Invalidation/Refetch on success.",
-        "Client Component -> Optimistic Update (Client Cache) -> Server Action Call -> TanStack Query `useMutation` -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> Client Cache Invalidation/Refetch on success."
+        "Client Component内で`QueryClient`を定義するとTanStack Query v5が`useMutation`を無効化するため。",
+        "Client ComponentもSSR時にサーバーで実行されるため、モジュールレベルの`QueryClient`シングルトンが並行サーバーリクエスト間で共有され、ユーザーAのキャッシュデータがユーザーBのHTML応答へ漏洩する可能性があるため。",
+        "`cacheTime`を指定しないとNext.jsが`QueryClientProvider`をコンパイル拒否するため。",
+        "Server Actions内で`revalidateTag()`が動かなくなるため。"
       ],
       "correctAnswer": 1,
-      "explanation": "アーキテクチャ図に示されている正しいシーケンスは、Client ComponentがTanStack Queryの`useMutation`をトリガーすることから始まります。これにより、即座にUIフィードバックを提供するためにクライアントキャッシュでOptimistic Updateが実行されます。同時に、`useMutation`フックはServer Actionを呼び出し、サーバーサイドロジック、データベース更新、およびNext.jsのキャッシュ無効化（`revalidatePath`/`revalidateTag`）を処理します。最後に、Server Actionの応答に基づいて、TanStack Queryの`onSuccess`または`onError`コールバックがクライアントキャッシュの無効化/再フェッチまたはoptimistic updateのロールバックを管理し、データの一貫性を保証します。"
+      "explanation": "Next.js App RouterではClient ComponentもSSR中にサーバー上で事前レンダリングされます。モジュール直下の`QueryClient`はNode.jsメモリ上でリクエスト横断に共有されるため他ユーザーの非公開データが漏洩します。`isServer`が`true`なら必ずリクエストごとに新規生成してください。"
     },
     {
-      "question": "Next.js 15アプリケーションがTanStack Query v5とServer Actionsを使用しています。TanStack Queryによって管理されるデータの初期ページロード時にローディングスピナーが表示されるのを防ぐために、推奨されるアプローチは何ですか？",
+      "question": "TanStack Queryの`useQuery`読み取りには`GET` Route Handler（または`prefetchQuery`でのサーバーDAL直接呼び出し）を使い、Next.jsの`'use server'` Server Actionsは`useMutation`の書き込みに限定すべきなのはなぜですか？",
       "options": [
-        "`useEffect`と`useState`を使用してクライアントサイドのデータフェッチを実装し、コンポーネントマウント時にすぐにデータをフェッチする。",
-        "Page Routerコンポーネントで`getServerSideProps`を使用してデータをプリフェッチし、propsとしてクライアントコンポーネントに渡す。",
-        "サーバーでTanStack Queryキャッシュをdehydrateし、クライアントでrehydrateする。",
-        "Next.js 15のPartial Prerendering (PPR) を利用して、クライアントサイドのバンドルがロードされている間に初期データをストリームする。"
+        "Server ActionsはTanStack QueryへJSONオブジェクトを返せないため。",
+        "Server Actionsはクライアントセッションごとに直列実行される`POST`エンドポイントへコンパイルされHTTP `GET`キャッシュも効かないため読み取りウォーターフォールを起こすが、`GET` Route Handlersは並列実行と`Cache-Control`に対応しているから。",
+        "TanStack Query v5では`useMutation`が`GET`リクエストしか受け付けないため。",
+        "`HydrationBoundary`は`GET` Route Handlersと併用できないため。"
       ],
-      "correctAnswer": 2,
-      "explanation": "明確に次のように記載されています。「特に初期ページロード時にシームレスなユーザーエクスペリエンスを確保するために、サーバーでTanStack Queryキャッシュをdehydrateし、クライアントでrehydrateします。これにより、最初のレンダリング時にローディングスピナーが表示されるのを防ぎます。」他のオプションもデータをフェッチする可能性がありますが、サーバーサイドでのdehydrationとクライアントサイドでのrehydrationのみが、TanStack Queryが管理するデータの初期ローディング状態を回避するために、TanStack Queryキャッシュを事前に投入するという目標に直接対処します。"
+      "correctAnswer": 1,
+      "explanation": "Next.jsは`'use server'`のServer Action呼び出しをブラウザセッション単位で直列キュー処理し、キャッシュ不可の`POST`として送信します。`useQuery`や`useInfiniteQuery`に使うと読み取りが直列化するため、書き込み（`useMutation`）のみServer Actionを使い、読み取りはサーバーDALプリフェッチと`GET` Route Handlersを使います。"
     }
   ]
 } />
 
+## こちらもおすすめ
+
+- [Next.js 15におけるServer ActionsとRoute Handlers: 詳細なアーキテクチャ比較](/ja/blog/nextjs-15-server-actions-vs-route-handlers)
+- [Next.js 15のキャッシュコンポーネントとServer Actions：完全な本番環境アーキテクチャガイド](/ja/blog/nextjs-15-cache-components-server-actions-mastery)
+- [ReactのState管理2026: Reduxの先へ](/ja/blog/react-state-2026)
+- [React 19 Actions実践ガイド: useActionState, useOptimistic & Server Actionの回復性](/ja/blog/react-19-actions-useoptimistic-useactionstate)
 
 ## よくある質問
 
-1.  **`revalidatePath`と`revalidateTag`はいつ使い分けるべきですか？**
-    ミューテーションが主に単一の特定のページに表示されるデータに影響を与える場合は、`revalidatePath`を使用します。ミューテーションが複数のページやコンポーネントに表示される可能性のあるデータに影響を与える場合は、`revalidateTag`を使用し、より粒度の高い効率的な共有データの無効化を可能にします。最大限の堅牢性を得るために、例に示すように、該当する場合は両方を使用できます。
+### 1. TanStack Query v5で`cacheTime`が`gcTime`、ミューテーションの`isLoading`が`isPending`に変わった理由は？
+`cacheTime`は`staleTime`と混同されやすかったため、非アクティブキャッシュがGC回収されるまでの時間であることを示す`gcTime`へ改名されました。同様に`isPending`は`isFetching`と混同せずに実行中・初期未取得状態を表せます。
 
-2.  **Server ActionsとTanStack Queryで認証と認可をどのように処理しますか？**
-    Server Actionsはサーバーで実行されるため、サーバーサイドの認証コンテキスト（例：NextAuth.js、Clerk、またはカスタムセッション管理）に直接アクセスできます。Server Actions*内で*認可チェックを実行します。未承認の場合はエラーをスローします。TanStack Queryの`useMutation`は、`onError`でこのエラーをキャッチし、適切なUIフィードバックを表示できるようにします。データフェッチングの場合、`useQuery`もServer Actionsを呼び出すことができ、認証チェックを実行できます。
+### 2. Server Actionから認証エラーが返った場合の`useMutation`での扱いは？
+Server Action内で必ずDALによるセッション検証を行い、`Error`をスロー（または型付きエラーを返却）してください。TanStack Queryの`onError`が`context.previousPosts`で楽観的更新をロールバックし、インラインエラーを表示できます。
 
-3.  **初期ページロード時でも、すべてのデータフェッチングにTanStack Queryを使用できますか？**
-    はい、もちろんです。Next.jsのServer Componentsまたは`layout.tsx`/`page.tsx`ファイル内で`queryClient.prefetchQuery`を使用し、その後`HydrationBoundary`で状態をデハイドレートすることで、サーバーサイドとクライアントサイドの両方のレンダリングにTanStack Queryのキャッシングとデータ管理を活用でき、統一されたデータレイヤーを提供できます。
-
-4.  **Next.jsでTanStack Queryを使用する場合、`staleTime`と`gcTime`の役割は何ですか？**
-    `staleTime`は、データが「新鮮」であると見なされる期間を定義します。新鮮な間は、`useQuery`は再レンダリングやコンポーネントマウント時にリフェッチしません。staleになると、バックグラウンドでリフェッチします。`gcTime`（ガベージコレクション時間）は、非アクティブなクエリがガベージコレクションされるまでにキャッシュに残る期間を定義します。Next.jsアプリでは、`staleTime`はクライアントサイドナビゲーションでの不要なネットワークリクエストを減らすのに役立ち、`gcTime`はメモリ使用量を管理します。データの揮発性とアプリケーションのメモリ制約に基づいてこれらを調整してください。
-
-5.  **楽観的更新で複雑なフォームの状態をどのように管理しますか？**
-    複雑なフォームの場合、React Hook Formのようなフォームライブラリの使用を検討してください。送信時には、説明されているように`useMutation`を使用します。フォームライブラリが入力状態を管理し、`useMutation`が送信、楽観的更新、エラーロールバックを処理します。`useMutation`の`onSuccess`でフォームフィールドをクリアします。
+### 3. `providers.tsx`内にもう1つ`<HydrationBoundary state={dehydrate(queryClient)}>`を置く必要はありますか？
+不要です。`<HydrationBoundary state={dehydrate(queryClient)}>`は実際に`prefetchQuery`や`prefetchInfiniteQuery`を実行したServer Component内にだけ配置してください。空のクライアント側`queryClient`を`providers.tsx`でデハイドレートしても意味がありません。

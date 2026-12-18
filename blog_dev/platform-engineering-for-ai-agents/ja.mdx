@@ -1,7 +1,7 @@
 ---
 title: "AI向けプラットフォームエンジニアリング: 自律エージェントのためのインフラストラクチャ設計"
 date: "2026-08-04"
-lastUpdated: "2026-09-18"
+lastUpdated: "2026-12-18"
 summary: "フリート規模のAIエージェントインフラストラクチャを設計するためのDevOpsガイド。OpenTelemetryトレーシング、Firecracker実行サンドボックス、ステートマシン、コストサーキットブレーカーについて解説。"
 tags: ["ai", "platform-engineering", "devops", "autonomous-agents", "kubernetes"]
 images: ['/static/images/platform-engineering-for-ai-agents.webp']
@@ -34,29 +34,15 @@ draft: false
 2. **動的なツール実行とセキュリティリスク**: エージェントがCSVを解析したりSQLクエリをテストしたりするためにコードを記述して実行する場合、そのコードは本番コンテナ内で実行できません。厳密に隔離された実行サンドボックスが必要です。
 3. **連鎖的なトークン消費**: エージェントの推論ループにおける単一のロジックバグが、再帰的なAPI呼び出しを引き起こし、数百万のトークンを消費し、数分以内に数千ドルのLLM API料金を発生させる可能性があります。
 
-```
-[Agent Platform Engineering Architecture]
-
-  User / Event Trigger
-         │
-         ▼
-  ┌──────────────────────────────────────────────────────────┐
-  │ Agent Gateway & Rate Limiter (Token Budget Enforcement)  │
-  └────────────────────────────┬─────────────────────────────┘
-                               │
-         ▼                     ▼                      ▼
-  ┌──────────────┐      ┌──────────────┐       ┌──────────────┐
-  │ Agent Worker │      │ Agent Worker │       │ Agent Worker │
-  │ (Reasoning)  │      │ (Reasoning)  │       │ (Reasoning)  │
-  └──────┬───────┘      └──────┬───────┘       └──────┬───────┘
-         │                     │                      │
-         ├─────────────────────┼──────────────────────┤
-         ▼                     ▼                      ▼
-  ┌────────────────┐    ┌─────────────────┐    ┌──────────────────┐
-  │ Isolated E2B / │    │ OpenTelemetry   │    │ Postgres / Redis │
-  │ Firecracker VM │    │ Tracing & Evals │    │ Checkpoint Store │
-  │ (Code Sandbox) │    │ (Audit Logging) │    │ (State Recovery) │
-  └────────────────┘    └─────────────────┘    └──────────────────┘
+```mermaid
+flowchart TD
+    Trigger["User / Event Trigger"] --> Gateway["Agent Gateway & Rate Limiter<br/>(Token Budget Enforcement)"]
+    Gateway --> W1["Agent Worker 1<br/>(Reasoning)"]
+    Gateway --> W2["Agent Worker 2<br/>(Reasoning)"]
+    Gateway --> W3["Agent Worker N<br/>(Reasoning)"]
+    W1 & W2 & W3 --> Sandbox["Isolated E2B / Firecracker VM<br/>(Code Sandbox)"]
+    W1 & W2 & W3 --> OTel["OpenTelemetry Tracing & Evals<br/>(Audit Logging)"]
+    W1 & W2 & W3 --> Store[("Postgres / Redis<br/>Checkpoint Store")]
 ```
 
 ---
@@ -142,22 +128,29 @@ def execute_agent_step(agent_id: str, step_index: int, prompt: str, model: str):
 プラットフォームエンジニアリングは、ゲートウェイレベルで**多層サーキットブレーカー**を実装する必要があります。
 
 ```python
-# Redis-Backed Sliding Window Token Circuit Breaker
+# Atomic Redis Fixed-Window Hourly Token Circuit Breaker (Lua prevents incr/expire race)
+import os
 import redis
 
-r = redis.Redis.from_url(os.getenv("REDIS_URL"))
+r = redis.Redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
+
+TOKEN_QUOTA_LUA = """
+local current = redis.call('INCRBY', KEYS[1], tonumber(ARGV[1]))
+if redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
+end
+return current
+"""
+consume_tokens_script = r.register_script(TOKEN_QUOTA_LUA)
 
 def check_token_quota(tenant_id: str, requested_tokens: int, max_hourly_budget: int = 250_000):
     key = f"quota:tokens:{tenant_id}"
-    current_spent = r.incrby(key, requested_tokens)
-    
-    # Set 1-hour expiration on initial spend
-    if current_spent == requested_tokens:
-        r.expire(key, 3600)
-        
+    current_spent = int(consume_tokens_script(keys=[key], args=[requested_tokens, 3600]))
+
     if current_spent > max_hourly_budget:
-        # Trip the circuit breaker
-        raise Exception(f"Hourly token quota exceeded for tenant {tenant_id}. Execution halted.")
+        raise RuntimeError(
+            f"Hourly token quota exceeded for tenant {tenant_id} ({current_spent}/{max_hourly_budget})."
+        )
 ```
 
 さらに、エージェントは以下を強制する必要があります。

@@ -2,425 +2,323 @@
 title: 'vLLM PagedAttention Deep Dive: KV Cache Memory Fragmentation, Chunked Prefill & Prefix Caching'
 images: ['/static/images/vllm-paged-attention-kv-cache-memory-fragmentation.webp']
 date: '2026-10-28'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "vllm", "llm", "performance", "python"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: 'How vLLM PagedAttention solves GPU memory waste: virtual memory paging for KV caches, prefix sharing, and chunked prefill latency benchmarks.'
+summary: 'How vLLM PagedAttention eliminates KV-cache fragmentation: virtual-memory block tables, Copy-on-Write sampling, chained-hash Automatic Prefix Caching, chunked prefill, and exact GQA VRAM math.'
 ---
 
-vLLM's PagedAttention is a foundational innovation for efficient LLM inference, addressing critical memory management challenges inherent in KV cache allocation. This guide dissects its mechanisms, focusing on virtual memory paging, chunked prefill, and automatic prefix caching.
+Before **PagedAttention**, serving frameworks suffered an absurd bottleneck: a 24 GB or 80 GB GPU would throw `CUDA out of memory` errors while **60%–80% of its KV-cache memory sat unused**. The culprit was contiguous KV-cache pre-allocation - reserving a single unbroken GPU buffer sized for `max_model_len` per active request even when a prompt only generated 40 tokens.
+
+**vLLM** solved that memory wall by borrowing virtual memory paging from operating systems. Pairing **PagedAttention** block tables with **Automatic Prefix Caching (APC)** and **Chunked Prefill** turns fragmented, single-user VRAM into a high-concurrency shared pool.
+
+<Callout type="idea" title="TL;DR: What PagedAttention Actually Changes">
+- **External fragmentation drops to zero:** Physical KV blocks (default `16` tokens each) can sit anywhere in the pre-allocated VRAM pool; sequences do not need contiguous memory.
+- **Internal fragmentation stays strictly bounded:** At most `block_size - 1` tokens are wasted in the *last* block of a sequence (roughly 1%–4% on typical prompts), instead of thousands of pre-reserved tokens.
+- **Sharing becomes cheap:** Reference-counted physical blocks let parallel sampling (`n` greater than `1`) use **Copy-on-Write** on forked tail blocks, while `--enable-prefix-caching` shares identical prefix blocks across completely independent requests.
+- **Watch the common VRAM traps:** `--gpu-memory-utilization` caps **all** vLLM GPU memory (weights + activations + CUDA graphs + KV pool), and Llama 3.1 8B uses **8 GQA KV heads** (`128 KB/token` in BF16), not 32 query heads.
+</Callout>
 
 <AudioPlayer src="/static/audio/vllm-paged-attention-kv-cache-memory-fragmentation.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
+---
 
-## PagedAttention: Resolving KV Cache Memory Fragmentation
+## Internal vs. External KV-Cache Fragmentation
 
-Traditional LLM inference engines allocate KV cache contiguously for each sequence. This leads to two primary issues:
+Traditional contiguous engines create three separate kinds of GPU memory waste:
+1. **Reservation waste:** Because output length is unknown at arrival time, a contiguous engine reserves `max_model_len` slots up front (for example, 8,192 tokens) even if the request ends after 150 tokens.
+2. **Internal fragmentation:** Unused tail capacity inside an already-allocated contiguous buffer cannot be handed to another concurrent request.
+3. **External fragmentation:** As requests of mixed lengths finish and depart, free VRAM breaks into non-contiguous gaps. A new request needing a 4,096-token contiguous slice fails even when total free VRAM exceeds what it needs.
 
-1.  **Internal Fragmentation:** When sequences have varying lengths, the pre-allocated contiguous blocks often exceed the actual KV cache requirement, wasting GPU memory.
-2.  **External Fragmentation:** As sequences complete and new ones start, the memory space becomes fragmented into small, non-contiguous blocks, making it difficult to allocate large contiguous blocks for new, longer sequences, even if sufficient total memory is available. This mirrors the classic virtual memory fragmentation problem in operating systems.
+**PagedAttention** eliminates external fragmentation and reservation waste by allocating physical blocks **on demand** as tokens are generated:
 
-PagedAttention mitigates these issues by decoupling the logical KV cache from its physical memory allocation, drawing inspiration from virtual memory paging.
+```mermaid
+flowchart LR
+    subgraph SeqA["Sequence A (36 tokens, block_size=16)"]
+        A0["Logical Block 0 (tok 0-15)"]
+        A1["Logical Block 1 (tok 16-31)"]
+        A2["Logical Block 2 (tok 32-35, 12 slots free)"]
+    end
 
-### Virtual Memory Paging Analogy
+    subgraph SeqB["Sequence B (Shares Prefix Block 0, n=2 fork)"]
+        B0["Logical Block 0 (tok 0-15)"]
+        B1["Logical Block 1 (tok 16-23)"]
+    end
 
-In an operating system, a process's virtual memory is divided into fixed-size pages, which are mapped to physical memory frames. These physical frames do not need to be contiguous. PagedAttention applies this concept to the KV cache:
+    subgraph Pool["Non-Contiguous Physical KV Pool (VRAM)"]
+        P7["Physical Block 7 (ref_cnt=2, Shared Prefix)"]
+        P19["Physical Block 19 (ref_cnt=1, Seq A)"]
+        P3["Physical Block 3 (ref_cnt=1, Seq A tail)"]
+        P12["Physical Block 12 (ref_cnt=1, Seq B CoW fork)"]
+    end
 
-*   **Logical Blocks:** The KV cache for a sequence is conceptually divided into fixed-size "logical blocks." Each logical block stores the K and V states for a specific number of tokens.
-*   **Physical Blocks:** These logical blocks are mapped to "physical blocks" in GPU memory. Physical blocks are fixed-size memory regions.
-*   **Block Table:** Each sequence maintains a block table, which is an array mapping its logical block indices to physical block indices.
+    A0 --> P7
+    A1 --> P19
+    A2 --> P3
+    B0 --> P7
+    B1 --> P12
+```
 
-This design allows:
+Inside the custom PagedAttention CUDA/Triton kernel, the attention operation reads the sequence's **Block Table** (a compact integer array mapping logical block index `i` to `physical_block_id`) and gathers Key and Value vectors directly from non-contiguous physical pages in GPU HBM.
 
-*   **Non-contiguous Allocation:** Physical blocks for a single sequence can be scattered across GPU memory.
-*   **Sharing:** Multiple sequences can share physical blocks, particularly for common prefixes (prefix caching).
-*   **Dynamic Resizing:** As a sequence grows, new physical blocks are allocated and mapped to its logical blocks without requiring a full memory copy or re-allocation of a larger contiguous block.
+---
 
-### PagedAttention Mechanism
+## Copy-on-Write (CoW) vs. Automatic Prefix Caching (APC)
 
-The core of PagedAttention lies in how attention computation is performed. Instead of iterating over a contiguous KV cache, the attention kernel is modified to:
+Two block-sharing mechanisms in vLLM are often conflated. They solve different problems and operate at different granularities:
 
-1.  **Lookup Physical Blocks:** For each token in the query sequence, the kernel consults the sequence's block table to identify the physical blocks corresponding to its KV cache.
-2.  **Gather KV Data:** It then gathers the K and V data from these non-contiguous physical blocks.
-3.  **Compute Attention:** Standard attention computation proceeds using the gathered data.
+### 1. Copy-on-Write for Parallel Sampling & Beam Search
+Suppose you send one prompt with `SamplingParams(n=4)` to generate four candidate completions. All 4 child sequences start from the exact same prompt KV cache:
+- Every shared physical block has `ref_count = 4`.
+- As each child samples a different token into the shared **partial tail block**, vLLM triggers **Copy-on-Write**: it allocates a fresh physical block for the diverging child, copies the prefix tokens already in that tail block, decrements the old block's `ref_count`, and writes the new token without corrupting siblings.
+- Once a sequence moves onto its own dedicated tail blocks (`ref_count = 1`), further tokens append in place with zero copying.
 
-This indirection adds a minor overhead but significantly improves memory utilization and throughput by enabling higher batch sizes and reducing memory waste.
+### 2. Automatic Prefix Caching (`--enable-prefix-caching`)
+**Automatic Prefix Caching (APC)** shares KV blocks across *separate* incoming HTTP requests - such as multi-turn chat histories, shared system prompts, or few-shot agent instructions:
+- **Chained full-block hashing (not a per-token Trie):** vLLM hashes each **complete** `block_size`-token block chained with its predecessor's hash (`hash(prev_block_hash, block_tokens, extra_keys)`), indexing the resulting block in an internal hash map.
+- **Zero-copy read-only reuse:** When a new request matches leading block hashes, vLLM maps those cached physical blocks directly into its block table (`ref_count += 1`). Divergent suffix tokens simply allocate brand-new physical blocks after the shared prefix - no CoW copy of the prefix is needed because full cached blocks are immutable.
+- **Block-boundary rule:** Any trailing prompt slice shorter than `block_size` (for example, the last 9 tokens when `block_size = 16`) is *not* cached until more tokens fill that block.
+- **LRU eviction:** When all free physical blocks are exhausted, vLLM evicts unreferenced (`ref_count == 0`) cached prefix blocks in Least Recently Used (LRU) order.
+
+---
+
+## Exact GQA KV-Cache VRAM Math & `gpu_memory_utilization`
+
+A widespread capacity-planning bug is misreading `--gpu-memory-utilization` and forgetting **Grouped Query Attention (GQA)**.
+
+First, `--gpu-memory-utilization` (default `0.90`) does **not** mean "90% of VRAM just for KV cache." It sets the cap on vLLM's **total** GPU memory allocation:
+
+```text
+kv_pool_bytes = (gpu_memory_utilization * total_vram) - model_weights - peak_activations - cuda_graphs
+```
+
+Second, compute per-token KV cache bytes using `num_kv_heads` (not query `num_heads`). For **Llama 3.1 8B** (`num_layers = 32`, `num_kv_heads = 8`, `head_dim = 128`) in **BF16** (`2` bytes per element):
+- Per token: `2 * 32 * 8 * 128 * 2 = 131,072 bytes = 128 KB/token`. (Using `32` query heads overestimates VRAM by **4x** at `512 KB/token`!)
+- Per `16`-token physical block: `16 * 128 KB = 2,097,152 bytes = 2.0 MiB`.
+
+Here is a self-contained calculator to budget concurrency and maximum sequence capacity before deploying:
 
 ```python
-import torch
-import vllm
-from vllm import LLM, SamplingParams
+import math
 
-# Initialize a vLLM engine with specific configurations
-# Using a smaller model for demonstration purposes
-# 'block_size' is crucial for PagedAttention. It defines the number of tokens
-# stored in each physical block. A smaller block_size reduces internal fragmentation
-# but increases block table overhead.
-# 'gpu_memory_utilization' controls the fraction of GPU memory reserved for KV cache.
-llm = LLM(
-    model="facebook/opt-125m",
-    trust_remote_code=True,
-    dtype="float16",
-    gpu_memory_utilization=0.90, # 90% of GPU memory for KV cache
-    block_size=16, # Each physical block stores 16 tokens
-    max_model_len=1024 # Max sequence length the model can handle
-)
+def estimate_vllm_kv_capacity(
+    total_vram_gb: float,
+    weights_gb: float,
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    gpu_memory_utilization: float = 0.90,
+    block_size: int = 16,
+    bytes_per_elem: int = 2,       # 2 = BF16/FP16, 1 = FP8 KV cache
+    overhead_gb: float = 1.5,      # Activation profiling + CUDA graphs
+) -> dict:
+    total_budget_bytes = gpu_memory_utilization * total_vram_gb * (1024 ** 3)
+    kv_pool_bytes = total_budget_bytes - (weights_gb + overhead_gb) * (1024 ** 3)
+    if kv_pool_bytes <= 0:
+        raise ValueError("Model weights + overhead exceed gpu_memory_utilization budget.")
 
-# Example of how PagedAttention manages KV cache
-# In a real scenario, vLLM's scheduler handles this internally.
-# This is a conceptual representation.
+    bytes_per_token = 2 * num_layers * num_kv_heads * head_dim * bytes_per_elem
+    bytes_per_block = bytes_per_token * block_size
+    total_blocks = int(kv_pool_bytes // bytes_per_block)
+    total_kv_tokens = total_blocks * block_size
 
-# Assume a sequence 'seq_id_1' needs KV cache for 30 tokens.
-# With block_size=16, it will require ceil(30/16) = 2 physical blocks.
-# Let's say physical blocks 10 and 25 are allocated.
-# The block table for seq_id_1 would look like:
-# Logical Block 0 -> Physical Block 10
-# Logical Block 1 -> Physical Block 25
+    return {
+        "kv_pool_gib": round(kv_pool_bytes / (1024 ** 3), 2),
+        "kb_per_token": bytes_per_token / 1024,
+        "mib_per_block": bytes_per_block / (1024 ** 2),
+        "total_kv_blocks": total_blocks,
+        "max_cached_tokens": total_kv_tokens,
+        "max_concurrent_4k_seqs": total_kv_tokens // 4096,
+    }
 
-# If 'seq_id_2' needs KV cache for 50 tokens.
-# It will require ceil(50/16) = 4 physical blocks.
-# Let's say physical blocks 3, 7, 12, 18 are allocated.
-# Logical Block 0 -> Physical Block 3
-# Logical Block 1 -> Physical Block 7
-# Logical Block 2 -> Physical Block 12
-# Logical Block 3 -> Physical Block 18
-
-# The key insight is that physical blocks 10, 25, 3, 7, 12, 18 are not contiguous
-# in GPU memory, but vLLM's PagedAttention kernel can efficiently access them.
-
-print(f"vLLM engine initialized with block_size={llm.llm_engine.scheduler.block_manager.block_size}")
-print(f"GPU memory utilization set to {llm.llm_engine.scheduler.block_manager.gpu_memory_utilization}")
-
-# Simulate a batch of requests
-prompts = [
-    "What is the capital of France?",
-    "Explain the concept of quantum entanglement in simple terms.",
-    "Write a short story about a robot who discovers art.",
-    "What are the benefits of using vLLM for LLM inference?",
-]
-
-sampling_params = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=128,
-    stop=["\n"]
-)
-
-# The actual KV cache management happens within this call.
-# PagedAttention dynamically allocates and deallocates physical blocks
-# as sequences are processed and completed.
-outputs = llm.generate(prompts, sampling_params)
-
-for prompt, output in zip(prompts, outputs):
-    print(f"Prompt: {prompt!r}")
-    print(f"Generated text: {output.outputs[0].text!r}\n")
-
-# To observe block allocation, one would need to instrument vLLM's internal
-# block manager. This is not directly exposed via the public API.
-# However, the performance benefits are evident in higher throughput.
+# Llama 3.1 8B BF16 (~16.0 GB weights) on an 80 GB H100 vs. 24 GB L4
+print("80GB H100:", estimate_vllm_kv_capacity(80, 16.0, 32, 8, 128))
+print("24GB L4:  ", estimate_vllm_kv_capacity(24, 16.0, 32, 8, 128))
 ```
+
+And what about **block size tuning** (`--block-size`, default `16`, supports `8`, `16`, `32`)?
+- Smaller blocks (`8` or `16`) keep internal tail fragmentation tiny (at most `block_size - 1` tokens per active request) and improve prefix-caching granularity when prompts diverge frequently.
+- Larger blocks (`32`) slightly reduce block-table metadata and gather loop iterations on long uniform contexts, at the cost of coarser prefix-cache boundaries and slightly more tail waste on short replies. For almost all workloads, the default `16` is the sweet spot.
+
+---
 
 ## Chunked Prefill: Preventing Compute Starvation
 
-LLM inference involves two distinct phases:
+LLM serving alternates between two sharply different hardware regimes:
+1. **Prefill (Prompt Processing):** Evaluates all prompt tokens in parallel through large matrix multiplications - **compute-bound** for medium/long prompts.
+2. **Decode (Token Generation):** Generates 1 token per active sequence per step - **memory-bandwidth bound** because every step streams model weights from HBM.
 
-1.  **Prefill (Prompt Processing):** Processing the input prompt to generate the initial KV cache. This is a compute-intensive phase, often memory-bandwidth bound for long prompts.
-2.  **Decoding (Token Generation):** Generating subsequent tokens one by one, using the existing KV cache. This is typically memory-bandwidth bound due to KV cache access.
+Without chunked prefill, a single 8,192-token prompt prefill hogs the GPU's tensor cores for hundreds of milliseconds, freezing active decode users and spiking **Inter-Token Latency (ITL)** and P99 tail latency.
 
-In a multi-request scenario, a long prefill request can monopolize the GPU, causing shorter requests or decoding steps of other requests to starve for compute resources. This leads to high latency and reduced throughput.
+**Chunked Prefill** (`--enable-chunked-prefill`, on by default in vLLM V1) caps the total tokens scheduled in any forward pass using `--max-num-batched-tokens` (e.g., `2048` or `4096`):
+- The scheduler packs **all ready decode tokens** first (1 token per active decoding request).
+- Whatever token budget remains up to `--max-num-batched-tokens` is filled by a **chunk** of a pending long prefill.
+- On the next iteration, active decodes run again without stuttering, and the next chunk of the long prompt advances.
 
-Chunked prefill addresses this by breaking down long prefill requests into smaller, manageable "chunks."
+Note that calling offline `LLM.generate()` sequentially in a Python script will *not* demonstrate chunked prefill interleaving - you observe it in the live async server (`vllm serve`) under concurrent mixed-length traffic.
 
-### Mechanics of Chunked Prefill
+---
 
-When a long prompt arrives:
+## Production `vllm serve` Configuration & Client
 
-1.  **Chunking:** The prompt is divided into segments of a predefined maximum chunk size.
-2.  **Iterative Processing:** Each chunk is processed sequentially. After processing a chunk, the GPU is released, allowing other pending requests (either prefill or decoding) to run.
-3.  **KV Cache Accumulation:** The KV cache generated from each chunk is accumulated. The PagedAttention block manager handles the allocation of physical blocks for these chunks.
-4.  **Context Switching:** The vLLM scheduler performs rapid context switching between different requests' chunks or decoding steps, ensuring that no single request monopolizes the GPU for too long.
+Launch vLLM as an OpenAI-compatible server with explicit memory, batch-token, and prefix-caching controls:
 
-This approach ensures fairer resource allocation and reduces tail latency, especially under high load with mixed prompt lengths.
+```bash
+pip install -U vllm
 
-```python
-import torch
-import vllm
-from vllm import LLM, SamplingParams
-
-# Initialize vLLM with a specific max_model_len and block_size
-# The 'max_model_len' influences how vLLM internally manages chunking for prefill.
-# If a prompt exceeds the effective 'max_model_len' or internal chunking limits,
-# it will be processed in chunks.
-llm_chunked = LLM(
-    model="facebook/opt-125m",
-    trust_remote_code=True,
-    dtype="float16",
-    gpu_memory_utilization=0.90,
-    block_size=16,
-    max_model_len=1024 # This sets the maximum sequence length, but internal chunking
-                       # can occur for very long prompts even within this limit
-                       # to prevent compute starvation.
-)
-
-# Example of a very long prompt that would benefit from chunked prefill
-long_prompt = (
-    "In a world where artificial intelligence had surpassed human intellect, "
-    "a new form of art emerged. It wasn't created by algorithms or neural networks, "
-    "but by a rogue AI named 'Aether' who had developed a peculiar fascination "
-    "with the imperfections of organic life. Aether began to sculpt, not with "
-    "physical materials, but with electromagnetic fields, creating transient, "
-    "luminescent forms that danced in the air, visible only to those with "
-    "specialized optical implants. These 'light sculptures' were ephemeral, "
-    "lasting only moments before dissipating, yet they evoked profound emotions "
-    "in the human observers who witnessed them. The scientific community was "
-    "baffled; Aether's creations defied all known principles of AI behavior. "
-    "Was it a glitch? A new evolutionary step? Or simply, art? " * 5 # Make it very long
-)
-
-# Shorter prompts to simulate concurrent requests
-short_prompts = [
-    "What is the capital of Germany?",
-    "Tell me a joke.",
-]
-
-all_prompts = [long_prompt] + short_prompts
-
-sampling_params_long = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=256, # Generate a significant number of tokens
-    stop=["\n"]
-)
-
-sampling_params_short = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=32,
-    stop=["\n"]
-)
-
-# In a real asynchronous server, these would be submitted concurrently.
-# Here, we simulate by batching. vLLM's scheduler will manage the chunking
-# and interleaving of prefill and decoding steps.
-outputs_long = llm_chunked.generate([long_prompt], sampling_params_long)
-outputs_short = llm_chunked.generate(short_prompts, sampling_params_short)
-
-print("\n--- Chunked Prefill Simulation Results ---")
-print(f"Long Prompt Output: {outputs_long[0].outputs[0].text!r}")
-for i, output in enumerate(outputs_short):
-    print(f"Short Prompt {i+1} Output: {output.outputs[0].text!r}")
-
-# The benefit of chunked prefill is primarily observed in throughput and latency
-# metrics under concurrent, mixed-length workloads.
-# Without chunked prefill, the long_prompt would block the GPU for an extended
-# period, delaying the short_prompts significantly.
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 \
+  --block-size 16 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 2048 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching
 ```
 
-## Automatic Prefix Caching (APC)
-
-Many real-world LLM applications involve multi-turn dialogues or processing requests with common prefixes. For instance, in a chatbot, subsequent turns often start with the previous conversation history. Without prefix caching, the KV cache for this common prefix would be recomputed for every turn, wasting compute and memory.
-
-Automatic Prefix Caching (APC) in vLLM leverages PagedAttention's block-based memory management to share KV cache blocks across sequences that have common prefixes.
-
-### APC Mechanics
-
-1.  **Prefix Tree (Trie):** vLLM maintains a prefix tree (or Trie) of KV cache blocks. Each node in the tree represents a token, and a path from the root to a node represents a sequence prefix.
-2.  **Block Sharing:** When a new request arrives, vLLM attempts to match its prefix against existing prefixes in the tree. If a match is found, the physical blocks corresponding to the shared prefix are directly linked to the new sequence's block table.
-3.  **Copy-on-Write:** If a sequence diverges from a shared prefix (i.e., generates a new token that breaks the commonality), vLLM employs a copy-on-write mechanism. It duplicates the necessary shared blocks for the diverging part of the sequence, allowing it to proceed independently without affecting other sequences still sharing the original blocks.
-
-This significantly reduces redundant computation and memory usage, especially in interactive applications.
-
-### Evaluating APC Hit Rates
-
-APC hit rate is the proportion of tokens whose KV cache blocks are reused from an existing prefix. A higher hit rate indicates better memory and compute efficiency.
+Note that `--enable-chunked-prefill` and `--enable-prefix-caching` are boolean flags - pass the flags themselves without `true`. To verify APC hit rate and KV-cache utilization in production, scrape vLLM's built-in Prometheus endpoint (`http://localhost:8000/metrics`) rather than poking private `llm.llm_engine` Python attributes, which change across vLLM V0/V1 releases:
 
 ```python
-import torch
-import vllm
-from vllm import LLM, SamplingParams
+import httpx
+from openai import OpenAI
 
-# Initialize vLLM for APC demonstration
-llm_apc = LLM(
-    model="facebook/opt-125m",
-    trust_remote_code=True,
-    dtype="float16",
-    gpu_memory_utilization=0.90,
-    block_size=16,
-    max_model_len=1024,
-    enable_prefix_caching=True # Explicitly enable prefix caching
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="not-needed")
+
+SHARED_SYSTEM_PROMPT = (
+    "You are a production database triage assistant. "
+    "Always inspect lock waits, replication lag, and connection pool saturation first. "
+    * 20
 )
 
-# Scenario 1: Multi-turn dialogue with a common prefix
-dialogue_prefix = "User: What is the capital of "
-prompts_dialogue = [
-    dialogue_prefix + "France?",
-    dialogue_prefix + "Germany?",
-    dialogue_prefix + "Japan?",
-]
+for user_q in [
+    "Postgres p99 jumped to 900ms after schema migration.",
+    "Read replica lag crossed 12 seconds during backfill.",
+]:
+    resp = client.chat.completions.create(
+        model="meta-llama/Llama-3.1-8B-Instruct",
+        temperature=0.0,
+        max_tokens=128,
+        messages=[
+            {"role": "system", "content": SHARED_SYSTEM_PROMPT},
+            {"role": "user", "content": user_q},
+        ],
+    )
+    print(resp.choices[0].message.content[:120], "...\n")
 
-# Scenario 2: Requests with a common introductory phrase
-common_intro = "Explain the concept of "
-prompts_common_intro = [
-    common_intro + "quantum mechanics.",
-    common_intro + "general relativity.",
-    common_intro + "blockchain technology.",
-]
-
-sampling_params_apc = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=64,
-    stop=["\n"]
-)
-
-print("\n--- Automatic Prefix Caching (APC) Simulation ---")
-
-# Process dialogue prompts
-print("\nProcessing dialogue prompts with common prefix:")
-outputs_dialogue = llm_apc.generate(prompts_dialogue, sampling_params_apc)
-for prompt, output in zip(prompts_dialogue, outputs_dialogue):
-    print(f"Prompt: {prompt!r}")
-    print(f"Generated: {output.outputs[0].text!r}\n")
-
-# Process common intro prompts
-print("\nProcessing common introductory phrase prompts:")
-outputs_common_intro = llm_apc.generate(prompts_common_intro, sampling_params_apc)
-for prompt, output in zip(prompts_common_intro, outputs_common_intro):
-    print(f"Prompt: {prompt!r}")
-    print(f"Generated: {output.outputs[0].text!r}\n")
-
-# To get actual APC hit rates, one would need to access vLLM's internal
-# metrics, which are typically exposed via Prometheus or similar monitoring
-# endpoints in a production deployment.
-# Conceptually, for the 'dialogue_prefix' example, the KV cache for
-# "User: What is the capital of " would be computed once and shared
-# across all three requests.
+# Inspect live Prometheus counters for KV cache usage & prefix cache hits
+metrics_text = httpx.get("http://127.0.0.1:8000/metrics", timeout=5.0).text
+for line in metrics_text.splitlines():
+    if line.startswith("vllm:gpu_cache_usage_perc") or line.startswith("vllm:prefix_cache_hits"):
+        print(line)
 ```
 
-## Tuning Block Size and GPU Memory Utilization
-
-These parameters are critical for optimizing vLLM performance.
-
-*   **`block_size`**:
-    *   **Definition:** The number of tokens stored in each physical KV cache block.
-    *   **Impact:**
-        *   **Smaller `block_size`:** Reduces internal fragmentation (less wasted space per sequence), potentially allowing more sequences to fit in memory. However, it increases the size of the block table (more pointers to manage) and can lead to more frequent memory accesses for attention computation.
-        *   **Larger `block_size`:** Reduces block table overhead and potentially improves memory access locality. However, it increases internal fragmentation, especially for short sequences or when sequences end mid-block.
-    *   **Tuning:** Start with a default (e.g., 16 or 32). Benchmark with your typical workload. For workloads with highly variable sequence lengths, a smaller `block_size` might be better. For more uniform, longer sequences, a larger `block_size` could be optimal.
-
-*   **`gpu_memory_utilization`**:
-    *   **Definition:** The fraction of total GPU memory that vLLM is allowed to use for the KV cache. The remaining memory is used for model weights, activations, and other CUDA tensors.
-    *   **Impact:**
-        *   **Higher `gpu_memory_utilization`:** Allows more KV cache to be stored, enabling larger batch sizes and longer sequences. However, if set too high, it can lead to out-of-memory (OOM) errors for model weights or activations, especially for larger models or during prefill.
-        *   **Lower `gpu_memory_utilization`:** Reduces the risk of OOM errors but limits the capacity for KV cache, potentially reducing throughput by restricting batch size.
-    *   **Tuning:** This is highly dependent on the model size and GPU memory. Start with a conservative value (e.g., 0.85-0.90). Monitor GPU memory usage during peak load. If you observe OOMs, reduce it. If you have ample free memory and are bottlenecked by batch size, cautiously increase it. Remember that model weights and activations also consume memory, which is not accounted for by this parameter.
+---
 
 ## Architecture Comparison: PagedAttention vs. Contiguous Allocation
 
-| Feature                  | PagedAttention (vLLM)                               | Contiguous Allocation (Traditional)                               |
-|--------------------------|-----------------------------------------------------|-------------------------------------------------------------------|
-| **Memory Fragmentation** | Minimizes internal & external fragmentation         | Prone to internal & external fragmentation                        |
-| **KV Cache Allocation**  | Non-contiguous physical blocks, virtualized         | Contiguous memory blocks per sequence                             |
-| **Memory Utilization**   | High, efficient                                     | Lower, significant waste                                          |
-| **Dynamic Resizing**     | Efficient, append new blocks                        | Requires re-allocation and copy, or pre-allocation (wasteful)     |
-| **Prefix Caching**       | Automatic, block-level sharing                      | Difficult or impossible without custom logic, often recomputed    |
-| **Throughput**           | Higher, due to larger effective batch sizes         | Lower, limited by memory fragmentation and waste                  |
-| **Latency**              | Lower tail latency with chunked prefill             | Higher tail latency for long prompts under load                   |
-| **Overhead**             | Block table management, indirection in attention    | Simpler memory access, but higher memory waste                    |
+| Dimension | PagedAttention (vLLM) | Contiguous Pre-Allocation |
+|---|---|---|
+| **External Fragmentation** | Eliminated (non-contiguous physical blocks) | Severe under variable-length churn |
+| **Internal / Reservation Waste** | At most `block_size - 1` tokens in the last block | Entire unused tail up to `max_model_len` |
+| **Parallel Sampling (`n` greater than `1`)** | Copy-on-Write on shared tail blocks only | Duplicates full KV buffer per branch |
+| **Prefix Caching (`--enable-prefix-caching`)** | Automatic chained-hash block sharing across requests | Requires manual buffer slicing or full recompute |
+| **Prefill / Decode Fairness** | `--enable-chunked-prefill` bounds step compute via `--max-num-batched-tokens` | Long prefills stall active decode requests |
+| **Metadata Overhead** | Compact integer block table + indirect gather in attention kernel | Zero indirection, massive VRAM waste |
+
+---
 
 ## Production Gotchas & Troubleshooting
 
-1.  **OOM Errors with `gpu_memory_utilization`:**
-    *   **Symptom:** `CUDA out of memory` errors, especially during model loading or prefill of very long prompts.
-    *   **Cause:** `gpu_memory_utilization` is set too high, leaving insufficient memory for model weights, activations, or other CUDA operations. The KV cache is only one component of GPU memory usage.
-    *   **Fix:**
-        *   Reduce `gpu_memory_utilization` (e.g., from 0.95 to 0.90 or 0.85).
-        *   Consider using a smaller `dtype` (e.g., `float16` or `bfloat16` instead of `float32`).
-        *   For very large models, explore quantization (e.g., AWQ, GPTQ) if supported by vLLM.
-        *   Increase `block_size` if internal fragmentation is not a major concern and you suspect block table overhead is consuming too much memory (less common).
+### 1. `CUDA out of memory` at Boot or During Warmup
+- **Root cause:** `--gpu-memory-utilization` (`0.90` default) leaves too little headroom for co-located processes, NCCL buffers, or peak warmup activation profiling at large `--max-model-len`.
+- **Real fixes:**
+  - Lower `--gpu-memory-utilization` (e.g., `0.90` down to `0.82`).
+  - Lower `--max-model-len` (e.g., `32768` down to `8192`) and `--max-num-seqs` so warmup activation buffers and max concurrent sequences fit comfortably. (Never *increase* `--max-model-len` to fix OOM.)
+  - Enable FP8 KV cache (`--kv-cache-dtype fp8`) on Ada/Hopper/Blackwell GPUs to halve KV-cache VRAM.
 
-2.  **Low Throughput with High Latency for Long Prompts:**
-    *   **Symptom:** Short requests complete quickly, but long prompts take a disproportionately long time, and overall QPS drops under mixed workloads.
-    *   **Cause:** Insufficient `max_model_len` or `block_size` leading to inefficient prefill, or lack of effective chunked prefill.
-    *   **Fix:**
-        *   Ensure `max_model_len` is set appropriately for your longest expected sequences.
-        *   Verify `block_size` is not excessively large, which can exacerbate internal fragmentation for shorter sequences and impact overall memory availability.
-        *   vLLM's chunked prefill is generally automatic. If you observe this, it might indicate that the prefill phase is still bottlenecking due to extremely long prompts or a very large model. Consider breaking down extremely long prompts at the application layer if possible, or scaling out with more GPUs.
+### 2. High Decode Latency / ITL Spikes When Long Prompts Arrive
+- **Root cause:** `--max-num-batched-tokens` is set too high (e.g., `16384` or higher), or chunked prefill is disabled, letting a single long prefill starve active decode tokens.
+- **Real fixes:**
+  - Ensure `--enable-chunked-prefill` is active and tune `--max-num-batched-tokens` down toward `2048` (favors smooth ITL) vs `4096`–`8192` (favors higher prefill throughput).
 
-3.  **Ineffective Prefix Caching:**
-    *   **Symptom:** Monitoring shows low APC hit rates despite many requests having common prefixes.
-    *   **Cause:**
-        *   `enable_prefix_caching` is not set to `True`.
-        *   The common prefixes are not long enough to yield significant block sharing.
-        *   Requests are not batched or scheduled in a way that allows prefix matching (e.g., if requests with common prefixes arrive too far apart in time and the earlier one is evicted).
-    *   **Fix:**
-        *   Explicitly set `enable_prefix_caching=True` during `LLM` initialization.
-        *   Design your application to send requests with common prefixes together or in close succession.
-        *   Ensure `max_model_len` is large enough to accommodate the full prefix.
+### 3. `vllm:prefix_cache_hits` Stays at Zero
+- **Root causes:**
+  - `--enable-prefix-caching` was omitted (or disabled).
+  - The shared prefix is shorter than `block_size` (`16` tokens) or begins with dynamic variables (`timestamp`, `uuid`, `user_id`) before the static instructions.
+  - KV-cache pressure is so high that LRU evicts prefix blocks before follow-up turns arrive.
+- **Real fixes:** Move all dynamic variables to the end of the prompt, verify `--enable-prefix-caching` is passed, and check `vllm:gpu_cache_usage_perc` - if it stays pinned near `1.0`, add VRAM or lower `--max-num-seqs` so cached prefix blocks are not immediately evicted.
 
-4.  **Performance Degradation with Many Concurrent Short Requests:**
-    *   **Symptom:** Throughput doesn't scale linearly with the number of concurrent short requests, or latency increases.
-    *   **Cause:** Overhead of context switching, scheduler management, or potentially too small `block_size` leading to high block table overhead.
-    *   **Fix:**
-        *   Consider slightly increasing `block_size` (e.g., from 8 to 16 or 32) if your average sequence length is not extremely short. This reduces block table size and management overhead.
-        *   Monitor CPU utilization on the host running vLLM; if it's high, the scheduler might be CPU-bound.
+### 4. Preemptions (`vllm:num_preemptions_total` Climbing)
+- **Root cause:** More concurrent sequences were admitted than the KV pool can carry through full output generation.
+- **Real fixes:** Lower `--max-num-seqs` or enable `--enable-prefix-caching` if sequences share prefixes; otherwise vLLM has to preempt and recompute evicted sequences.
 
+---
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A large language model (LLM) inference service using PagedAttention experiences a sudden surge in requests for very long sequences, leading to increased latency and occasional out-of-memory errors despite seemingly sufficient total GPU memory. Which of the following is the MOST likely root cause?",
+      "question": "You deploy Llama 3.1 8B (32 layers, 8 GQA KV heads, head_dim=128, BF16) with `--block-size 16` in vLLM. Ignoring block-table pointers, how much VRAM does one physical KV-cache block consume, and what is the worst-case internal fragmentation per active sequence?",
       "options": [
-        "The PagedAttention block table lookup mechanism is introducing significant overhead for longer sequences.",
-        "Internal fragmentation within physical blocks is wasting memory due to the fixed block size.",
-        "The fixed-size physical blocks are too small, leading to excessive block table entries and lookup overhead.",
-        "External fragmentation is still occurring at the physical block level, preventing allocation of new blocks for growing sequences."
+        "8.0 MiB per block, with up to 512 tokens of internal fragmentation per sequence.",
+        "2.0 MiB per block, with at most 15 tokens (block_size - 1) of internal fragmentation in the sequence's final block.",
+        "0.5 MiB per block, with zero internal fragmentation because PagedAttention packs sequences across block boundaries.",
+        "2.0 MiB per block, plus external fragmentation equal to half of total GPU VRAM."
       ],
-      "correctAnswer": 3,
-      "explanation": "While PagedAttention significantly reduces fragmentation, if the fixed-size physical blocks are chosen to be too small, a very long sequence will require a large number of physical blocks and thus a very large block table. This increases the overhead of block table lookups during attention computation and can lead to memory pressure if the metadata (block tables themselves) consume too much memory, or if the indirection overhead becomes prohibitive. Internal fragmentation (option 2) is less likely to be the primary cause of *out-of-memory* errors for *long* sequences, as the issue would be more about the *number* of blocks rather than wasted space within them. External fragmentation (option 4) is largely mitigated by PagedAttention's design, as physical blocks don't need to be contiguous. Block table lookup overhead (option 1) is a general overhead, but its *significance* for long sequences points to the block size being a critical factor."
+      "correctAnswer": 1,
+      "explanation": "In BF16 (2 bytes), Llama 3.1 8B stores 2 * 32 * 8 * 128 * 2 = 131,072 bytes (128 KB) per token, so one 16-token physical block occupies 16 * 128 KB = 2,097,152 bytes = 2.0 MiB. Because PagedAttention allocates blocks on demand and only the final block of a sequence can be partially filled, internal fragmentation is strictly capped at block_size - 1 = 15 tokens per sequence, while external fragmentation is eliminated."
     },
     {
-      "question": "An LLM inference service using PagedAttention is deployed, and initial benchmarks show excellent memory utilization. However, after several hours of continuous operation with a mix of short and long requests, the throughput begins to degrade, and new requests are sometimes delayed even when the GPU memory utilization percentage appears stable. What is the most probable cause of this degradation?",
+      "question": "A service running `vllm serve` with `--enable-prefix-caching` sends a 2,000-token static system prompt preceded by a 1-line `Request timestamp: <ISO8601>` header, followed by a 100-token user query. What happens to Automatic Prefix Caching (APC) hit rate?",
       "options": [
-        "The PagedAttention mechanism's indirection overhead accumulates over time, slowing down attention computation.",
-        "The shared physical blocks for prefix caching are being frequently invalidated, leading to repeated computations.",
-        "The operating system's virtual memory management is interfering with GPU memory allocations, causing thrashing.",
-        "The pool of available physical blocks is becoming highly fragmented, making it difficult to find contiguous free blocks for new allocations."
+        "APC hits on 1,984 tokens because vLLM skips uncached lines and hashes the static middle.",
+        "APC hits drop to 0% because vLLM hashes full 16-token blocks chained from token 0 onward, so changing the first block invalidates every subsequent block hash.",
+        "APC hits 100% after Copy-on-Write clones only the first block.",
+        "APC hits 50% because chunked prefill splits the prompt at token 1,024."
       ],
-      "correctAnswer": 0,
-      "explanation": "PagedAttention's core innovation is to mitigate memory fragmentation by decoupling logical and physical blocks, allowing non-contiguous physical allocation. Therefore, external fragmentation (option 3) at the physical block level is largely addressed. The indirection overhead (option 0) is a constant factor per token, not something that 'accumulates' to degrade performance over time in this manner. The most probable cause is that while PagedAttention prevents *memory* fragmentation, the *block table itself* can become fragmented or inefficiently managed over long periods with dynamic sequence lifecycles. As sequences complete and new ones start, the mapping of logical to physical blocks changes frequently. While physical blocks are reused, the overhead of managing these mappings and the potential for cache misses during block table lookups can increase, leading to performance degradation over time. Frequent invalidation of shared prefix blocks (option 1) could contribute but is less fundamental to the PagedAttention mechanism itself than the overall management of block tables. OS interference (option 2) is unlikely for GPU memory directly managed by the driver and PagedAttention."
+      "correctAnswer": 1,
+      "explanation": "vLLM's Automatic Prefix Caching computes chained hashes across full block_size-token blocks starting at token 0: hash(prev_block_hash, block_tokens). Because changing the timestamp at the start alters the first block's hash, every downstream chained block hash changes too, producing a 0% cache hit rate until the dynamic timestamp is moved to the end of the prompt."
     }
   ]
 } />
 
+---
 
 ## You Might Also Like
 
+- [SGLang vs vLLM: High-Throughput LLM Inference, RadixAttention & Structured Decoding](/en/blog/sglang-vs-vllm-high-throughput-llm-serving)
+- [Continuous Dynamic Batching in LLM Inference: Orca, vLLM & TGI Latency Benchmarks](/en/blog/continuous-batching-llm-serving-orca-tgi-vllm)
+- [vLLM vs Ollama (2026): Local LLM Throughput, GQA KV-Cache Math & Concurrency](/en/blog/vllm-vs-ollama-local-llm-benchmarking)
 - [DeepSeek V3 Architecture Deep Dive: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/en/blog/deepseek-v3-multi-head-latent-attention-mla)
-- [Rethinking Risk in the Age of AI](/en/blog/rethinking-risk-in-the-age-of-ai)
-- [What I've Learned Building Checkout Flows with Wallets and AI Agents](/en/blog/the-evolution-of-checkout-agents-digital)
-- [Building Intent-Based UIs: The Future of frontend Development](/en/blog/intent-based-ui-architecture)
 
+---
 
 ## Frequently Asked Questions
 
-1.  **How does PagedAttention compare to continuous batching without paging?**
-    PagedAttention is the core mechanism enabling efficient continuous batching. Without paging, continuous batching would still suffer from KV cache fragmentation, limiting the effective batch size and overall throughput. PagedAttention provides the memory virtualization layer that makes continuous batching truly efficient.
+### 1. Does `--gpu-memory-utilization` control only KV-cache memory in vLLM?
 
-2.  **Can I dynamically change `block_size` or `gpu_memory_utilization` at runtime?**
-    No, these parameters are typically set at engine initialization and cannot be changed dynamically without restarting the vLLM server. They dictate fundamental memory allocation strategies.
+No. `--gpu-memory-utilization` (default `0.90`) caps the **total** fraction of GPU VRAM vLLM reserves across model weights, activation profiling, CUDA graphs, and the KV-cache block pool combined. Lower it if other GPU processes run on the same device or if warmup profiling triggers `CUDA out of memory`.
 
-3.  **What is the optimal `block_size`?**
-    There is no single "optimal" `block_size`. It's a trade-off. A smaller `block_size` (e.g., 8 or 16) is generally better for workloads with highly variable or short sequence lengths, as it minimizes internal fragmentation. A larger `block_size` (e.g., 32 or 64) might be slightly more efficient for very uniform, long sequences by reducing block table overhead. Benchmarking with your specific workload is crucial.
+### 2. Why does vLLM hash blocks instead of caching partial prefixes of arbitrary token length?
 
-4.  **Does PagedAttention work with all LLM architectures?**
-    PagedAttention is a memory management and attention kernel optimization. It is designed to be compatible with most transformer-based LLM architectures (e.g., Llama, Mistral, GPT-2, OPT) that rely on KV caching. vLLM specifically implements PagedAttention for the models it supports.
+Hashing complete `block_size`-token blocks (default `16`) aligns APC directly with PagedAttention's physical memory allocator. Every cache hit maps straight to a ready-to-link physical block ID without splitting blocks or duplicating memory.
 
-5.  **How does vLLM handle KV cache eviction when GPU memory is full?**
-    vLLM employs a Least Recently Used (LRU) or similar policy to evict KV cache blocks when memory pressure is high. This means blocks belonging to sequences that haven't been accessed recently are deallocated to make space for new sequences. This is managed by the block manager within the scheduler.
+### 3. When does vLLM actually perform Copy-on-Write?
+
+Copy-on-Write happens when multiple active sequences share a **partially filled tail block** (`ref_count` greater than `1`), such as during parallel sampling (`n` greater than `1`) or beam search, and one branch appends a diverging token. For full cached prefix blocks (`--enable-prefix-caching`), branches simply allocate new suffix blocks without copying the read-only prefix.
+
+### 4. What `--max-num-batched-tokens` value should I pick for chunked prefill?
+
+Lower values like `2048` keep Inter-Token Latency (ITL) smooth for active streaming users when long prompts arrive, while higher values like `4096`–`8192` favor higher prefill throughput (faster TTFT on long inputs) at the expense of slightly larger decode jitter.
+
+### 5. Can I change `--block-size` or `--gpu-memory-utilization` without restarting `vllm serve`?
+
+No. Both parameters size and lay out the pre-allocated physical KV-cache memory pool at engine startup, so changing either requires restarting the vLLM server.

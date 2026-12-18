@@ -2,850 +2,412 @@
 title: "TypeScriptでカスタムMCPサーバーを構築する：完全なアーキテクチャとデプロイメントガイド"
 images: ['/static/images/mcp-server-development-typescript-guide.webp']
 date: '2026-09-30'
-lastUpdated: '2026-09-30'
+lastUpdated: '2026-12-18'
 tags: ["ai", "mcp", "typescript", "architecture"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Intermediate"
 programmingLanguage: "TypeScript"
-summary: "TypeScriptでカスタムMCPサーバーを構築するための、本番環境レベルのアーキテクチャとコード例を含む完全なアーキテクチャとデプロイメントガイドです。"
+summary: "公式@modelcontextprotocol/sdkのMcpServer、Zod検証、stdio＆Streamable HTTPトランスポート、マルチステージDockerによる本番TypeScript MCPサーバー構築ガイド。"
 ---
 
-Model Context Protocol (MCP) は、AI モデルが外部ツール、リソース、およびコンテキストプロバイダーと対話するための標準化されたインターフェースを定義します。このガイドでは、TypeScript と公式の `@modelcontextprotocol/sdk` を使用してカスタム MCP サーバーを構築する方法を詳しく説明し、堅牢なアーキテクチャ、スキーマ検証、トランスポートメカニズム、およびクラウドデプロイメントに焦点を当てます。
+**Model Context Protocol（MCP）** は、Claude Code・Claude Desktop・Cursor・独自エージェントに単一の JSON-RPC 2.0 契約でツール・リソース・プロンプトを提供する標準仕様です。TypeScript での実装自体は手軽ですが、本番化では「`console.log()` 1行で `stdio` が壊れる」「`Dockerfile` で `--omit=dev` を先に実行して `tsc` が落ちる」「旧 SSE がロードバランサ配下でセッション消失する」といった落とし穴が頻発します。
+
+本ガイドでは公式 `@modelcontextprotocol/sdk` の **`McpServer`**・**Zod** 検証・**stdio** と **Streamable HTTP**（`/mcp`）の両対応・Google Cloud Run 向けマルチステージ **Docker**・実 JSON-RPC 2.0 による `curl` 検証まで完全に動作する構成で解説します。
 
 <AudioPlayer src="/static/audio/mcp-server-development-typescript-guide-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
-
 <InteractiveToolCard tool="mcp" />
 
-## コア MCP サーバーアーキテクチャ
+---
 
-MCP サーバーは基本的に受信 `MCPRequest` オブジェクトを処理し、`MCPResponse` オブジェクトを生成します。サーバーの責任には以下が含まれます。
+## 1. アーキテクチャとプロジェクト構成
 
-1.  **トランスポート層**: 通信の処理（例: HTTP、stdio）。
-2.  **リクエストの逆直列化と検証**: 定義されたスキーマに対して `MCPRequest` ペイロードを解析および検証します。
-3.  **ツール/リソースのオーケストレーション**: 要求されたツールを実行したり、指定されたリソースを取得したりします。
-4.  **レスポンスの直列化**: `MCPResponse` オブジェクトのフォーマット。
+```mermaid
+flowchart LR
+    Local["ローカル MCP クライアント<br/>(Claude Code / Desktop)"] -->|"stdin/stdout 上の JSON-RPC 2.0"| Stdio["StdioServerTransport"]
+    Remote["リモート MCP クライアント<br/>(IDE / Cloud Agent)"] -->|"POST /mcp (Streamable HTTP)<br/>Bearer 認証 + Origin 検証"| HTTP["StreamableHTTPServerTransport<br/>(Cloud Run 上の Express)"]
+    Stdio --> Core["createMcpServer()<br/>(McpServer + Zod Schemas)"]
+    HTTP --> Core
+    Core --> Tools["Tools (search_docs)"]
+    Core --> Resources["Resources (docs://adr)"]
+    Core --> Prompts["Prompts (security-review)"]
+```
 
-Zod をスキーマ検証に、Google Cloud Run をデプロイに活用し、stdio と Server-Sent Events (SSE) の両方のトランスポートをサポートするサーバーを実装します。
-
-### プロジェクトのセットアップ
-
-新しい TypeScript プロジェクトを初期化します。
+ESM ベースの TypeScript プロジェクトを初期化します（`NodeNext` 解決には `package.json` の `"type": "module"` が必須です）。
 
 ```bash
-mkdir mcp-server-ts
-cd mcp-server-ts
+mkdir mcp-server-ts && cd mcp-server-ts
 npm init -y
-npm install typescript @types/node ts-node zod @modelcontextprotocol/sdk express @types/express @modelcontextprotocol/zod
-npm install --save-dev @types/ws ws
-npx tsc --init
+npm pkg set type="module" scripts.build="tsc" scripts.start="node dist/index.js"
+npm install @modelcontextprotocol/sdk express zod
+npm install -D typescript @types/node @types/express tsx
 ```
 
-厳密性と ESNext モジュール用に `tsconfig.json` を設定します。
+`tsconfig.json`：
 
 ```json
-// tsconfig.json
 {
   "compilerOptions": {
-    "target": "es2021",
-    "module": "commonjs",
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "rootDir": "./src",
     "outDir": "./dist",
-    "esModuleInterop": true,
-    "forceConsistentCasingInFileNames": true,
     "strict": true,
+    "esModuleInterop": true,
     "skipLibCheck": true,
-    "resolveJsonModule": true
+    "forceConsistentCasingInFileNames": true
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "dist"]
 }
 ```
 
-### Zod を使用したスキーマ定義と検証
+---
 
-`@modelcontextprotocol/zod` パッケージは、MCP 型の Zod スキーマを提供し、厳密な型安全性と検証を保証します。
+## 2. `McpServer` によるツール・リソース・プロンプト実装
+
+高レベル API の `McpServer` を使えば、`server.tool(...)` に Zod フィールド定義を渡すだけで `tools/list` 用 JSON Schema 生成と `tools/call` 入力検証を自動化できます。
+
+**厳守事項:** `stdio` モードでは `process.stdout` が JSON-RPC フレーム専用となるため、`console.log()` は絶対に使わず **`console.error()`**（`stderr`）へログを出してください。
 
 ```typescript
-// src/schemas.ts
-import {
-  MCPRequestSchema,
-  MCPResponseSchema,
-  ToolDefinitionSchema,
-  ResourceDefinitionSchema,
-  PromptTemplateDefinitionSchema,
-  ToolCallSchema,
-  ToolResultSchema,
-  ResourceFetchSchema,
-  ResourceDataSchema,
-  PromptTemplateRenderSchema,
-  PromptTemplateOutputSchema,
-} from '@modelcontextprotocol/zod';
-
-// Export all necessary schemas for use throughout the server
-export {
-  MCPRequestSchema,
-  MCPResponseSchema,
-  ToolDefinitionSchema,
-  ResourceDefinitionSchema,
-  PromptTemplateDefinitionSchema,
-  ToolCallSchema,
-  ToolResultSchema,
-  ResourceFetchSchema,
-  ResourceDataSchema,
-  PromptTemplateRenderSchema,
-  PromptTemplateOutputSchema,
-};
-
-// Define custom tool/resource schemas if needed, extending base MCP types
-// Example: A custom tool that takes a 'query' string
+// src/server.ts
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 
-export const SearchToolInputSchema = z.object({
-  query: z.string().describe("The search query to execute."),
-});
+const KNOWLEDGE_BASE = [
+  {
+    id: 'adr-001',
+    title: 'PostgreSQL Connection Pooling with PgBouncer',
+    body: 'Use transaction pooling with prepare_threshold=0 in psycopg3 clients.',
+  },
+  {
+    id: 'adr-002',
+    title: 'Remote MCP Authentication Policy',
+    body: 'All remote /mcp endpoints require Bearer JWT verification and Origin checks.',
+  },
+];
 
-export const SearchToolOutputSchema = z.object({
-  results: z.array(z.string()).describe("A list of search results."),
-});
+export function createMcpServer(): McpServer {
+  const server = new McpServer({
+    name: 'engineering-kb-mcp',
+    version: '1.0.0',
+  });
 
-export const SearchToolDefinition = ToolDefinitionSchema.extend({
-  name: z.literal("search"),
-  description: z.literal("A tool for performing web searches."),
-  input_schema: SearchToolInputSchema,
-  output_schema: SearchToolOutputSchema,
-});
+  server.tool(
+    'search_docs',
+    'Search internal engineering architecture decision records (ADRs) by keyword.',
+    {
+      query: z.string().min(2).max(200).describe('Keyword or phrase to search for'),
+      limit: z.number().int().min(1).max(10).default(5).describe('Maximum results to return'),
+    },
+    async ({ query, limit }) => {
+      console.error(`[mcp] search_docs query="${query}" limit=${limit}`);
+      const q = query.toLowerCase();
+      const matches = KNOWLEDGE_BASE.filter(
+        (doc) => doc.title.toLowerCase().includes(q) || doc.body.toLowerCase().includes(q)
+      ).slice(0, limit);
 
-export type SearchToolInput = z.infer<typeof SearchToolInputSchema>;
-export type SearchToolOutput = z.infer<typeof SearchToolOutputSchema>;
-```
-
-### ツール、リソース、プロンプトテンプレートの実装
-
-MCP サーバーは、`tools`、`resources`、および `prompt_templates` を介して機能を提供します。
-
-```typescript
-// src/handlers.ts
-import {
-  MCPRequest,
-  MCPResponse,
-  ToolCall,
-  ResourceFetch,
-  PromptTemplateRender,
-  ToolDefinition,
-  ResourceDefinition,
-  PromptTemplateDefinition,
-} from '@modelcontextprotocol/sdk';
-import {
-  SearchToolInput,
-  SearchToolOutput,
-  SearchToolDefinition,
-} from './schemas';
-
-// --- Tool Implementations ---
-async function executeSearchTool(input: SearchToolInput): Promise<SearchToolOutput> {
-  console.log(`Executing search for: ${input.query}`);
-  // Simulate an external API call
-  await new Promise(resolve => setTimeout(resolve, 500));
-  const results = [
-    `Result 1 for "${input.query}"`,
-    `Result 2 for "${input.query}"`,
-  ];
-  return { results };
-}
-
-// Map tool names to their execution functions
-const toolExecutors: Record<string, (input: any) => Promise<any>> = {
-  'search': executeSearchTool,
-};
-
-// --- Resource Implementations ---
-async function fetchDocumentationResource(id: string): Promise<string> {
-  console.log(`Fetching documentation for ID: ${id}`);
-  // Simulate fetching from a database or file system
-  await new Promise(resolve => setTimeout(resolve, 300));
-  switch (id) {
-    case 'mcp-overview':
-      return "The Model Context Protocol (MCP) standardizes AI model interaction with external systems.";
-    case 'sdk-usage':
-      return "The @modelcontextprotocol/sdk provides utilities for building MCP clients and servers.";
-    default:
-      throw new Error(`Resource with ID '${id}' not found.`);
-  }
-}
-
-// Map resource names to their fetch functions
-const resourceFetchers: Record<string, (id: string) => Promise<any>> = {
-  'documentation': fetchDocumentationResource,
-};
-
-// --- Prompt Template Implementations ---
-async function renderSummaryTemplate(variables: Record<string, any>): Promise<string> {
-  console.log(`Rendering summary template with variables: ${JSON.stringify(variables)}`);
-  const { document, length } = variables;
-  if (!document) throw new Error("Missing 'document' variable for summary template.");
-  // Simulate a complex templating engine
-  await new Promise(resolve => setTimeout(resolve, 100));
-  return `Here is a ${length || 'brief'} summary of the document: "${document.substring(0, 50)}..."`;
-}
-
-// Map prompt template names to their render functions
-const promptTemplateRenderers: Record<string, (variables: Record<string, any>) => Promise<string>> = {
-  'summary': renderSummaryTemplate,
-};
-
-// --- MCP Request Handler ---
-export async function handleMCPRequest(request: MCPRequest): Promise<MCPResponse> {
-  const response: MCPResponse = {
-    request_id: request.request_id,
-    tool_results: [],
-    resource_data: [],
-    prompt_template_outputs: [],
-    error: undefined,
-  };
-
-  try {
-    // Handle tool calls
-    if (request.tool_calls) {
-      for (const call of request.tool_calls) {
-        const executor = toolExecutors[call.name];
-        if (!executor) {
-          response.tool_results.push({
-            call_id: call.call_id,
-            error: `Tool '${call.name}' not found.`,
-          });
-          continue;
-        }
-        try {
-          const output = await executor(call.input);
-          response.tool_results.push({
-            call_id: call.call_id,
-            output: output,
-          });
-        } catch (toolError: any) {
-          response.tool_results.push({
-            call_id: call.call_id,
-            error: toolError.message || 'Tool execution failed.',
-          });
-        }
-      }
-    }
-
-    // Handle resource fetches
-    if (request.resource_fetches) {
-      for (const fetch of request.resource_fetches) {
-        const fetcher = resourceFetchers[fetch.name];
-        if (!fetcher) {
-          response.resource_data.push({
-            fetch_id: fetch.fetch_id,
-            error: `Resource '${fetch.name}' not found.`,
-          });
-          continue;
-        }
-        try {
-          const data = await fetcher(fetch.id);
-          response.resource_data.push({
-            fetch_id: fetch.fetch_id,
-            data: data,
-          });
-        } catch (resourceError: any) {
-          response.resource_data.push({
-            fetch_id: fetch.fetch_id,
-            error: resourceError.message || 'Resource fetch failed.',
-          });
-        }
-      }
-    }
-
-    // Handle prompt template renders
-    if (request.prompt_template_renders) {
-      for (const render of request.prompt_template_renders) {
-        const renderer = promptTemplateRenderers[render.name];
-        if (!renderer) {
-          response.prompt_template_outputs.push({
-            render_id: render.render_id,
-            error: `Prompt template '${render.name}' not found.`,
-          });
-          continue;
-        }
-        try {
-          const output = await renderer(render.variables);
-          response.prompt_template_outputs.push({
-            render_id: render.render_id,
-            output: output,
-          });
-        } catch (templateError: any) {
-          response.prompt_template_outputs.push({
-            render_id: render.render_id,
-            error: templateError.message || 'Prompt template rendering failed.',
-          });
-        }
-      }
-    }
-
-  } catch (e: any) {
-    console.error("Unhandled error in MCP request handler:", e);
-    response.error = e.message || 'Internal server error.';
-  }
-
-  return response;
-}
-
-// --- Server Capabilities (for /mcp/capabilities endpoint) ---
-export const serverCapabilities = {
-  tools: [
-    SearchToolDefinition.parse({
-      name: 'search',
-      description: 'A tool for performing web searches.',
-      input_schema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
-      output_schema: { type: 'object', properties: { results: { type: 'array', items: { type: 'string' } } }, required: ['results'] },
-    }),
-  ] as ToolDefinition[],
-  resources: [
-    ResourceDefinition.parse({
-      name: 'documentation',
-      description: 'Provides access to internal documentation articles.',
-      id_schema: { type: 'string' },
-      data_schema: { type: 'string' },
-    }),
-  ] as ResourceDefinition[],
-  prompt_templates: [
-    PromptTemplateDefinition.parse({
-      name: 'summary',
-      description: 'Generates a summary of a given document.',
-      variables_schema: {
-        type: 'object',
-        properties: {
-          document: { type: 'string', description: 'The document content to summarize.' },
-          length: { type: 'string', enum: ['brief', 'detailed'], description: 'Desired length of the summary.' }
-        },
-        required: ['document']
-      },
-      output_schema: { type: 'string' },
-    }),
-  ] as PromptTemplateDefinition[],
-};
-```
-
-### トランスポート層: stdio vs. SSE
-
-MCP はさまざまなトランスポートをサポートしています。stdio（ローカル開発/CLI ツール用）と SSE（HTTP ベースのストリーミングインタラクション用）の両方を実装します。
-
-#### stdio トランスポート
-
-stdio トランスポートは `MCPRequest` から `stdin` を読み取り、`stdout` に `MCPResponse` を書き込みます。各メッセージにはその長さがプレフィックスとして付加されます。
-
-```typescript
-// src/stdioServer.ts
-import { MCPRequestSchema, MCPResponseSchema } from './schemas';
-import { handleMCPRequest } from './handlers';
-import {
-  readMCPMessage,
-  writeMCPMessage,
-  MCPMessage,
-} from '@modelcontextprotocol/sdk/stdio';
-
-async function startStdioServer() {
-  console.log("MCP stdio server started. Waiting for input...");
-
-  process.stdin.on('data', async (chunk) => {
-    try {
-      const messages = readMCPMessage(chunk);
-      for (const message of messages) {
-        if (message.type === 'request') {
-          const parsedRequest = MCPRequestSchema.parse(message.payload);
-          console.log(`Received MCP Request: ${parsedRequest.request_id}`);
-          const response = await handleMCPRequest(parsedRequest);
-          writeMCPMessage(process.stdout, { type: 'response', payload: response });
-        } else {
-          console.warn(`Received unexpected MCP message type: ${message.type}`);
-        }
-      }
-    } catch (error: any) {
-      console.error("Error processing stdio input:", error);
-      // Attempt to send an error response if possible
-      if (error.request_id) { // If we can extract request_id from a partially parsed request
-        writeMCPMessage(process.stdout, {
-          type: 'response',
-          payload: {
-            request_id: error.request_id,
-            error: `Invalid MCP request: ${error.message}`,
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ query, count: matches.length, matches }, null, 2),
           },
-        });
-      } else {
-        // Fallback for unparseable requests
-        console.error("Failed to parse incoming MCP request. Cannot send specific error response.");
-      }
+        ],
+      };
     }
-  });
+  );
 
-  process.stdin.on('end', () => {
-    console.log("MCP stdio server stdin ended.");
-  });
+  server.resource(
+    'architecture-adr-index',
+    'docs://adr/index',
+    {
+      mimeType: 'text/markdown',
+      description: 'Index of internal Architecture Decision Records.',
+    },
+    async (uri) => ({
+      contents: [
+        {
+          uri: uri.href,
+          mimeType: 'text/markdown',
+          text: KNOWLEDGE_BASE.map((d) => `## ${d.id}: ${d.title}\n${d.body}`).join('\n\n'),
+        },
+      ],
+    })
+  );
 
-  process.stdin.on('error', (err) => {
-    console.error("MCP stdio server stdin error:", err);
-  });
-}
+  server.prompt(
+    'security-review',
+    'Review a pull request diff against internal security rules.',
+    {
+      diff: z.string().min(1).describe('Unified git diff text'),
+    },
+    ({ diff }) => ({
+      messages: [
+        {
+          role: 'user',
+          content: {
+            type: 'text',
+            text: `Audit this diff for SQL injection, SSRF, auth bypasses, and secret leaks:\n\n${diff}`,
+          },
+        },
+      ],
+    })
+  );
 
-if (require.main === module) {
-  startStdioServer();
+  return server;
 }
 ```
 
-#### Server-Sent Events (SSE) トランスポート
+---
 
-SSE は、ストリーミングレスポンスのための永続的な HTTP 接続を提供します。これはウェブベースのクライアントに最適です。
+## 3. Stdio と Streamable HTTP（`/mcp`）の両対応
+
+トランスポートファイルはインポート時の副作用を持たせず、`src/index.ts` から明示的に起動します。
+
+### ローカル Stdio（`src/stdio.ts`）
 
 ```typescript
-// src/sseServer.ts
+// src/stdio.ts
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { createMcpServer } from './server.js';
+
+export async function startStdioServer(): Promise<void> {
+  const server = createMcpServer();
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  console.error('[mcp] Stdio transport ready');
+}
+```
+
+### リモート Streamable HTTP（`src/http.ts`）
+
+Google Cloud Run のような水平スケール環境では、`StreamableHTTPServerTransport` を**ステートレスモード**（`sessionIdGenerator: undefined`）で動かし、`Authorization` と `Origin` を検証します。
+
+```typescript
+// src/http.ts
 import express from 'express';
-import { v4 as uuidv4 } from 'uuid';
-import { MCPRequestSchema, MCPResponseSchema } from './schemas';
-import { handleMCPRequest, serverCapabilities } from './handlers';
-import {
-  MCPRequest,
-  MCPResponse,
-  MCPCapabilities,
-} from '@modelcontextprotocol/sdk';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createMcpServer } from './server.js';
 
-const app = express();
-app.use(express.json()); // For parsing application/json
+export function startHttpServer(): void {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
 
-const PORT = process.env.PORT || 8080;
+  const port = Number(process.env.PORT ?? 8080);
+  const expectedToken = process.env.MCP_AUTH_TOKEN;
 
-// Middleware to set SSE headers
-const setSSEHeaders = (res: express.Response) => {
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no'); // Disable Nginx buffering
-};
+  app.get('/healthz', (_req, res) => {
+    res.status(200).json({ status: 'ok' });
+  });
 
-// Endpoint for server capabilities
-app.get('/mcp/capabilities', (req, res) => {
-  res.json(serverCapabilities);
-});
+  app.post('/mcp', async (req, res) => {
+    if (expectedToken) {
+      const auth = req.headers.authorization;
+      if (auth !== `Bearer ${expectedToken}`) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+    }
 
-// SSE endpoint for MCP requests
-app.post('/mcp/stream', async (req, res) => {
-  setSSEHeaders(res);
+    const origin = req.headers.origin;
+    const allowedOrigin = process.env.ALLOWED_ORIGIN;
+    if (origin && allowedOrigin && origin !== allowedOrigin) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
 
-  const requestId = uuidv4(); // Generate a unique ID for this request stream
-
-  try {
-    // Validate incoming request body
-    const mcpRequest: MCPRequest = MCPRequestSchema.parse({
-      request_id: requestId, // Override or ensure request_id is present
-      ...req.body,
+    const server = createMcpServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
     });
 
-    console.log(`Received SSE MCP Request: ${mcpRequest.request_id}`);
+    res.on('close', () => {
+      void transport.close();
+      void server.close();
+    });
 
-    // Send initial "request_received" event
-    res.write(`event: request_received\n`);
-    res.write(`data: ${JSON.stringify({ request_id: mcpRequest.request_id })}\n\n`);
-
-    // Process the request
-    const mcpResponse = await handleMCPRequest(mcpRequest);
-
-    // Send the final "response" event
-    res.write(`event: response\n`);
-    res.write(`data: ${JSON.stringify(mcpResponse)}\n\n`);
-
-  } catch (error: any) {
-    console.error("Error processing SSE MCP request:", error);
-    const errorResponse: MCPResponse = {
-      request_id: requestId,
-      error: `Invalid MCP request or internal server error: ${error.message}`,
-    };
-    res.write(`event: error\n`);
-    res.write(`data: ${JSON.stringify(errorResponse)}\n\n`);
-  } finally {
-    res.end(); // Close the connection after sending response or error
-  }
-});
-
-// Health check endpoint
-app.get('/healthz', (req, res) => {
-  res.status(200).send('OK');
-});
-
-export function startSseServer() {
-  app.listen(PORT, () => {
-    console.log(`MCP SSE server listening on port ${PORT}`);
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (err) {
+      console.error('[mcp] Request handling error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: '2.0',
+          error: { code: -32603, message: 'Internal server error' },
+          id: null,
+        });
+      }
+    }
   });
-}
 
-if (require.main === module) {
-  startSseServer();
+  app.listen(port, '0.0.0.0', () => {
+    console.error(`[mcp] Streamable HTTP listening on http://0.0.0.0:${port}/mcp`);
+  });
 }
 ```
 
-### メインサーバーのエントリポイント
-
-環境変数に基づいてサーバータイプを選択する単一のエントリポイント。
+### エントリーポイント（`src/index.ts`）
 
 ```typescript
 // src/index.ts
-import { startStdioServer } from './stdioServer';
-import { startSseServer } from './sseServer';
+import { startHttpServer } from './http.js';
+import { startStdioServer } from './stdio.js';
 
-const SERVER_TYPE = process.env.MCP_SERVER_TYPE || 'sse'; // Default to SSE
+const mode = process.env.MCP_TRANSPORT ?? 'stdio';
 
-if (SERVER_TYPE === 'stdio') {
-  startStdioServer();
-} else if (SERVER_TYPE === 'sse') {
-  startSseServer();
+if (mode === 'http') {
+  startHttpServer();
+} else if (mode === 'stdio') {
+  startStdioServer().catch((err) => {
+    console.error('[mcp] Fatal stdio error:', err);
+    process.exit(1);
+  });
 } else {
-  console.error(`Unknown MCP_SERVER_TYPE: ${SERVER_TYPE}. Must be 'stdio' or 'sse'.`);
+  console.error(`Invalid MCP_TRANSPORT="${mode}". Expected "stdio" or "http".`);
   process.exit(1);
 }
 ```
 
-### トランスポートの比較
+### トランスポート比較
 
-| 機能                | stdio                                | SSE (HTTP)                                   |
-| :------------------ | :----------------------------------- | :------------------------------------------- |
-| **プロトコル**      | カスタム長プレフィックス付きバイナリ/テキスト | HTTP/1.1、テキストベース                     |
-| **接続**            | 永続的 (stdin/stdout)                | 永続的 (単一のリクエスト/レスポンスストリーム) |
-| **ストリーミング**  | 双方向 (別々のパイプ経由)            | 単方向 (サーバーからクライアントへ)          |
-| **オーバーヘッド**  | 最小                                 | HTTP ヘッダー、イベントフレーミング          |
-| **複雑さ**          | 低 (SDK がフレーミングを処理)        | 中程度 (HTTP サーバー、ヘッダー、イベント形式)|
-| **ユースケース**    | CLI ツール、ローカルエージェント、コンテナ内部 | ウェブクライアント、クラウド関数、外部サービス |
-| **認証**            | OS レベルの権限                      | HTTP ヘッダー (Bearer トークン、API キー)   |
-| **エラー処理**      | アプリケーションレベルのメッセージ   | HTTP ステータスコード、アプリケーションレベルのイベント |
-| **スケーラビリティ**| 単一プロセス                         | 水平スケーラブル (ロードバランサー)          |
+| 項目 | Stdio（`StdioServerTransport`） | Streamable HTTP（`/mcp`） |
+|---|---|---|
+| **通信形式** | `stdin`/`stdout` 上の改行区切り JSON-RPC 2.0 | HTTP `POST` 上の JSON-RPC 2.0（必要時 SSE 昇格） |
+| **認証** | ローカル OS ユーザー権限 | Bearer トークン / OAuth 2.1 / mTLS＋`Origin` 検証 |
+| **スケール** | クライアント単位の単一子プロセス | Cloud Run / ALB 配下でステートレス水平拡張 |
+| **最適用途** | Claude Desktop、ローカル `.mcp.json`、CLI | 社内共有 API、SaaS コネクタ、Cloud Run |
 
-## Docker を使用したコンテナ化
+---
 
-一貫したデプロイのためにアプリケーションをコンテナ化します。
+## 4. マルチステージ Docker ビルドと JSON-RPC 検証
+
+`npm run build` の前に `npm install --omit=dev` を実行すると `typescript` が除外されてビルドが失敗します。ビルダーステージで `npm ci` と `npm run build` を完了してから `npm prune --omit=dev` を行います。
 
 ```dockerfile
 # Dockerfile
-# Use a slim Node.js image for smaller size
-FROM node:20-slim AS builder
-
+FROM node:22-slim AS builder
 WORKDIR /app
 
-# Copy package.json and package-lock.json first to leverage Docker cache
-COPY package*.json ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json* ./
+RUN npm ci
 
-# Copy source code
-COPY . .
-
-# Build TypeScript code
+COPY tsconfig.json ./
+COPY src ./src
 RUN npm run build
+RUN npm prune --omit=dev
 
-# --- Production Stage ---
-FROM node:20-slim
-
+FROM node:22-slim AS runner
 WORKDIR /app
+ENV NODE_ENV=production
+ENV MCP_TRANSPORT=http
+ENV PORT=8080
 
-# Copy only necessary files from the builder stage
-COPY --from=builder /app/package*.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
+USER node
+COPY --from=builder --chown=node:node /app/package.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/dist ./dist
 
-# Expose the port for the SSE server
 EXPOSE 8080
-
-# Set environment variable for SSE server type
-ENV MCP_SERVER_TYPE=sse
-
-# Command to run the SSE server
 CMD ["node", "dist/index.js"]
 ```
 
-Docker イメージをビルドします。
+正しい JSON-RPC 2.0 リクエストで動作確認します（Streamable HTTP では `Accept` ヘッダーが必須です）。
 
 ```bash
 docker build -t mcp-server-ts .
+docker run --rm -p 8080:8080 -e MCP_AUTH_TOKEN=dev-secret mcp-server-ts
+
+curl -sS -X POST http://localhost:8080/mcp \
+  -H "Authorization: Bearer dev-secret" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "search_docs",
+      "arguments": { "query": "PgBouncer", "limit": 2 }
+    }
+  }'
 ```
 
-ローカルで実行 (SSE):
+公式 MCP Inspector でのデバッグ：
 
 ```bash
-docker run -p 8080:8080 mcp-server-ts
+npx @modelcontextprotocol/inspector node dist/index.js
 ```
 
-`curl` でテストします。
+---
 
-```bash
-curl -X POST -H "Content-Type: application/json" \
-     -d '{
-           "tool_calls": [
-             { "call_id": "call-1", "name": "search", "input": { "query": "latest AI research" } }
-           ],
-           "resource_fetches": [
-             { "fetch_id": "fetch-1", "name": "documentation", "id": "mcp-overview" }
-           ],
-           "prompt_template_renders": [
-             { "render_id": "render-1", "name": "summary", "variables": { "document": "This is a very long document about the history of computing.", "length": "brief" } }
-           ]
-         }' \
-     http://localhost:8080/mcp/stream
-```
+## 本番運用の注意点
 
-期待される出力 (ストリーミングイベント):
+1. **`console.log()` による `stdio` 破損:** 診断ログは必ず `stderr`（`console.error`）へ出力します。
+2. **`Accept: application/json, text/event-stream` 欠落:** 未指定だと `406 Not Acceptable` が返ります。
+3. **Cloud Run でのインメモリセッション保持:** ステートレスモード（`sessionIdGenerator: undefined`）を使うか、Redis / Durable Objects に外出しします。
+4. **生のスタックトレース返却を避ける:** `{ isError: true, content: [{ type: 'text', text: 'Search service unavailable' }] }` を返します。
 
-```
-event: request_received
-data: {"request_id":"<uuid>"}
+---
 
-event: response
-data: {"request_id":"<uuid>","tool_results":[{"call_id":"call-1","output":{"results":["Result 1 for \"latest AI research\"","Result 2 for \"latest AI research\""]}}],"resource_data":[{"fetch_id":"fetch-1","data":"The Model Context Protocol (MCP) standardizes AI model interaction with external systems."}],"prompt_template_outputs":[{"render_id":"render-1","output":"Here is a brief summary of the document: \"This is a very long document about the history of compu...\""}]}
-```
+## よくある質問
 
-## Google Cloud Run へのデプロイ
+<FAQ>
+  <Question>Dockerfile で `npm install --omit=dev` を書いた後に `npm run build` が失敗するのはなぜですか？</Question>
+  <Answer>
+    `typescript` と `@types/*` は `devDependencies` に含まれるため、`--omit=dev` ではコンパイラがインストールされません。マルチステージビルドで `npm ci` → `npm run build` → `npm prune --omit=dev` の順に実行してください。
+  </Answer>
 
-Google Cloud Run は、コンテナ化されたアプリケーションに最適なサーバーレスプラットフォームであり、自動スケーリングと従量課金制を提供します。
+  <Question>新規の Cloud Run MCP サーバーには `StreamableHTTPServerTransport` と `SSEServerTransport` のどちらを使うべきですか？</Question>
+  <Answer>
+    2025-03-26 仕様で標準化された **`StreamableHTTPServerTransport`**（`/mcp`）を採用してください。`sessionIdGenerator: undefined` によりステートレス水平スケールが可能です。
+  </Answer>
 
-### 前提条件
+  <Question>`src/index.ts` で `.ts` ではなく `.js` 拡張子で相対インポートするのはなぜですか？</Question>
+  <Answer>
+    `tsconfig.json` で `"module": "NodeNext"` / `"moduleResolution": "NodeNext"` を指定すると、TypeScript は出力時に拡張子を書き換えないため、ランタイムの `dist/*.js` と一致させる必要があります。
+  </Answer>
+</FAQ>
 
-*   Google Cloud プロジェクトが設定されていること。
-*   `gcloud` CLI がインストールされ、認証されていること。
-*   Cloud Run API が有効になっていること。
+---
 
-### デプロイ手順
-
-1.  **Docker イメージをビルドして Google Container Registry (GCR) または Artifact Registry にプッシュします。**
-
-    ```bash
-    # For GCR (older, but widely used)
-    docker tag mcp-server-ts gcr.io/<YOUR_PROJECT_ID>/mcp-server-ts:latest
-    docker push gcr.io/<YOUR_PROJECT_ID>/mcp-server-ts:latest
-
-    # For Artifact Registry (recommended)
-    # Enable Artifact Registry API: gcloud services enable artifactregistry.googleapis.com
-    # Create a repository: gcloud artifacts repositories create mcp-repo --repository-format=docker --location=us-central1 --description="MCP Docker repository"
-    docker tag mcp-server-ts us-central1-docker.pkg.dev/<YOUR_PROJECT_ID>/mcp-repo/mcp-server-ts:latest
-    docker push us-central1-docker.pkg.dev/<YOUR_PROJECT_ID>/mcp-repo/mcp-server-ts:latest
-    ```
-
-2.  **Cloud Run にデプロイします。**
-
-    ```bash
-    gcloud run deploy mcp-server-ts \
-      --image gcr.io/<YOUR_PROJECT_ID>/mcp-server-ts:latest \
-      --platform managed \
-      --region us-central1 \
-      --allow-unauthenticated \
-      --port 8080 \
-      --min-instances 0 \
-      --max-instances 10 \
-      --memory 512Mi \
-      --cpu 1 \
-      --set-env-vars MCP_SERVER_TYPE=sse \
-      --project <YOUR_PROJECT_ID>
-    ```
-
-    *   `--allow-unauthenticated`: 公開アクセス用。本番環境では `--no-allow-unauthenticated` を検討し、IAM を使用してください。
-    *   `--port 8080`: `Dockerfile` の `EXPOSE` と一致します。Cloud Run はこのポートにトラフィックを自動的にルーティングします。
-    *   `--set-env-vars MCP_SERVER_TYPE=sse`: SSE サーバーが起動することを保証します。
-
-3.  **IAM 認証 (本番環境向け推奨):**
-
-    `--no-allow-unauthenticated` が使用されている場合、クライアントは認証する必要があります。GCP 内のサービス間通信には、サービスアカウントを使用します。
-
-    *   **クライアントサービスアカウント**: クライアント（例: AI モデルサービス）用のサービスアカウントを作成します。
-    *   **Invoker ロールの付与**: Cloud Run サービスでクライアントサービスアカウントに `roles/run.invoker` ロールを付与します。
-        ```bash
-        gcloud run services add-iam-policy-binding mcp-server-ts \
-          --member="serviceAccount:<CLIENT_SERVICE_ACCOUNT_EMAIL>" \
-          --role="roles/run.invoker" \
-          --region us-central1 \
-          --platform managed
-        ```
-    *   **クライアント側の認証**: GCP サービスからリクエストを行う場合、`gcloud` クライアントライブラリまたは `curl` と `gcloud auth print-identity-token` を使用すると、認証を自動的に処理できます。
-
-        ```bash
-        # Example curl with authenticated token
-        SERVICE_URL=$(gcloud run services describe mcp-server-ts --platform managed --region us-central1 --format 'value(status.url)')
-        TOKEN=$(gcloud auth print-identity-token)
-
-        curl -X POST -H "Content-Type: application/json" \
-             -H "Authorization: Bearer ${TOKEN}" \
-             -d '{
-                   "tool_calls": [
-                     { "call_id": "call-1", "name": "search", "input": { "query": "cloud run deployment" } }
-                   ]
-                 }' \
-             "${SERVICE_URL}/mcp/stream"
-        ```
-
-## 本番環境での注意点とトラブルシューティング
-
-1.  **Cloud Run での `403 Forbidden`**:
-    *   **原因**: デプロイ中に `--no-allow-unauthenticated` が使用されましたが、クライアントが Cloud Run invoker トークンを含む有効な `Authorization` ヘッダーを提供していません。
-    *   **修正**:
-        *   呼び出し元のサービスアカウントが Cloud Run サービスで `roles/run.invoker` を持っていることを確認します。
-        *   クライアントが ID トークンを正しく生成して添付していることを確認します（例: `gcloud auth print-identity-token` または Google Auth Libraries を使用）。
-        *   公開アクセスを意図している場合は、`--allow-unauthenticated` で再デプロイします。
-
-2.  **`500 Internal Server Error` / `Container instance crashed`**:
-    *   **原因**: 起動中またはリクエスト処理中にアプリケーションがクラッシュしました。一般的な問題には、誤った `PORT` 環境変数、未処理の例外、メモリ不足エラーなどがあります。
-    *   **修正**:
-        *   Cloud Run のログ (`gcloud run services logs read mcp-server-ts --limit 100`) を確認します。`Error: listen EADDRINUSE`（Cloud Run では発生しにくいポート競合）、`UnhandledPromiseRejectionWarning`、または `Memory limit exceeded` を探します。
-        *   アプリケーションが `process.env.PORT` でリッスンしていることを確認します（Cloud Run がこれを挿入します）。私たちの `sseServer.ts` は `process.env.PORT || 8080` を正しく使用しています。
-        *   ログがリソース枯渇を示している場合は、メモリ (`--memory`) または CPU (`--cpu`) を増やします。
-        *   非同期操作の周りに、より堅牢な `try...catch` ブロックを追加します。
-
-3.  **`400 Bad Request` from `/mcp/stream`**:
-    *   **原因**: 入力 JSON ペイロードが `MCPRequestSchema` に準拠していません。これは、必須フィールドの欠落やデータ型の誤りによってよく発生します。
-    *   **修正**:
-        *   クライアントのリクエストボディを `MCPRequestSchema`（およびカスタムスキーマ）と照合して確認します。
-        *   Zod 検証エラーを出力するために、サーバーの `catch` ブロックに `MCPRequestSchema.parse` のより詳細なログを追加します。
-        *   例:
-            ```typescript
-            import { ZodError } from 'zod';
-            // ... inside try/catch for MCPRequestSchema.parse
-            } catch (error: any) {
-              if (error instanceof ZodError) {
-                console.error("Zod validation error:", JSON.stringify(error.errors, null, 2));
-                // ... send detailed error response
-              } else {
-                console.error("Non-Zod error:", error);
-              }
-            }
-            ```
-
-4.  **応答の遅延 / タイムアウト**:
-    *   **原因**: ツール実行、リソース取得、またはプロンプトテンプレートのレンダリングに時間がかかっています。Cloud Run にはデフォルトのリクエストタイムアウト（例: 5 分）があります。
-    *   **修正**:
-        *   ハンドラーロジックを最適化します。
-        *   非常に長いタスクには非同期パターンを実装します（例: Cloud Tasks または Pub/Sub にオフロードし、MCP サーバーが結果をポーリングするか、Webhook を受信するようにします）。
-        *   Cloud Run のリクエストタイムアウトを増やします (`--timeout`)。
-        *   外部 API 呼び出しに適切なタイムアウトが設定されていることを確認します。
-
-5.  **SSE 接続が途中で切断される**:
-    *   **原因**: プロキシ（Nginx や Cloud Load Balancer など）が応答をバッファリングし、即時ストリーミングを妨げることがあります。Cloud Run 自体は SSE をうまく処理しますが、中間プロキシが干渉する可能性があります。
-    *   **修正**:
-        *   `X-Accel-Buffering: no` ヘッダーが設定されていることを確認します（私たちの `setSSEHeaders` 関数がこれを行います）。
-        *   Cloud Run の前に他のプロキシがバッファリングしていないことを確認します。
-        *   キープアライブメカニズム: SSE は本質的にキープアライブですが、サーバーが長時間アイドル状態になると、一部のネットワークコンポーネントが接続を閉じる可能性があります。実際のデータイベント間にサーバーが長時間アイドル状態になる可能性がある場合は、定期的な「ハートビート」コメント (`: comment\n\n`) を送信することを検討してください。
-
-
-## こちらもおすすめ
-
-- [カスタムMCPクライアントの構築：あらゆるLLMを複数Model Context Protocolサーバーに接続する](/ja/blog/building-custom-mcp-client-runtime)
-- [CloudflareWorkers、KV、DurableObjectsで本番MCPサーバーを構築する](/ja/blog/cloudflare-workers-mcp-server-production)
-- [Cloudflare WorkersによるServerless Edge AI: D1、Vectorize、Streaming RAGガイド (2026)](/ja/blog/cloudflare-workers-d1-vectorize-edge-ai)
-- [Retrieval-Augmented Generation (RAG)を理解する](/ja/blog/understanding-rag)
-
-
-## 知識を確認する（インタラクティブクイズ）
+## 知識を確認する
 
 <Quiz questions={
   [
     {
-      "question": "高スループット、低レイテンシーのAIモデルインタラクション向けにMCPサーバーを設計する際、stdioとSSEのどちらのトランスポート層の選択が、実際のプロダクション環境において重要なトレードオフをもたらし、その理由は何か？",
+      "question": "TypeScript 製 MCP サーバーが HTTP では動くのに、`stdio` で Claude Desktop に接続すると即座に JSON パースエラーで落ちます。最も多い原因は何ですか？",
       "options": [
-        "stdioは、そのシンプルさと直接的なプロセス間通信により常に優先され、最低のレイテンシーを保証する。",
-        "SSEは、リアルタイム更新をプッシュする能力に優れており、潜在的なオーバーヘッドがあるにもかかわらず、インタラクティブAIにとって重要である。",
-        "stdioは、MCPサーバーがAIモデルプロセスとコロケーションされ、密接に結合しているシナリオに最適であり、ネットワークオーバーヘッドを最小限に抑える。",
-        "SSEは、組み込みのエラーハンドリングと再接続メカニズムにより優れており、分散システムにとってより堅牢である。",
-        "どちらでもない。WebSocketsは、すべてのプロダクションシナリオにおいて、スループットとレイテンシーの両方で普遍的に優れた選択肢となるだろう。"
-      ],
-      "correctAnswer": 2,
-      "explanation": "stdioとSSEの両方をサポートしていると述べられています。stdio（標準入出力）は、ネットワークオーバーヘッドを完全に回避するため、コロケーションされたプロセスにとって非常に効率的であり、MCPサーバーがAIモデルと同じ実行環境内で動作する低レイテンシー、高スループットのシナリオに優れています。SSE（Server-Sent Events）は、HTTP経由でサーバーからクライアントへリアルタイム更新をプッシュするために設計されており、継続的なデータストリームを必要とするインタラクティブAI体験に有益です。しかし、HTTPオーバーヘッドを導入し、密接に結合されたシステム向けの直接的なstdio通信ほど低レイテンシーではありません。質問は特に高スループット、低レイテンシーのインタラクションにおける重要なトレードオフについて尋ねており、stdioはプロセスがコロケーションされている場合に通信オーバーヘッドを最小限に抑えることでこれに直接対処します。SSEはリアルタイム更新に適していますが、そのHTTPベースの性質は直接的なプロセス間通信と比較してレイテンシーを増加させます。WebSocketsは確かに強力ですが、MCP仕様で標準トランスポート層として採用されている選択肢ではなく、たとえそうであっても、同一マシン内の通信ではstdioの方が低レイテンシーである可能性があります。"
-    },
-    {
-      "question": "`MCPRequest`および`MCPResponse`オブジェクトのスキーマ検証にZodを使用する場合、多様なAIモデルとツールを扱うプロダクションMCPサーバーにおいて、この厳格な型検証の主要な運用上の利点は何ですか？",
-      "options": [
-        "主に開発時の型チェックメカニズムとして機能し、ランタイムの堅牢性への影響は限定的である。",
-        "すべての受信リクエストが期待される構造に準拠していることを保証し、不正なデータがコアロジックに到達してランタイムエラーやセキュリティ脆弱性を引き起こすのを防ぐ。",
-        "無効なデータを自動的に有効な形式に変換し、手動でのエラーハンドリングの必要性を減らす。",
-        "スキーマを事前にコンパイルすることで、リクエスト処理全体のレイテンシーを大幅に削減する。",
-        "主にAPIのドキュメント生成に役立ち、ランタイムでの強制には役立たない。"
+        "Zod スキーマは stdio でシリアライズできないため。",
+        "`console.log()`（または依存ライブラリの標準出力）が JSON-RPC 以外の文字列を `stdout` に混ぜてしまっているため。ログはすべて `console.error()` で `stderr` に出す必要がある。",
+        "`NodeNext` では stdio に CommonJS の `require()` が必須なため。",
+        "Claude Desktop は Python 製 MCP サーバーのみ対応しているため。"
       ],
       "correctAnswer": 1,
-      "explanation": "Zod（または類似のライブラリ）による厳格なスキーマ検証は、プロダクション環境においていくつかの理由で非常に重要です。その主な利点は、受信データに対する堅牢なゲートキーパーとして機能することです。`MCPRequest`オブジェクトを定義されたスキーマに対して検証することで、サーバーは不正な形式の入力や予期せぬ入力を即座に拒否できます。これにより、無効なデータがアプリケーションロジックの奥深くに伝播するのを防ぎ、ランタイムエラー、予期せぬ動作、データ破損、さらにはセキュリティ脆弱性（例：入力タイプが厳密に強制されない場合のインジェクション攻撃）につながる可能性を排除します。これにより、コアビジネスロジックが期待される契約に準拠するデータのみで動作することが保証され、特に多様で潜在的に信頼できない入力（さまざまなAIモデルやクライアントからのもの）を扱う際に、システムの回復力と予測可能性が向上します。開発時の型チェックやドキュメント作成にも役立ちますが、プロダクションにおける最も重要な役割は、ランタイムでのデータ整合性とエラー防止です。"
+      "explanation": "MCP の stdio トランスポートでは `stdout` が JSON-RPC 2.0 フレーム専用です。デバッグログは必ず `stderr` へ出力してください。"
+    },
+    {
+      "question": "共有セッションストアを持たない Google Cloud Run オートスケール構成で、`StreamableHTTPServerTransport` に `sessionIdGenerator: undefined` を渡すべき理由は何ですか？",
+      "options": [
+        "Cloud Run がセッション ID 付き `POST` をブロックするため。",
+        "ステートレスモードでリクエストごとにトランスポートを生成することで、複数レプリカ間で負荷分散されてもインメモリセッション欠落エラーが起きなくなるため。",
+        "Zod 入力検証をスキップして高速化するため。",
+        "mTLS 証明書が自動有効化されるため。"
+      ],
+      "correctAnswer": 1,
+      "explanation": "ロードバランサ配下でインメモリセッションを持つと別インスタンスへ振り分けられた瞬間に失敗します。ステートレス Streamable HTTP でこの問題を回避できます。"
     }
   ]
 } />
 
+## こちらもおすすめ
 
-## よくある質問
-
-### Q1: MCP サーバーに新しいカスタムツールやリソースを追加するにはどうすればよいですか？
-
-**A1**:
-1.  **スキーマの定義**: `src/schemas.ts` でツールの入力と出力（またはリソースの ID とデータ）の Zod スキーマを作成します。`ToolDefinitionSchema` または `ResourceDefinitionSchema` を拡張します。
-2.  **ロジックの実装**: `src/handlers.ts` で、解析された入力を受け取り、出力を返す非同期関数を作成します。
-3.  **Executor の登録**: `src/handlers.ts` の `toolExecutors` または `resourceFetchers` マップに新しい関数を追加します。
-4.  **機能の更新**: クライアントが検出できるように、`src/handlers.ts` の `serverCapabilities` 配列に `ToolDefinition` または `ResourceDefinition` を追加します。
-5.  **再ビルドとデプロイ**: Docker イメージを再ビルドし、Cloud Run に再デプロイします。
-
-### Q2: 双方向ストリーミングに SSE の代わりに WebSockets を使用できますか？
-
-**A2**: MCP 自体はトランスポートに依存しませんが、`@modelcontextprotocol/sdk` は現在 stdio と SSE に特化したヘルパーを提供しています。WebSockets を使用するには、トランスポート層のカスタム実装が必要です。次のことを行う必要があります。
-1.  WebSocket サーバーをセットアップします（例: Express と `ws` ライブラリを使用）。
-2.  WebSocket 上でメッセージフレーミング（例: `type` と `payload` フィールドを持つ JSON メッセージ）を実装します。
-3.  受信 WebSocket メッセージを処理し、同じ接続を介して応答を返すように `handleMCPRequest` を適応させます。
-これは可能ですが、提供されている SSE/stdio の例よりも手作業が多くなります。
-
-### Q3: Cloud Run MCP サーバーでシークレット（例: 外部ツール用の API キー）を管理するにはどうすればよいですか？
-
-**A3**:
-1.  **Cloud Secret Manager**: シークレットを Google Cloud Secret Manager に保存します。
-2.  **アクセス権の付与**: Cloud Run サービスアカウント（デフォルトでは `<YOUR_PROJECT_ID>@appspot.gserviceaccount.com`）に、特定のシークレットに対する `Secret Manager Secret Accessor` ロールを付与します。
-3.  **環境変数としてマウント**: デプロイ時にシークレットを環境変数としてマウントするように Cloud Run を構成します。
-    ```bash
-    gcloud run deploy mcp-server-ts ... \
-      --set-secrets=EXTERNAL_API_KEY=EXTERNAL_API_KEY:latest \
-      ...
-    ```
-    アプリケーションは `process.env.EXTERNAL_API_KEY` にアクセスできるようになります。
-4.  **直接アクセス（あまり一般的ではない）**: または、アプリケーションは Google Cloud クライアントライブラリを使用して Secret Manager API を直接呼び出すこともできますが、一般的には環境変数の方が設定が簡単です。
-
-### Q4: ツール実行が Cloud Run のリクエストタイムアウトよりも長くかかる場合はどうなりますか？
-
-**A4**: 長時間実行される操作（例: 複雑な ML モデルの推論、大規模なデータ処理）の場合、MCP リクエスト内での直接同期実行は適切ではありません。次のパターンを検討してください。
-1.  **非同期タスクキュー**: MCP サーバーは、長時間実行されるタスクを開始します（例: Google Cloud Pub/Sub にメッセージを公開したり、Cloud Tasks エントリを作成したりすることによって）。その後、タスクが受け入れられたことを示す `MCPResponse` をすぐに返し、場合によっては `task_id` を含めます。
-2.  **ポーリング**: クライアントは、完了を確認し、結果を取得するために、`task_id` を使用して MCP サーバー（または別のサービス）の別のエンドポイントを定期的にポーリングできます。
-3.  **Webhook**: 長時間実行されるタスクは、完了後、MCP サーバー（または別のサービス）の専用エンドポイントに Webhook 通知を送信して、クライアントが永続的な接続を維持している場合、または非同期更新を受信する手段がある場合に、結果をクライアントにプッシュできます。
-これにより、リクエスト/レスポンスサイクルと実際の実行時間が分離されます。
-
-### Q5: stdio サーバーをローカルでテストするにはどうすればよいですか？
-
-**A5**: JSON データをその `stdin` にパイプできます。
-
-1.  **サーバーをコンパイルします**: `npm run build`
-2.  **リクエストファイルを作成します**:
-    ```json
-    // request.json
-    {
-      "request_id": "test-stdio-1",
-      "tool_calls": [
-        { "call_id": "call-stdio-1", "name": "search", "input": { "query": "stdio transport" } }
-      ]
-    }
-    ```
-3.  **`@modelcontextprotocol/sdk` から `stdio-client` を使用してリクエストを送信します**:
-    ```bash
-    # Install stdio-client globally or locally
-    npm install -g @modelcontextprotocol/sdk
-
-    # Run the server in one terminal
-    node dist/index.js
-
-    # In another terminal, send the request
-    stdio-client --request-file request.json --server-command "node dist/index.js"
-    ```
-    または、長さプレフィックス付きメッセージを手動で構築することもできます。
-    ```bash
-    # In one terminal:
-    node dist/index.js
-
-    # In another terminal:
-    # Get the length of the JSON string
-    # echo '{"request_id":"test-stdio-1","tool_calls":[{"call_id":"call-stdio-1","name":"search","input":{"query":"stdio transport"}}]}' | wc -c
-    # (Let's say it's 123 bytes)
-    # Then send:
-    echo -n -e '\x00\x00\x00\x7B{"request_id":"test-stdio-1","tool_calls":[{"call_id":"call-stdio-1","name":"search","input":{"query":"stdio transport"}}]}' | node dist/index.js
-    # Note: \x00\x00\x00\x7B は4バイトのビッグエンディアンメッセージ長プレフィックス（0x7B = 123バイト）を表します。
-    ```
+- [PythonとClaudeでゼロから始めるMCPサーバー構築：完全ガイド](/ja/blog/mcp)
+- [CloudflareWorkers、KV、DurableObjectsで本番MCPサーバーを構築する](/ja/blog/cloudflare-workers-mcp-server-production)
+- [本番環境でのStreamable HTTP＆OAuth 2.1対応リモートMCPサーバー](/ja/blog/remote-mcp-server-streamable-http-production)
+- [MCPで信頼性の高いAIエージェントを構築する：完全ガイド](/ja/blog/building-reliable-ai-agents-with-mcp)

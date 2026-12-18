@@ -2,92 +2,67 @@
 title: 'Turborepo Remote Caching at Scale: Pruned Docker Builds, GCS Cache & CI Pipeline Speedup'
 images: ['/static/images/turborepo-remote-caching-docker-ci-cd.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
-tags: ["monorepo", "devops", "ci-cd", "docker", "typescript"]
+lastUpdated: '2026-12-18'
+tags: ["monorepo", "turborepo", "devops", "ci-cd", "docker", "typescript"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Intermediate"
 programmingLanguage: "Dockerfile"
-summary: 'Optimizing Turborepo CI pipelines: remote artifact caching on Google Cloud Storage, pruned Docker builds, and dropping build times by 78%.'
+summary: 'Production Turborepo v2 CI optimization: tasks schema in turbo.json, turbo prune --docker multi-stage Dockerfiles, self-hosted GCS remote caching via TURBO_API, and GitHub Actions.'
 ---
 
-Turborepo is a high-performance build system for JavaScript and TypeScript monorepos. Its core value proposition lies in intelligent task scheduling, content-addressable caching, and remote caching. This guide details the implementation of a robust Turborepo setup, focusing on optimized Docker builds, GCS-backed remote caching, and significant CI pipeline acceleration.
+In a growing TypeScript monorepo, CI bills and merge queues degrade for two distinct reasons: **Docker builds invalidate their dependency layers whenever any unrelated workspace changes**, and **ephemeral CI runners rebuild identical packages from scratch on every pull request**.
+
+**Turborepo v2** eliminates both bottlenecks when wired correctly: `turbo prune <app> --docker` splits a monorepo into minimal `out/json/` (manifests + lockfile) and `out/full/` (pruned source trees) directories for Docker layer caching, while Turborepo's HTTP Remote Cache API shares content-addressed build artifacts across every developer laptop and CI runner via either Vercel Remote Cache (`TURBO_TOKEN` + `TURBO_TEAM`) or a self-hosted Google Cloud Storage (GCS) cache server (`TURBO_API`).
 
 <AudioPlayer src="/static/audio/turborepo-remote-caching-docker-ci-cd.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
+## How Turborepo v2 Content-Addressable Caching Works
 
-## Understanding Turborepo's Caching Mechanism
+Before executing any task (`build`, `test`, `lint`, `typecheck`), Turborepo computes a deterministic hash from:
+1. **Task inputs:** Tracked files in the package (defaulting to Git-tracked files via `$TURBO_DEFAULT$`, plus any custom `inputs` globs).
+2. **Workspace & lockfile graph:** `package.json`, `pnpm-lock.yaml`, and hashes of upstream workspace dependencies (`^build`).
+3. **Declared environment variables:** Only variables listed under `env` or `globalEnv` in `turbo.json` affect the cache hash (Turborepo v2 runs in **Strict Environment Mode** by default, stripping undeclared variables from task execution).
+4. **Task command & outputs:** The script command and output artifact paths declared in `turbo.json`.
 
-Turborepo's caching operates on a content-addressable principle. For any given task (e.g., `build`, `test`, `lint`), Turborepo computes a hash based on:
-1.  **Input files:** Source code, configuration files, and assets configured within `turbo.json` under the `inputs` key.
-2.  **Dependencies:** `package.json` files of the current package and its transitive dependencies.
-3.  **Environment variables:** Runtime variables explicitly declared within `turbo.json` under the `env` key.
-4.  **Turborepo configuration:** Global settings inside the root `turbo.json` file.
-5.  **Task command:** The exact command being executed.
-
-If a task with an identical hash has been executed previously, Turborepo retrieves the cached output instead of re-running the task. This output can be stored locally or in a remote cache.
-
-## Architecture Overview
-
-Our optimized architecture integrates Turborepo with Docker and Google Cloud Storage (GCS) for a scalable, efficient build process:
-
-1.  **Turborepo Monorepo:** Centralized codebase for multiple applications and packages.
-2.  **`turbo prune`:** Generates a minimal subset of the monorepo required to build a specific application, optimizing Docker build contexts.
-3.  **Multi-stage Docker Builds:** Leverages `turbo prune` output and Docker's layer caching for lean, reproducible images.
-4.  **GCS Remote Cache:** A shared, persistent cache backend for Turborepo, accessible by all CI agents and developers.
-5.  **GitHub Actions:** Orchestrates the build, test, and deployment workflows, utilizing the remote cache.
-
-### Architectural Tradeoffs
-
-| Feature | Pros | Cons |
-|---|---|---|
-| `turbo prune` | Minimal Docker context, faster builds, smaller images | Adds complexity to Dockerfile, requires careful `turbo.json` `inputs` definition |
-| Multi-stage Docker | Smaller final images, better layer caching | More complex Dockerfiles, potential for build-time dependency bloat if not careful |
-| GCS Remote Cache | Shared cache, high availability, scalability, reduced CI time | Cost of GCS, initial setup complexity, network latency for cache misses |
-| GitHub Actions | Integrated CI/CD, good ecosystem | Vendor lock-in, potential for rate limits on large repos |
-
-## Implementing `turbo prune` for Optimized Docker Builds
-
-`turbo prune` is critical for Docker builds. It creates a new directory containing only the packages and their dependencies required to build a specific target application within the monorepo. This drastically reduces the Docker build context size, leading to faster image builds and smaller images.
-
-Consider a monorepo structure:
-
-```
-/
-├── apps/
-│   ├── web/
-│   └── api/
-├── packages/
-│   ├── ui/
-│   ├── utils/
-│   └── db/
-├── turbo.json
-├── package.json
-└── pnpm-lock.yaml
+```mermaid
+flowchart LR
+    Repo["Monorepo Root<br/>(apps/web, apps/api, packages/*)"] --> Prune["Stage 1: pruner<br/>turbo prune api --docker"]
+    Prune -->|"out/json/ + pnpm-lock.yaml"| Install["Stage 2: builder (Layer 1)<br/>pnpm install --frozen-lockfile"]
+    Prune -->|"out/full/ (pruned source)"| Build["Stage 2: builder (Layer 2)<br/>turbo run build --filter=api..."]
+    Install --> Build
+    Build <-->|"TURBO_API + TURBO_TOKEN + TURBO_TEAM<br/>(Signed Artifacts)"| Cache["Remote Cache Server<br/>(ducktors/turborepo-remote-cache -> GCS)"]
+    Build -->|"Built dist/ + prod node_modules"| Runner["Stage 3: runner<br/>Lean Non-Root Node Alpine Image"]
 ```
 
-To build `apps/api`, we only need `apps/api`, `packages/utils`, and `packages/db`. `turbo prune` isolates this.
+---
 
-### `turbo.json` Configuration
+## 1. Modern Turborepo v2 `turbo.json` (`"tasks"`, Never `"pipeline"`)
 
-Ensure your `turbo.json` accurately defines `inputs` and `outputs` for tasks. This is crucial for correct hashing and pruning.
+Turborepo v2 replaced the deprecated v1 `"pipeline"` key with **`"tasks"`**. Always include `$TURBO_DEFAULT$` when customizing `inputs` so you do not accidentally exclude `package.json` or `tsconfig.json`, and enable cryptographic artifact signing under `remoteCache`:
 
-```json title="turbo.json"
+```json filename="turbo.json"
 {
   "$schema": "https://turbo.build/schema.json",
-  "pipeline": {
+  "remoteCache": {
+    "signature": true
+  },
+  "globalDependencies": ["**/.env.*local"],
+  "tasks": {
     "build": {
       "dependsOn": ["^build"],
-      "outputs": ["dist/**", ".next/**", "build/**"],
-      "inputs": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.js", "src/**/*.jsx", "tsconfig.json", "package.json"]
+      "inputs": ["$TURBO_DEFAULT$", ".env*"],
+      "outputs": ["dist/**", ".next/**", "!.next/cache/**"],
+      "env": ["NODE_ENV", "NEXT_PUBLIC_*"]
     },
     "test": {
       "dependsOn": ["^build"],
-      "outputs": [],
-      "inputs": ["src/**/*.test.ts", "src/**/*.test.tsx", "src/**/*.spec.ts", "src/**/*.spec.tsx"]
+      "inputs": ["$TURBO_DEFAULT$", "vitest.config.*"],
+      "outputs": ["coverage/**"]
     },
     "lint": {
+      "dependsOn": ["^build"],
       "outputs": []
     },
     "dev": {
@@ -98,306 +73,251 @@ Ensure your `turbo.json` accurately defines `inputs` and `outputs` for tasks. Th
 }
 ```
 
-### Dockerfile with `turbo prune`
+---
 
-Here's a multi-stage Dockerfile for an `api` application, leveraging `turbo prune`.
+## 2. Multi-Stage Dockerfile with `turbo prune api --docker`
 
-```dockerfile title="apps/api/Dockerfile"
-# Stage 1: Build dependencies and application
-FROM node:20-alpine AS builder
+In Turborepo v2, `turbo prune api --docker` (note the positional workspace name `api` rather than legacy `--scope=api`) creates an `./out/` folder with two purpose-built subdirectories:
+- **`out/json/`**: Only the `package.json` files and workspace config needed by `api` and its internal dependencies (plus `out/pnpm-lock.yaml`). Copying this *first* means Docker caches `pnpm install --frozen-lockfile` until a dependency actually changes.
+- **`out/full/`**: The complete pruned **source code** of `apps/api` and only the internal `packages/*` it depends on - so you never need to hardcode manual `COPY packages/db` lines in your Dockerfile!
 
-# Install pnpm globally
-RUN corepack enable && corepack prepare pnpm@latest --activate
+```dockerfile filename="apps/api/Dockerfile"
+# syntax=docker/dockerfile:1.7
 
-# Set working directory
+FROM node:22-alpine AS base
+ENV PNPM_HOME="/pnpm"
+ENV PATH="$PNPM_HOME:$PATH"
+RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
+
+# Stage 1: Prune the monorepo to only apps/api and its internal workspace deps
+FROM base AS pruner
+WORKDIR /app
+RUN pnpm add -g turbo@^2
+COPY . .
+RUN turbo prune api --docker
+
+# Stage 2: Install pruned dependencies (cached layer) and build with Remote Cache
+FROM base AS builder
 WORKDIR /app
 
-# Copy lockfile and package.json files first to leverage Docker cache
-# This layer changes infrequently, maximizing cache hits
-COPY pnpm-lock.yaml ./
-COPY package.json ./
-COPY turbo.json ./
+# Copy lockfile and pruned package.json manifests first for maximum Docker layer caching
+COPY --from=pruner /app/out/json/ .
+COPY --from=pruner /app/out/pnpm-lock.yaml ./pnpm-lock.yaml
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
+    pnpm install --frozen-lockfile
 
-# Copy only the pruned monorepo subset for the 'api' application
-# This command is executed by the CI/CD pipeline or locally before `docker build`
-# Example: `turbo prune --scope=api --docker`
-# The output of `turbo prune` is expected in the './.pruned-build' directory
-COPY .pruned-build/pnpm-workspace.yaml ./.pruned-build/
-COPY .pruned-build/full/ ./.pruned-build/full/
-COPY .pruned-build/json/ ./.pruned-build/json/
+# Copy pruned source files generated by turbo prune
+COPY --from=pruner /app/out/full/ .
 
-# Install dependencies using pnpm
-# Use --frozen-lockfile to ensure reproducible builds
-RUN pnpm install --frozen-lockfile --prod=false
+# Pass remote cache credentials safely via BuildKit secrets (never baked into image layers)
+ARG TURBO_TEAM
+ARG TURBO_API
+ENV TURBO_TEAM=$TURBO_TEAM
+ENV TURBO_API=$TURBO_API
 
-# Copy the actual source code for the pruned packages
-# This is crucial: `turbo prune` only copies package.json and lockfiles,
-# not the source code itself. We copy it from the original context.
-# The `full` directory contains symlinks to the original source.
-# We need to copy the actual files.
-# This assumes the Docker build context is the root of the monorepo.
-COPY apps/api ./apps/api
-COPY packages/db ./packages/db
-COPY packages/utils ./packages/utils
+RUN --mount=type=secret,id=turbo_token \
+    --mount=type=secret,id=turbo_sig \
+    TURBO_TOKEN="$(cat /run/secrets/turbo_token)" \
+    TURBO_REMOTE_CACHE_SIGNATURE_KEY="$(cat /run/secrets/turbo_sig)" \
+    pnpm turbo run build --filter=api...
 
-# Build the 'api' application
-# Turborepo will use its cache or build if necessary
-RUN pnpm turbo run build --filter=api...
+# Isolate production-only node_modules for apps/api
+RUN pnpm --filter=api --prod deploy /prod/api
 
-# Stage 2: Production image
-FROM node:20-alpine AS runner
-
-# Install pnpm globally (for production dependencies if needed, though often not)
-RUN corepack enable && corepack prepare pnpm@latest --activate
-
+# Stage 3: Minimal non-root production runtime image
+FROM node:22-alpine AS runner
 WORKDIR /app
+ENV NODE_ENV=production
 
-# Copy only production dependencies from the builder stage
-# This ensures a minimal production image
-COPY --from=builder /app/pnpm-lock.yaml ./
-COPY --from=builder /app/package.json ./
-COPY --from=builder /app/turbo.json ./
-COPY --from=builder /app/.pruned-build/pnpm-workspace.yaml ./.pruned-build/
-COPY --from=builder /app/.pruned-build/json/ ./.pruned-build/json/
+RUN addgroup --system --gid 1001 nodejs \
+ && adduser --system --uid 1001 appuser
 
-# Install production dependencies
-RUN pnpm install --prod --frozen-lockfile
+COPY --from=builder --chown=appuser:nodejs /prod/api ./
 
-# Copy the built application artifacts from the builder stage
-# This includes `dist` directories for the API and its dependencies
-COPY --from=builder /app/apps/api/dist ./apps/api/dist
-COPY --from=builder /app/packages/db/dist ./packages/db/dist
-COPY --from=builder /app/packages/utils/dist ./packages/utils/dist
-
-# Expose port (if applicable)
+USER appuser
 EXPOSE 3000
-
-# Define the command to run the application
-CMD ["node", "apps/api/dist/index.js"]
+CMD ["node", "dist/index.js"]
 ```
 
-**Explanation of `turbo prune` in Docker context:**
+Notice two major production safeguards in this Dockerfile:
+1. **`--mount=type=secret`** keeps `TURBO_TOKEN` and `TURBO_REMOTE_CACHE_SIGNATURE_KEY` out of Docker image history and `docker inspect` metadata (unlike `ARG`/`ENV` secrets).
+2. **`pnpm --filter=api --prod deploy /prod/api`** creates a standalone directory with compiled artifacts and production-only dependencies - zero `devDependencies`, zero source TypeScript, and non-root execution.
 
-1.  **`turbo prune --scope=api --docker`**: This command, executed *before* `docker build`, creates a `.pruned-build` directory at the monorepo root.
-    *   `pnpm-workspace.yaml`: Copied to `.pruned-build/pnpm-workspace.yaml`.
-    *   `full/`: Contains symlinks to `package.json` files of all relevant packages.
-    *   `json/`: Contains `package.json` files of all relevant packages, but flattened.
-2.  **`COPY .pruned-build/...`**: We copy these generated files into the Docker image.
-3.  **`pnpm install`**: With the pruned `package.json` files and `pnpm-lock.yaml`, `pnpm` installs only the necessary dependencies.
-4.  **`COPY apps/api ./apps/api`**: Crucially, `turbo prune` does *not* copy source files. You must explicitly copy the source code for the target application and its direct dependencies from the original monorepo context. This is why the `docker build` command should be run from the monorepo root.
-5.  **`pnpm turbo run build --filter=api...`**: Turborepo builds the `api` application and its upstream dependencies.
+---
 
-## Self-Hosted Remote Cache with GCS
+## 3. Remote Caching: Vercel Remote Cache vs. Self-Hosted GCS (`TURBO_API`)
 
-Turborepo supports various remote cache backends. For enterprise environments, a self-hosted solution using cloud storage (GCS, S3) offers control, scalability, and cost-effectiveness.
+Turborepo does **not** talk directly to GCS or S3 bucket SDKs from the CLI (there are no `TURBO_REMOTE_CACHE_GCS_BUCKET` variables in Turborepo). Instead, the CLI speaks a clean HTTP Remote Cache protocol configured through standard environment variables:
 
-### GCS Bucket Setup
+| Deployment Model | Required Turborepo CLI Env Vars | Best Fit |
+| :--- | :--- | :--- |
+| **Vercel Remote Cache (Managed)** | `TURBO_TOKEN`, `TURBO_TEAM` | Zero-ops setup, Vercel-hosted teams |
+| **Self-Hosted GCS / S3 Cache** | `TURBO_API`, `TURBO_TOKEN`, `TURBO_TEAM`, optional `TURBO_REMOTE_CACHE_SIGNATURE_KEY` | Regulated enterprises, VPC/GCP residency, zero SaaS egress fees |
 
-1.  Create a GCS bucket: `gs://your-turborepo-cache-bucket`
-2.  Ensure appropriate IAM permissions: The service account or user accessing the cache needs `Storage Object Admin` or `Storage Object Creator` and `Storage Object Viewer` roles.
+### Running a Self-Hosted GCS Remote Cache Server
 
-### Turborepo Configuration for GCS
-
-Turborepo uses environment variables to configure remote caching.
+Deploy the widely adopted open-source **`ducktors/turborepo-remote-cache`** container (for example on Google Cloud Run or Kubernetes with Workload Identity) backed by a GCS bucket with a 30-day lifecycle retention rule:
 
 ```bash
-# .env.local or CI environment variables
-TURBO_REMOTE_CACHE_SIGNATURE_KEY="your_strong_secret_key_for_signing_cache_requests"
-TURBO_REMOTE_CACHE_READ_ONLY="false" # Set to true for read-only environments
-TURBO_REMOTE_CACHE_GCS_BUCKET="your-turborepo-cache-bucket"
-TURBO_REMOTE_CACHE_GCS_SERVICE_ACCOUNT_KEY="path/to/your/gcs-service-account-key.json" # Or base64 encoded JSON
+# Container environment for ducktors/turborepo-remote-cache on Cloud Run / GKE
+STORAGE_PROVIDER="google-cloud-storage"
+STORAGE_PATH="your-turborepo-cache-bucket"
+TURBO_TOKEN="your-shared-ci-bearer-token"
 ```
 
-**Important Security Note:** Never commit `TURBO_REMOTE_CACHE_SIGNATURE_KEY` or `TURBO_REMOTE_CACHE_GCS_SERVICE_ACCOUNT_KEY` directly into your repository. Use environment variables, secret management systems (e.g., GitHub Secrets, GCP Secret Manager).
-
-For CI/CD, you'll typically base64 encode the service account key JSON and store it as a secret.
+Then point any developer machine or GitHub Actions runner at that HTTP endpoint:
 
 ```bash
-# Example for GitHub Actions
-echo "${{ secrets.GCP_SERVICE_ACCOUNT_KEY_BASE64 }}" | base64 --decode > gcs-key.json
-export TURBO_REMOTE_CACHE_GCS_SERVICE_ACCOUNT_KEY=$(pwd)/gcs-key.json
+export TURBO_API="https://turbo-cache.company.internal"
+export TURBO_TEAM="team_platform"
+export TURBO_TOKEN="${TURBO_TOKEN}"
+export TURBO_REMOTE_CACHE_SIGNATURE_KEY="${TURBO_REMOTE_CACHE_SIGNATURE_KEY}"
 ```
 
-## CI Pipeline Speedup with GitHub Actions
+With `"remoteCache": { "signature": true }` in `turbo.json`, Turborepo signs every uploaded artifact with HMAC-SHA256 using `TURBO_REMOTE_CACHE_SIGNATURE_KEY` and verifies signatures on download - blocking cache-poisoning attacks even if the storage bucket is compromised.
 
-Integrating the above components into a GitHub Actions workflow dramatically reduces CI build times.
+---
 
-```yaml title=".github/workflows/ci.yml"
-name: CI Build & Test
+## 4. GitHub Actions CI Workflow with Remote Cache & BuildKit Secrets
+
+```yaml filename=".github/workflows/ci-api.yml"
+name: CI Build, Test & Pruned Docker Image
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
-    branches:
-      - main
+    branches: [main]
 
 jobs:
-  build-api:
+  build-and-package:
     runs-on: ubuntu-latest
+    env:
+      TURBO_API: ${{ vars.TURBO_API }}
+      TURBO_TEAM: ${{ vars.TURBO_TEAM }}
+      TURBO_TOKEN: ${{ secrets.TURBO_TOKEN }}
+      TURBO_REMOTE_CACHE_SIGNATURE_KEY: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # Required for Turborepo to correctly detect changed files
+          fetch-depth: 0
+
+      - name: Enable pnpm via Corepack
+        run: corepack enable
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'pnpm' # Cache pnpm dependencies
+          node-version: 22
+          cache: pnpm
 
-      - name: Install pnpm
-        run: corepack enable && corepack prepare pnpm@latest --activate
-
-      - name: Install monorepo dependencies
+      - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Configure Turborepo Remote Cache (GCS)
-        env:
-          TURBO_REMOTE_CACHE_SIGNATURE_KEY: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
-          TURBO_REMOTE_CACHE_GCS_BUCKET: your-turborepo-cache-bucket
-          GCP_SERVICE_ACCOUNT_KEY_BASE64: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY_BASE64 }}
-        run: |
-          echo "${{ env.GCP_SERVICE_ACCOUNT_KEY_BASE64 }}" | base64 --decode > gcs-key.json
-          export TURBO_REMOTE_CACHE_GCS_SERVICE_ACCOUNT_KEY=$(pwd)/gcs-key.json
-          echo "TURBO_REMOTE_CACHE_GCS_SERVICE_ACCOUNT_KEY=$(pwd)/gcs-key.json" >> $GITHUB_ENV
-          echo "TURBO_REMOTE_CACHE_SIGNATURE_KEY=${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}" >> $GITHUB_ENV
-          echo "TURBO_REMOTE_CACHE_GCS_BUCKET=your-turborepo-cache-bucket" >> $GITHUB_ENV
+      - name: Run lint, test, and build via Turborepo Remote Cache
+        run: pnpm turbo run lint test build --filter=...[origin/main]
 
-      - name: Build API application with Turborepo
-        run: pnpm turbo run build --filter=api...
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
-      - name: Run API tests with Turborepo
-        run: pnpm turbo run test --filter=api...
-
-      - name: Lint API application with Turborepo
-        run: pnpm turbo run lint --filter=api...
-
-      - name: Prune API for Docker build
-        run: pnpm turbo prune --scope=api --docker
-
-      - name: Build Docker image for API
-        run: docker build -t your-registry/api:${{ github.sha }} -f apps/api/Dockerfile .
-
-      - name: Push Docker image (example)
-        # Add Docker login steps here if pushing to a private registry
-        # run: docker push your-registry/api:${{ github.sha }}
-        run: echo "Docker image built: your-registry/api:${{ github.sha }}"
+      - name: Build pruned API Docker image with BuildKit secrets
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          push: false
+          tags: registry.company.internal/api:${{ github.sha }}
+          build-args: |
+            TURBO_TEAM=${{ vars.TURBO_TEAM }}
+            TURBO_API=${{ vars.TURBO_API }}
+          secrets: |
+            turbo_token=${{ secrets.TURBO_TOKEN }}
+            turbo_sig=${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 ```
 
-**Key optimizations in the CI workflow:**
+---
 
-*   **`actions/checkout@v4` with `fetch-depth: 0`**: Ensures Turborepo has access to the full Git history for accurate change detection and caching.
-*   **`actions/setup-node@v4` with `cache: 'pnpm'`**: Caches `node_modules` for `pnpm`, reducing `pnpm install` time on subsequent runs.
-*   **Turborepo Remote Cache Configuration**: Environment variables are set up to point Turborepo to the GCS cache.
-*   **`pnpm turbo run build --filter=api...`**: Turborepo intelligently builds only the `api` application and its dependencies. If a cache hit occurs, this step completes almost instantly.
-*   **`pnpm turbo prune --scope=api --docker`**: Creates the optimized build context for Docker.
-*   **`docker build ... -f apps/api/Dockerfile .`**: Builds the Docker image. Because `turbo prune` reduced the context and the Dockerfile is multi-stage, this step is significantly faster.
+## Production Troubleshooting Checklist
 
-## Production Gotchas & Troubleshooting
+1. **Unexpected `cache MISS` in CI:** Run `pnpm turbo run build --filter=api... --summarize` (or `--dry-run=json`) locally and in CI, then diff the two generated JSON summaries to see the exact file, lockfile entry, or `env` variable that changed the hash.
+2. **Missing runtime env vars under Turborepo v2 Strict Mode:** Because v2 strips undeclared environment variables during task execution, add every build-time variable explicitly to `env` (or `passThroughEnv` if it should not invalidate the cache hash).
+3. **Slow Docker rebuilds after editing README or docs:** Always commit a `.dockerignore` excluding `.git`, `node_modules`, `.turbo`, `**/*.md`, and test artifacts so `COPY . .` in the `pruner` stage stays fast.
+4. **GCS bucket costs growing over time:** Attach a Google Cloud Storage Object Lifecycle rule deleting objects older than 14 to 30 days - stale commit hashes are rarely hit after a sprint closes.
 
-1.  **Cache Misses Despite No Code Changes:**
-    *   **Symptom:** Turborepo reports `cache MISS` even when no relevant code has changed.
-    *   **Cause:**
-        *   Incorrect `inputs` or `outputs` in `turbo.json`. If a file that influences the build is not listed in `inputs`, its changes won't invalidate the cache. If `outputs` are not correctly defined, Turborepo might not store the full output.
-        *   Environment variables not consistently set. If `env` variables defined in `turbo.json` change between runs, the hash changes.
-        *   `package.json` or `pnpm-lock.yaml` changes in a dependency.
-        *   `fetch-depth` in `actions/checkout` is too shallow, preventing Turborepo from accurately detecting changes.
-    *   **Fix:**
-        *   Review `turbo.json` `inputs` and `outputs` carefully. Use `git diff --name-only <commit-ish>` to identify files that changed and ensure they are covered.
-        *   Ensure all relevant environment variables are consistently passed to Turborepo.
-        *   Set `fetch-depth: 0` in `actions/checkout`.
-        *   Run `pnpm turbo run <task> --dry-run=json` to inspect the computed hash and inputs.
-
-2.  **`turbo prune` Not Including Necessary Files:**
-    *   **Symptom:** Docker build fails because a file or package expected by the target application is missing after `turbo prune`.
-    *   **Cause:**
-        *   The `turbo prune` command's `--scope` is too narrow, or the dependency graph is not correctly understood by Turborepo.
-        *   The `COPY` commands in the Dockerfile are incomplete, not copying all necessary source files from the original monorepo context.
-    *   **Fix:**
-        *   Verify the dependency graph using `pnpm turbo graph --filter=api...`. Ensure all required packages are listed.
-        *   Manually inspect the `.pruned-build` directory after running `turbo prune`.
-        *   Double-check the `COPY` commands in your Dockerfile, ensuring all source directories for the target app and its direct dependencies are included. Remember `turbo prune` only handles `package.json` and lockfiles, not source.
-
-3.  **GCS Permissions Errors:**
-    *   **Symptom:** Turborepo fails to upload or download from GCS with permission denied errors.
-    *   **Cause:** The service account key used does not have sufficient IAM permissions on the GCS bucket.
-    *   **Fix:** Grant `Storage Object Admin` or at least `Storage Object Creator` and `Storage Object Viewer` roles to the service account on the specific GCS bucket. Ensure the `TURBO_REMOTE_CACHE_GCS_SERVICE_ACCOUNT_KEY` path is correct and the file is readable.
-
-4.  **Slow `pnpm install` in Docker:**
-    *   **Symptom:** Even with `turbo prune`, `pnpm install` takes a long time in the Docker build.
-    *   **Cause:**
-        *   The `pnpm-lock.yaml` or `package.json` files are frequently changing, invalidating the Docker layer cache for `pnpm install`.
-        *   No `pnpm` cache is used in the Dockerfile.
-    *   **Fix:**
-        *   Ensure `pnpm-lock.yaml` is committed and kept up-to-date.
-        *   Structure your Dockerfile to copy `pnpm-lock.yaml`, `package.json`, and `turbo.json` *first*, then run `pnpm install`. This maximizes layer caching.
-        *   Consider using a shared `pnpm` cache volume for local development, though this is harder in CI. The `actions/setup-node` cache helps in CI.
-
+---
 
 ## Test Your Knowledge
 
-<Quiz questions={
-  [
-    {
-      "question": "A team is experiencing significantly slower-than-expected build times in their CI/CD pipeline despite implementing Turborepo with remote caching. Upon investigation, they discover that many tasks are consistently re-running instead of hitting the cache. Which of the following is the MOST likely root cause, considering real-world engineering challenges?",
-      "options": [
-        "The GCS remote cache is misconfigured with incorrect authentication credentials, preventing cache writes and reads.",
-        "The `turbo.json` files are not correctly defining `inputs` and `env` variables, leading to hash mismatches for identical task executions.",
-        "The CI agents are running on machines with insufficient disk space, causing local cache eviction before remote cache synchronization.",
-        "The network latency between the CI agents and the GCS remote cache is excessively high, making cache retrieval slower than re-execution."
-      ],
-      "correctAnswer": 1,
-      "explanation": "Turborepo's caching relies heavily on the content-addressable principle. If `inputs` and `env` variables are not accurately defined in `turbo.json`, even minor, irrelevant changes (e.g., a comment in a file not listed as an input) or undeclared environment variables can cause the computed hash to change, leading to a cache miss and task re-execution. While other options could cause issues, incorrect `turbo.json` configuration for hashing is a very common and subtle reason for cache misses in production. Misconfigured GCS credentials (Option 0) would likely result in explicit errors, not just re-runs. Insufficient disk space (Option 2) primarily affects local cache, and while it could lead to more remote cache reliance, it wouldn't inherently cause consistent re-runs if the remote cache is otherwise working. High network latency (Option 3) would make cache retrieval slow, but it wouldn't cause a cache miss (i.e., the task would still attempt to retrieve from cache, just slowly, or eventually time out, rather than always re-running due to a hash mismatch)."
-    },
-    {
-      "question": "A development team is using `turbo prune` to optimize their Docker builds for a specific application within a large monorepo. They notice that despite `turbo prune` successfully reducing the build context, the final Docker image size for the application is still larger than expected, containing many unnecessary development dependencies. What is the most effective strategy to address this issue?",
-      "options": [
-        "Modify the `turbo.json` `inputs` for the application to exclude development-related files and directories.",
-        "Implement a multi-stage Docker build, ensuring that development dependencies are installed only in an intermediate build stage and not copied to the final image.",
-        "Adjust the `package.json` `dependencies` and `devDependencies` for all packages in the monorepo to be more granular.",
-        "Increase the frequency of `npm prune` or `pnpm prune` commands within the Dockerfile to remove unused packages."
-      ],
-      "correctAnswer": 1,
-      "explanation": "`turbo prune` primarily reduces the *build context* sent to the Docker daemon, not necessarily the *contents* of the final image if those contents are copied from a build stage that includes development dependencies. The most effective way to reduce the final image size by excluding development dependencies is to use a multi-stage Docker build. In this pattern, development dependencies are installed and used in an initial build stage, and only the essential build artifacts (e.g., compiled JavaScript, static assets) are copied to a much smaller, 'production' stage that uses a minimal base image. Option 0 (modifying `inputs`) helps `turbo prune` but doesn't prevent dependencies from being installed if they are part of the pruned output. Option 2 (adjusting `dependencies`/`devDependencies`) is good practice but might not fully eliminate all build-time development dependencies from the final image without multi-stage builds. Option 3 (`npm prune`/`pnpm prune`) can help, but multi-stage builds are a more robust and common pattern for achieving minimal production images by completely separating build environments from runtime environments."
-    }
-  ]
-} />
+<Quiz questions={[
+  {
+    "question": "In Turborepo v2, what does `turbo prune api --docker` generate inside `./out/` to optimize Docker layer caching?",
+    "options": [
+      "A single flat bundle containing all apps in the monorepo.",
+      "`out/json/` (pruned `package.json` manifests + `pnpm-lock.yaml` for cached dependency installation) and `out/full/` (the pruned source files of `api` and its internal workspace dependencies).",
+      "Only a `.dockerignore` file without any source code.",
+      "A compiled Linux binary that skips `pnpm install`."
+    ],
+    "correctAnswer": 1,
+    "explanation": "Copying `out/json/` and `out/pnpm-lock.yaml` first lets Docker cache `pnpm install --frozen-lockfile` across source-only edits, while copying `out/full/` next brings in only the pruned source trees needed for `api`."
+  },
+  {
+    "question": "How does the Turborepo CLI connect to a self-hosted Google Cloud Storage (GCS) remote cache?",
+    "options": [
+      "By setting `TURBO_REMOTE_CACHE_GCS_BUCKET` directly in `turbo.json`.",
+      "By pointing `TURBO_API` (alongside `TURBO_TOKEN` and `TURBO_TEAM`) to an HTTP remote cache server such as `ducktors/turborepo-remote-cache` backed by GCS.",
+      "By mounting a GCS bucket as a local `/tmp` folder inside GitHub Actions.",
+      "Turborepo only works with local disk caching."
+    ],
+    "correctAnswer": 1,
+    "explanation": "Turborepo speaks an HTTP Remote Cache API configured with `TURBO_API`, `TURBO_TOKEN`, and `TURBO_TEAM`. A lightweight server like `ducktors/turborepo-remote-cache` bridges that HTTP API to GCS or S3."
+  },
+  {
+    "question": "Which top-level key is required in `turbo.json` for Turborepo v2, and what does `TURBO_REMOTE_CACHE_SIGNATURE_KEY` with `remoteCache.signature: true` protect against?",
+    "options": [
+      "`\"pipeline\"`, protecting against Docker image bloat.",
+      "`\"tasks\"`, and HMAC artifact signing protects against tampered or poisoned remote cache artifacts.",
+      "`\"targets\"`, and it encrypts `.env` files in Git.",
+      "`\"workflows\"`, and it replaces `pnpm-lock.yaml`."
+    ],
+    "correctAnswer": 1,
+    "explanation": "Turborepo v2 uses `\"tasks\"` (replacing deprecated `\"pipeline\"`), and enabling `remoteCache: { signature: true }` signs and verifies cache tarballs using `TURBO_REMOTE_CACHE_SIGNATURE_KEY` to prevent cache poisoning."
+  }
+]} />
 
-
-## You Might Also Like
-
-- [Astral uv in Docker: Multi-Stage Builds, BuildKit Caching & Fast CI](/en/blog/python-uv-package-manager-guide)
-- [Docker BuildKit Cache Mounts: Python uv, Go & Node.js Guide (2026)](/en/blog/docker-buildkit-cache-mount-optimization)
-- [FastAPI Docker Multistage Builds: Cut Your Image Size by 70%](/en/blog/fastapi-docker-multistage-build)
-- [Why My Docker Images Were 1GB (And How I Shrank Them to 50MB)](/en/blog/docker-image-optimization)
-
+---
 
 ## Frequently Asked Questions
 
-### Q1: How does Turborepo handle changes in transitive dependencies for caching?
-Turborepo's hashing mechanism considers the `package.json` of the current package and all its transitive dependencies. If any `package.json` in the dependency chain changes, or if the `pnpm-lock.yaml` (or `yarn.lock`, `package-lock.json`) changes, the hash for tasks depending on those packages will be invalidated, leading to a cache miss. This ensures correctness.
+<FAQ
+  questions={[
+    {
+      question: "Why should we pass TURBO_TOKEN using BuildKit --mount=type=secret instead of Docker ARG/ENV?",
+      answer: "Values passed via `ARG` or `ENV` can leak into Docker layer metadata and `docker history` output. BuildKit `--mount=type=secret` exposes the token only at `/run/secrets/*` during that single `RUN` instruction without persisting it into any image layer."
+    },
+    {
+      question: "How do I find out why a Turborepo task missed the remote cache?",
+      answer: "Run `pnpm turbo run build --summarize` in both environments and compare the JSON summaries in `.turbo/runs/`. The diff pinpoints the exact input file hash, dependency change, or declared environment variable that differed."
+    },
+    {
+      question: "Can we use AWS S3 or Cloudflare R2 instead of Google Cloud Storage for a self-hosted remote cache?",
+      answer: "Yes. Because Turborepo talks to any HTTP server implementing its Remote Cache API (`TURBO_API`), servers like `ducktors/turborepo-remote-cache` support GCS, AWS S3, Azure Blob Storage, and S3-compatible stores like Cloudflare R2 or MinIO by switching `STORAGE_PROVIDER`."
+    },
+    {
+      question: "Why does the GitHub Actions checkout step set fetch-depth: 0?",
+      answer: "Filters like `--filter=...[origin/main]` compare the current branch against the base branch using Git history. A shallow clone (`fetch-depth: 1`, the default) lacks the merge base commit and causes Git range filters to fail."
+    }
+  ]}
+/>
 
-### Q2: Can I use a different remote cache backend than GCS?
-Yes. Turborepo supports various remote cache providers. Besides GCS, it natively supports Vercel Remote Cache (for Vercel deployments), AWS S3, and a generic HTTP endpoint. For S3, you would use `TURBO_REMOTE_CACHE_S3_BUCKET`, `TURBO_REMOTE_CACHE_S3_REGION`, and AWS credentials. For a custom HTTP endpoint, you'd configure `TURBO_REMOTE_CACHE_URL`.
+---
 
-### Q3: What's the impact of `fetch-depth: 0` on CI performance and security?
-`fetch-depth: 0` instructs Git to fetch the entire history of the repository, not just the latest commit.
-*   **Performance:** For very large repositories with long histories, this can add a few seconds to the checkout time. However, it's often negligible compared to the time saved by effective Turborepo caching.
-*   **Security:** Fetching the entire history means more data is pulled into the CI runner. For public repositories, this is generally not a concern. For private repositories, ensure your CI environment is secure. It's a necessary trade-off for Turborepo's accurate change detection.
+## You Might Also Like
 
-### Q4: How do I debug Turborepo cache issues locally?
-Use the `--dry-run` flag with `pnpm turbo run`.
-*   `pnpm turbo run build --filter=api... --dry-run`: Shows which tasks would run and why (e.g., `cache MISS`, `cache HIT`).
-*   `pnpm turbo run build --filter=api... --dry-run=json`: Provides a detailed JSON output, including the computed hash for each task, its inputs, and outputs. This is invaluable for understanding why a cache miss occurred.
-*   Set `TURBO_LOG_LEVEL=debug` for verbose logging.
-
-### Q5: My Docker image is still large despite `turbo prune` and multi-stage builds. What could be wrong?
-*   **Unnecessary files copied:** Double-check your `.dockerignore` file. Ensure it excludes development-only files, `.git`, `node_modules` (except for the `pnpm install` step), and other build artifacts.
-*   **Build-time dependencies in runtime image:** Ensure your production stage (`runner` in the example) only copies *built artifacts* and *production dependencies*. If you copy `node_modules` from the `builder` stage directly without re-installing with `--prod`, you'll include dev dependencies.
-*   **Large base image:** `node:20-alpine` is generally lean. Avoid larger base images like `node:20` (Debian-based) for production.
-*   **Leftover build tools:** Ensure your `runner` stage doesn't contain compilers, linters, or other build tools from the `builder` stage. The example Dockerfile correctly addresses this by only copying specific `dist` directories and re-installing `pnpm` for prod dependencies.
-
-By meticulously applying these strategies, organizations can achieve significant reductions in CI build times, leading to faster feedback loops, more frequent deployments, and improved developer productivity.
+- [Building a Modern TypeScript Monorepo](/en/blog/typescript-monorepo-guide)
+- [Docker BuildKit Cache Mounts: Python uv, Go & Node.js Guide (2026)](/en/blog/docker-buildkit-cache-mount-optimization)
+- [Why My Docker Images Were 1GB (And How I Shrank Them to 50MB)](/en/blog/docker-image-optimization)
+- [Playwright Visual Regression Testing at Scale: Docker Baselines, Pixelmatch & Flaky CI Shields](/en/blog/playwright-visual-regression-testing-turborepo)

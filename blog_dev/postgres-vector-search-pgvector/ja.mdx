@@ -1,20 +1,21 @@
 ---
-title: "pgvectorによるベクトル検索のスケーリング"
+title: "pgvectorのHNSWチューニングで1,000万ベクトルを15ms未満で検索する方法"
 date: '2026-11-01'
+lastUpdated: '2026-12-18'
 draft: false
-summary: "pgvectorを使用してPostgreSQLでスケーラブルで高性能なセマンティック検索を構築する方法を、HNSWインデックス、IVFFlatのトレードオフ、コサイン距離、ハイブリッドSQLクエリを交えて解説します。"
+category: Tech
+programmingLanguage: 'SQL'
+summary: "PostgreSQL pgvector 0.8+のHNSWで1,000万件の埋め込みを15ms未満で検索するチューニング手順：正確なRAM計算、halfvecとバイナリ量子化リスコアリング、反復スキャン、EXPLAIN ANALYZE検証。"
 tags: ["postgresql", "pgvector", "vector-search", "rag", "ai"]
 images:
   - "/static/images/postgres-vector-search-pgvector.webp"
 ---
 
-RAGパイプラインにPinecone、Weaviate、Qdrantのような特殊なベクトルデータベースの契約を結ぶ前に、プライマリデータベースをよく見てください。もしあなたのスタックがすでにPostgreSQLを実行しているなら、専用のベクトルデータベースは必要ないかもしれません。
+RAGパイプラインのためにPinecone、Weaviate、Qdrantなどの専用ベクトルデータベースを契約する前に、まず既存のプライマリデータベースを見直してみてください。すでにPostgreSQLを運用しているなら、別のデータストアを増やさずに1,000万ベクトル規模までスケールできるケースは少なくありません。
 
-スタンドアロンのベクトルデータベースを立ち上げるということは、2つの信頼できる情報源を管理し、二重書き込み同期スクリプトを書き、ユーザーがレコードを削除または更新するたびに結果整合性の悪夢に対処することを意味します。
+スタンドアロンのベクトルDBを導入すると、信頼できる情報源が2つに分かれ、二重書き込み同期パイプラインの保守や、権限変更・レコード削除時の結果整合性トラブルへの対処が必要になります。`pgvector`拡張を使えば、埋め込みをリレーショナルテーブルと同じデータベースに配置でき、ACIDトランザクション、バックアップ、SQL結合をそのまま共有できます。
 
-`pgvector`拡張機能を使えば、埋め込みはリレーショナルテーブルのすぐ隣に配置され、同じACID保証、自動バックアップ、シームレスなハイブリッドSQL結合を共有できます。
-
-ここでは、RAGパイプラインでベクトル検索がどのように機能するか、`pgvector`を構成する方法、100万を超える埋め込みにスケールするHNSWインデックスを構築する方法、そしてPostgresを離れることなく高速なコサイン類似度検索を実行する方法を説明します。
+ただし、`pgvector`で1,000万件の1,536次元ベクトルを15ms未満で検索するには、デフォルトのfloat32設定のままでは不可能です。正確なRAM見積もり、`pgvector` 0.7+の量子化（`halfvec`と`bit`による2段階リスコアリング）、`pgvector` 0.8+の反復インデックススキャン、そして`EXPLAIN ANALYZE`による実行計画の検証が不可欠です。
 
 ![PostgreSQL pgvector and HNSW Index Search Architecture](/static/images/postgres-vector-search-pgvector-infographic.webp)
 
@@ -22,165 +23,183 @@ RAGパイプラインにPinecone、Weaviate、Qdrantのような特殊なベク�
 
 <InteractiveToolCard tool="pgvector" />
 
-## スタンドアロンのベクトルデータベースが失敗する場所
+## 素朴なFloat32設定が1,000万ベクトルで破綻する理由
 
-Pinecone、Milvus、Qdrantのような専用のベクトルデータベースは堅牢なツールですが、それをスタックに導入することは次のことを意味します。
-1. セカンダリデータベースを維持し、二重同期パイプラインを作成する必要があります。
-2. ユーザーがPostgresでアカウントを削除したり記事を編集したりした場合、ベクトルストアで分散削除/更新を調整する必要があります。
-3. 権限チェック（`WHERE org_id = $1`）は、ぎこちない事前フィルタリングまたは2段階のクエリ処理になります。
+HNSWインデックスが15ms未満で応答できるのは、ホットなグラフ構造がRAM（`shared_buffers`とOSのページキャッシュ）に収まっている場合だけです。グラフ探索がSSDへのランダム読み込みにスピルアウトすると、p95レイテンシは10msから200ms以上へと急増します。
 
-`pgvector`を使用すると、埋め込みはプライマリデータベースに直接保存されます。挿入はACIDトランザクションです。削除は行とそのベクトルの両方を同時にクリーンアップします。
+ハードウェアをプロビジョニングする前に、1,536次元埋め込み（`text-embedding-3-small`など）の正確なメモリ計算を確認しましょう。
 
-## pgvectorのセットアップ
+| 格納型（`pgvector` 0.7+） | バイト / ベクトル | 生データ（100万件） | 生データ（1,000万件） | HNSWインデックス概算サイズ（1,000万件、`m = 16`） |
+| :--- | :--- | :--- | :--- | :--- |
+| `vector(1536)`（float32） | 6,144 B | 約6.14 GB | 約61.4 GB | 約80 GB〜95 GB |
+| `halfvec(1536)`（float16） | 3,072 B | 約3.07 GB | 約30.7 GB | 約40 GB〜50 GB |
+| `bit(1536)`（バイナリ量子化） | 192 B | 約192 MB | 約1.92 GB | 約3.0 GB〜4.5 GB |
 
-`pgvector`の利用開始は非常に簡単です。最新のマネージドPostgreSQLプロバイダー（AWS RDS、Supabase、Google Cloud SQL、Neonなど）を使用している場合、`pgvector`はほぼ確実にすでにサポートされており、有効にするだけで済みます。
+デフォルトのfloat32 `vector(1536)`では、100万件の段階ですでにHNSWインデックス単体に約8 GB〜10 GBのRAMが必要となり、1,000万件ではグラフをメモリに常駐させるだけで約90 GBに達します。
 
-PostgreSQLをローカルまたはカスタムサーバーで実行している場合は、ソースからコンパイルしてインストールできます。バイナリがサーバーにインストールされたら、次のSQLコマンドを実行してデータベースで拡張機能を有効にします。
+格納列を`halfvec(1536)`（`pgvector` 0.7.0で導入されたfloat16）に切り替え、バイナリ量子化した`bit(1536)`の式インデックスで粗い候補を取得してから`halfvec`でリスコアリングすれば、1,000万件のHNSWグラフ全体が約3 GB〜4.5 GBのRAMに収まります。
 
-```sql
--- Enable the pgvector extension in your database
-CREATE EXTENSION IF NOT EXISTS vector;
+## 2段階バイナリ量子化アーキテクチャ
+
+90 GBのfloat32グラフをRAMに載せる代わりに、メモリ常駐の軽量な`bit(1536)` HNSWインデックスでハミング距離（`<~>`）の上位50〜100候補を抽出し、その候補だけを対象に`halfvec(1536)`のコサイン距離（`<=>`）で精密に再ランク付けします。
+
+```mermaid
+flowchart LR
+    Q["クエリベクトル (1536d)"] --> BQ["binary_quantize(query)::bit(1536)"]
+    BQ --> HNSW["RAM常駐 bit HNSWインデックス"]
+    HNSW -->|"粗い候補上位100件 (ORDER BY + LIMIT)"| RESCORE["正確な halfvec(1536) コサイン再スコア"]
+    RESCORE -->|"最終上位10件"| OUT["15ms未満かつ高リコールの結果"]
 ```
 
-拡張機能が正常に有効になったので、新しい`vector`データ型を利用できるようになりました。テキストドキュメントのチャンクとそれに対応する埋め込みを保存するテーブルを作成しましょう。たとえば、OpenAIの標準埋め込みを使用している場合、次元数は通常1536です。
+## スキーマ設計と式インデックスの作成
+
+`pgvector`（反復スキャンが使える0.8.0以上を推奨）を有効化し、埋め込みを`halfvec(1536)`として保存することで、リコール劣化を最小限に抑えながらテーブル容量とI/Oを半減させます。
 
 ```sql
--- Create a table to store documents, metadata, and their vector embeddings
+-- pgvectorを有効化（halfvec・bit・反復スキャン対応の0.8+を推奨）
+CREATE EXTENSION IF NOT EXISTS vector;
+
 CREATE TABLE documents (
     id bigserial PRIMARY KEY,
+    tenant_id int NOT NULL,
+    category text NOT NULL,
     content text NOT NULL,
-    metadata jsonb,
-    -- Store a vector array with precisely 1536 dimensions
-    embedding vector(1536)
+    fts tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED,
+    embedding halfvec(1536) NOT NULL
 );
+
+-- 構造化フィルタとネイティブ全文検索用のB-TreeおよびGINインデックス
+CREATE INDEX documents_tenant_cat_idx ON documents (tenant_id, category);
+CREATE INDEX documents_fts_idx ON documents USING gin (fts);
 ```
 
-このテーブルへのデータの挿入は、他のPostgresテーブルへの挿入と同じくらい簡単です。アプリケーションコードから、ベクトルをフォーマットされた文字列または標準配列として提供するだけです。
+数百万行に対してHNSWインデックスを作成する前は、構築セッションの`maintenance_work_mem`と並列ワーカー数を引き上げ、構築中のディスクスラッシングを防ぎます。
 
 ```sql
--- Insert a sample document and its semantic embedding
-INSERT INTO documents (content, metadata, embedding)
-VALUES (
-    'Vector search enables semantic matching based on meaning, rather than keywords.',
-    '{"author": "Jane Doe", "category": "AI", "tenant_id": 101}',
-    '[0.012, -0.045, 0.088, ..., 0.011]'
-);
-```
+-- HNSW構築をRAM内で完結させるためのセッション設定
+SET maintenance_work_mem = '8GB';
+SET max_parallel_maintenance_workers = 7;
 
-## コサイン類似度検索の実行
-
-特定のクエリに最も関連性の高いドキュメントを見つけるには、まずユーザーのプレーンテキストクエリをまったく同じ埋め込みモデルを使用して埋め込みに変換し、次にデータベースで最も近いベクトルを検索する必要があります。`pgvector`は、ユークリッド距離（`<->`）、内積（`<#>`）、コサイン距離（`<=>`）を含むいくつかの距離メトリックをネイティブにサポートしています。
-
-ほとんどの最新のLLM埋め込み（プロバイダーによって正規化されていることが多い）では、コサイン距離が標準的で推奨されるメトリックです。ここでは、K-Nearest Neighbors（KNN）検索を実行して、セマンティックに最も類似した上位5つのドキュメントを迅速に見つける方法を示します。
-
-```sql
--- Find the 5 most semantically similar documents to a user's query vector
-SELECT 
-    id, 
-    content, 
-    -- Calculate cosine similarity by subtracting distance from 1
-    1 - (embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]') AS similarity_score
-FROM documents
-ORDER BY embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]'
-LIMIT 5;
-```
-
-カスタム演算子`<=>`がコサイン距離を計算していることに注目してください。コサイン類似度は数学的に`1 - cosine_distance`として定義されているため、直感的な類似度スコアを取得するために、`SELECT`句で距離を1から減算するだけです。
-
-## HNSWインデックスによるスケーリング
-
-上記のような標準的なKNNクエリは、テーブル内のすべての行を調べて正確な距離を計算するシーケンシャルスキャンを実行します。このExact Nearest Neighbor（ENN）アプローチは完璧な精度を保証しますが、データセットが数十万または数百万行に増加すると、信じられないほど遅くなります。
-
-ベクトル検索をエンタープライズレベルにスケールするには、Approximate Nearest Neighbor（ANN）アルゴリズムを使用する必要があります。これらのアルゴリズムは、わずかでしばしば知覚できない精度の低下（再現率）と引き換えに、大規模な対数的なパフォーマンス向上をもたらします。バージョン0.5.0以降、`pgvector`はHNSW（Hierarchical Navigable Small World）インデックスの堅牢なサポートを導入しました。これは、今日のベクトル検索のゴールドスタンダードアルゴリズムとして広く認識されています。
-
-HNSWは、各ノードがベクトルを表す多層グラフを構築します。検索は最も高く、最も疎な層から始まり、ベクトル空間を大きくジャンプして近傍を迅速に絞り込み、徐々に低く、より密な層にドリルダウンしてきめ細かいナビゲーションを行います。
-
-ここでは、`pgvector`でHNSWインデックスを作成し、コサイン距離に明示的に最適化する方法を示します。
-
-```sql
--- Create an HNSW index optimized for cosine distance calculations
-CREATE INDEX documents_embedding_hnsw_idx 
-ON documents 
-USING hnsw (embedding vector_cosine_ops)
+-- halfvec列に対するバイナリ量子化HNSW式インデックスを構築
+CREATE INDEX CONCURRENTLY documents_embedding_bq_hnsw_idx
+ON documents
+USING hnsw ((binary_quantize(embedding)::bit(1536)) bit_hamming_ops)
 WITH (m = 16, ef_construction = 64);
 ```
 
-### パフォーマンスチューニング: `m`と`ef_construction`
+### `m`、`ef_construction`、`hnsw.ef_search`のチューニング
 
-HNSWインデックス作成コマンドは、ビルド時間、メモリフットプリント、検索再現率のトレードオフを正確に調整できる2つの重要なパラメータを受け入れます。
+HNSWパラメータを正しく設定すると、OOMと過度な構築時間の両方を回避できます。
 
-- **`m`**: グラフ構築中に各要素に対して作成される双方向リンクの最大数。`m`が高いほど（例：32、64、または96）、高次元データ（1536次元ベクトルなど）の再現率が向上しますが、ディスクとRAM上のインデックスサイズ、およびビルド時間が大幅に増加します。デフォルトは16ですが、重い本番ワークロードでは64が推奨されることがよくあります。
-- **`ef_construction`**: インデックス構築時に使用される動的候補リストのサイズ。この値を増やすと（例：128、256、または512）、細心の注意を払って構築された高品質のグラフとより良い再現率が得られますが、インデックス作成時間が大幅に長くなるという明確なコストがかかります。これはクエリ時間ではなく、インデックスビルド時間にのみ影響します。
+- **`m`（デフォルト`16`）**: 各層のノードあたりの最大双方向リンク数。多くの本番ワークロードでは`16`〜`32`が最適帯です。`m`を大きくすると高次元データのリコールは上がりますが、インデックスサイズ・RAM消費・構築時間がすべて増加します。`m = 32`で目標リコールに届かないことが実測で判明しない限り、`64`への引き上げは避けてください。
+- **`ef_construction`（デフォルト`64`）**: インデックス構築時の動的候補リストサイズ。PostgreSQLでは`ef_construction`は`2 * m`以上である必要があります。`128`や`200`に上げるとクエリ速度を落とさずにグラフ品質を高められますが、構築時間は長くなります。
+- **`hnsw.ef_search`（デフォルト`40`）**: クエリ時の動的候補リストサイズ。トランザクション単位で`SET LOCAL hnsw.ef_search = 100;`のように引き上げ、数ミリ秒のレイテンシと引き換えにリコールを改善できます。
 
-さらに、クエリ実行中に、現在のトランザクションまたはセッションの`ef_search`を動的に調整して、検索フェーズで考慮される候補の数を制御できます。値が高いほど再現率が向上しますが、検索速度がわずかに低下します。
+## 2段階リスコアリングクエリ（CTE内のORDER BYとLIMIT）
 
-```sql
--- Adjust ef_search for the current session to prioritize recall (default is 40)
-SET hnsw.ef_search = 100;
-```
-
-## ハイブリッド検索：Postgresの究極の利点
-
-スタンドアロンのベクトルデータベースではなく`pgvector`を使用する最も説得力のある理由の1つは、複雑なハイブリッド検索を実行できることです。ベクトル類似性と従来のSQLフィルターおよび結合をシームレスかつトランザクション的に組み合わせることができます。たとえば、特定の著者、テナントID、または厳密な日付範囲でドキュメントを簡単にフィルタリングし、残りのサブセットをセマンティックな関連性でランク付けできます。
+2段階リスコアリングのCTEでは、内側のCTEに必ず`ORDER BY`と`LIMIT`を記述し、HNSWインデックスで候補数を絞ってから再スコアさせる必要があります。
 
 ```sql
-SELECT 
+BEGIN;
+SET LOCAL hnsw.ef_search = 100;
+
+WITH coarse_candidates AS (
+    SELECT id, content, embedding
+    FROM documents
+    ORDER BY binary_quantize(embedding)::bit(1536)
+             <~> binary_quantize($1::halfvec(1536))::bit(1536)
+    LIMIT 100
+)
+SELECT
+    id,
     content,
-    metadata->>'author' AS author,
-    1 - (embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]') AS similarity
-FROM documents
-WHERE metadata->>'category' = 'AI'
-  AND (metadata->>'tenant_id')::int = 101
-ORDER BY embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]'
-LIMIT 5;
+    1 - (embedding <=> $1::halfvec(1536)) AS cosine_similarity
+FROM coarse_candidates
+ORDER BY embedding <=> $1::halfvec(1536)
+LIMIT 10;
+COMMIT;
 ```
 
-標準カラムが適切にインデックス化されている場合（例：`metadata` JSONBカラムにB-TreeまたはGINインデックスを使用）、PostgreSQLの洗練されたクエリプランナーは、データセットを積極的に最初にフィルタリングし、高価なベクトル検索を関連性の高い、ターゲットを絞ったサブセットにのみ適用できます。これは、リレーショナルメタデータがPostgresに存在し、ベクトルが完全に分離された別のデータベースシステムに存在する分割アーキテクチャでは、効率的に達成することが非常に困難で、遅延が大きく、エラーが発生しやすいことで知られています。
+必ず`EXPLAIN (ANALYZE, BUFFERS)`を実行し、`Seq Scan`ではなく`Index Scan using documents_embedding_bq_hnsw_idx`が選ばれていること、さらに`shared hit`が`shared read`を大きく上回っていること（RAMから応答できていること）を確認してください。
 
-## スケールする前の運用上の経験則
+## PostgreSQLにおけるフィルタ付き検索とハイブリッド検索
 
-HNSWを使用する`pgvector`は数百万のベクトルを簡単に処理しますが、これらの実用的な制限に留意してください。
+マルチテナントのフィルタリング（`WHERE tenant_id = $2`）は、かつて`pgvector`のHNSWにおける最大の弱点でした。`pgvector` 0.8より前では、HNSWスキャンがグローバルに最大`hnsw.ef_search`件の近傍を探索した後に`WHERE`条件で絞り込んでいたため、選択性の高いテナントではリコール崩壊や`LIMIT`未満の件数しか返らない現象が起きていました。
 
-1. **RAMの制約:** HNSWインデックスはメモリに収まる必要があります。`m = 32`を持つ100万個の1536次元ベクトルは、インデックスだけで約2.5GBから3GBのRAMを消費します。インデックスがディスクにスピルアウトすると、クエリのレイテンシは8msから200ms以上に跳ね上がります。`shared_buffers`とRAMをそれに応じてサイズ設定してください。
-2. **リードレプリカ:** ベクトル検索はCPUとメモリを大量に消費します。検索トラフィックが増加したら、ベクトルクエリ専用のPostgresリードレプリカを立ち上げて、プライマリOLTP接続プールを枯渇させないようにしてください。
-3. **フィルタリングされたANN再現率:** 大量のマルチテナントフィルター（`WHERE tenant_id = $1`）を実行する場合、再現率の低下を防ぐために、テナントごとの部分HNSWインデックスまたはpgvector 0.7の反復インデックススキャンを検討してください。
+**`pgvector` 0.8.0+**で導入された**反復インデックススキャン（iterative index scans）**はこの問題をネイティブに解決します。`relaxed_order`（または`strict_order`）を有効にすると、フィルタ条件を満たす行が`LIMIT`件に達するまで（上限は`hnsw.max_scan_tuples`、デフォルト20,000）HNSW探索を自動的に継続します。
 
-1000万未満のベクトルがある場合は、Postgresから始めてください。これにより、スタックがシンプルになり、運用オーバーヘッドがほぼゼロになります。
+```sql
+BEGIN;
+SET LOCAL hnsw.ef_search = 80;
+SET LOCAL hnsw.iterative_scan = relaxed_order;
+
+WITH filtered_candidates AS (
+    SELECT id, content, embedding
+    FROM documents
+    WHERE tenant_id = $2
+      AND category = 'architecture'
+    ORDER BY binary_quantize(embedding)::bit(1536)
+             <~> binary_quantize($1::halfvec(1536))::bit(1536)
+    LIMIT 100
+)
+SELECT
+    id,
+    content,
+    1 - (embedding <=> $1::halfvec(1536)) AS similarity
+FROM filtered_candidates
+ORDER BY embedding <=> $1::halfvec(1536)
+LIMIT 10;
+COMMIT;
+```
+
+### ネイティブの`ts_rank_cd`とParadeDB `pg_search` BM25の違い
+
+Postgres内でセマンティック検索とキーワード検索を組み合わせる際は、2つの語彙ランキング方式を明確に区別してください。
+
+- **PostgreSQLネイティブ全文検索（`tsvector` + `ts_rank_cd`）**: 追加拡張なしで標準利用でき、エラーコードやSKUなどの厳密な語句一致に強みがあります。ただし`ts_rank_cd`はカバー密度ベースのスコアであり、コーパス全体のIDFを使う本来のBM25ではありません。
+- **ParadeDB `pg_search`（BM25）**: Tantivyベースのオープンソース拡張で、SQL内で本来のBM25スコアリング（`@@@`）を実行できます。長文ドキュメントでの語彙ランキング精度が高く、`pgvector`とのReciprocal Rank Fusion（RRF）に好適です。
+
+## 本番運用のチェックリスト
+
+1. **ホットなHNSWインデックスをRAMに維持する**: `pg_statio_user_indexes`を監視し、`idx_blks_read`が負荷時に急増する場合はRAM/`shared_buffers`の増強、`halfvec`/`bit`量子化への移行、またはテナント別パーティショニングを行ってください。
+2. **重いベクトル検索をリードレプリカに分離する**: HNSW探索とリスコアリングはCPUを消費します。高QPSの検索トラフィックは専用のリードレプリカへ振り分け、プライマリのOLTP書き込みを圧迫しないようにします。
+3. **大規模テナントにはパーティションや部分HNSWインデックスを活用する**: 特定の大手テナントが全体の20%を占める一方、小規模テナントが0.01%ずつを占めるような偏りがある場合は、`tenant_id`でのリストパーティショニングや大手テナント向けの部分インデックスが有効です。
+4. **`VACUUM`のオーバーヘッドを見込む**: 削除・更新されたタプルは`autovacuum`が回収するまでHNSWグラフ内にデッドエントリとして残ります。更新頻度の高いドキュメントテーブルでは`autovacuum_vacuum_scale_factor`を低めに設定してください。
+
+コーパスが1,000万ベクトル以下ですでにPostgreSQL上にあるなら、`pgvector` 0.8+に`halfvec`、バイナリ量子化リスコアリング、反復インデックススキャンを組み合わせることで、ACID整合性を保ったまま15ms未満の検索を実現できます。
 
 ## こちらもおすすめ
 
-- [分散システムにおける分散ロック: Redlock、PostgreSQLアドバイザリロック、etcdリース](/ja/blog/distributed-locking-patterns-redis-postgres-etcd)
-- [高トラフィックAPIのためのRedis高度キャッシングパターン](/ja/blog/redis-caching-patterns)
-- [RedisからValkey 8への本番環境移行: 無停止レプリケーションとレイテンシベンチマーク](/ja/blog/valkey-vs-redis-7-migration-benchmarks)
-- [Redisメモリ最適化:内部構造、データ構造エンコーディング、メモリプロファイリング](/ja/blog/redis-memory-optimization-internals)
-
+- [pgvectorとハイブリッド検索でプロダクションRAGを構築する](/ja/blog/pgvector-hybrid-search-rag-guide)
+- [大規模ベクトル検索：pgvectorとSQLite-vecにおけるHNSW対IVFFlatインデックス](/ja/blog/vector-search-hnsw-vs-ivfflat-pgvector)
+- [本番RAG向けVectorDatabase (2026): Pinecone vs Qdrant vs Milvus vs pgvector](/ja/blog/vector-databases-rag)
+- [大規模なpgvectorとQdrantの比較：メモリオーバーヘッド、HNSWリコール、テールレイテンシ（2026年）](/ja/blog/pgvector-vs-qdrant-production-benchmarks)
 
 ## 知識を確認する（インタラクティブクイズ）
 
 <Quiz questions={
   [
     {
-      "question": "RAGパイプライン構築において、Pinecone等の専用ベクトルDBと比較した際のPostgreSQL + `pgvector`のプロダクションにおける最大の優位性を示すシナリオはどれですか？",
+      "question": "あるチームはPostgreSQLに1,000万件の1,536次元埋め込みを格納していますが、DBノードのRAMは16 GBしかありません。float32の`vector(1536)` HNSWインデックスはディスク読み込みによりp95レイテンシが250ms以上に悪化しています。高いリコールを維持しつつHNSWインデックスのRAM使用量を大幅に削減できる`pgvector` 0.7+の戦略はどれですか？",
       "options": [
-        "最小限のレイテンシで数十億のembeddingにベクトル検索をスケールする必要があり、スタンドアロンデータベースの特殊なインデックスアルゴリズムが優れたパフォーマンスを提供するシナリオ。",
-        "ユーザープロファイルの更新（例：`tenant_id`の変更）とドキュメントの削除を、リレーショナルデータとベクトルembeddingの両方でリアルタイムに同期する必要があるシナリオ。",
-        "プライマリデータベースからベクトル検索操作を完全にオフロードして、計算負荷を軽減し、トランザクションスループット（transactional throughput）を向上させたいシナリオ。",
-        "複数の多様なembeddingモデルを同時にサポートする必要があり、それぞれが独自の最適化されたベクトルインデックスと検索インフラストラクチャを必要とするシナリオ。"
+        "`m`を16から64に増やし、ディスク上のホップ数を減らす。",
+        "埋め込みを`halfvec(1536)`で格納し、粗い候補抽出用に`bit(1536)`のバイナリ量子化HNSW式インデックス（約3〜4.5 GB）を構築した上で、上位100候補を正確な`halfvec`コサイン距離で再スコアする。",
+        "粗い候補CTE内の`LIMIT`句を削除し、PostgreSQLに並列フルテーブルスキャンを実行させる。",
+        "HNSWを`vector(1536)`列に対する標準のPostgreSQL B-Treeインデックスに置き換える。"
       ],
       "correctAnswer": 1,
-      "explanation": "`pgvector`を使用すると「挿入はACIDトランザクションである。削除は行とそのベクトルを同時にクリーンアップする。これは、2つの異なるデータベースを管理する際に発生するリアルタイム同期とデータ一貫性（オプション1）の課題に直接対処します。オプション0、2、3は、スタンドアロンのベクトルデータベースが利点を提供するシナリオ、または比較分析の文脈で`pgvector`の主要な利点として直接言及されていないシナリオを説明しています。"
+      "explanation": "1,000万件のfloat32 1,536次元ベクトルのHNSWインデックスは約80〜95 GBを必要とし、16 GBノードでは深刻なディスクスラッシングを起こします。`halfvec(1536)`で格納し`binary_quantize(embedding)::bit(1536)`にHNSWインデックスを張ることでRAM常駐グラフは約3〜4.5 GBまで縮小でき、上位100候補を`halfvec`で精密に再スコアすることで15ms未満の応答と高リコールを両立できます。`m`の増加はインデックスをさらに肥大化させ、`LIMIT`削除は全表スキャンを招き、B-Treeは最近傍探索に対応していません。"
     },
     {
-      "question": "ある企業は、PostgreSQLデータベースでセマンティック検索（semantic search）に`pgvector`を使用しています。彼らは`embedding vector(1536)`列を持つ`documents`テーブルを持っています。彼らはユーザー権限に基づいて検索結果をフィルタリングする必要が頻繁にあり、具体的には`WHERE metadata->>'tenant_id' = 'some_id'`です。良好な検索パフォーマンスを維持しながら、このようなクエリを最も効率的に実行する方法は何ですか？",
+      "question": "マルチテナントRAGアプリが`pgvector`のHNSWインデックスを使って`SELECT ... FROM documents WHERE tenant_id = $2 ORDER BY embedding <=> $1 LIMIT 10`を実行しています。全行の0.5%しか持たない小規模テナントでは、10件ではなく2〜3件しか返らないことが頻発します。`pgvector` 0.8+で導入された最も適切な解決策はどれですか？",
       "options": [
-        "データセット全体に対して最初にベクトル類似性検索を実行し、その後、別のアプリケーション層で`tenant_id`によって上位N件の結果をフィルタリングする。",
-        "`metadata`列の`tenant_id`に対してGINインデックスを作成し、それを`embedding`列のHNSWインデックスと単一のSQLクエリで組み合わせる。",
-        "特定の`tenant_id`のすべてのembeddingを一時テーブルに抽出し、その後、その一時テーブルに対してのみベクトル類似性検索を実行する。",
-        "ベクトル類似性クエリ内で`metadata->>'tenant_id' = 'some_id'`を含む`WHERE`句を直接使用し、フィルタリングのためにHNSWインデックスのみに依存する。"
+        "`LIMIT`の前の`ORDER BY`句を削除して、PostgreSQLに`WHERE`フィルタを先に評価させる。",
+        "反復インデックススキャン（`SET LOCAL hnsw.iterative_scan = relaxed_order;`）を有効にし、フィルタ条件を満たす行が`LIMIT`に達するまでHNSW探索を自動継続させる。",
+        "PostgreSQLはHNSWグラフ探索の内部でGINビットマップを統合できるため、`tenant_id`にGINインデックスを追加する。",
+        "`hnsw.ef_search`を10に下げ、一致しないテナントのスキャン量を減らす。"
       ],
       "correctAnswer": 1,
-      "explanation": "スタンドアロンのベクトルデータベースでは「権限チェック（`WHERE org_id = $1`）がぎこちない事前フィルタリングまたは2段階のクエリダンスになる」と強調されていますが、`pgvector`ではembeddingがリレーショナルテーブルと共存するため、「シームレスなハイブリッドSQL結合」が可能になります。これは、リレーショナルフィルタリングとベクトル検索の組み合わせが強みであることを示唆しています。`jsonb`型の`metadata`列に`tenant_id`用のGINインデックスを作成することで、PostgreSQLはベクトル検索の前または最中に`tenant_id`によって効率的にフィルタリングでき、リレーショナルインデックスとベクトル列用のHNSWインデックスの両方を活用できます。オプション0は、無関係なベクトルを処理するため非効率です。オプション2は、一時テーブルに不要なオーバーヘッドを追加します。オプション3は、HNSWインデックスが主に類似性検索用であり、他の列でのフィルタリング用ではないため、フィルタリングにHNSWインデックスを効果的に活用できません。"
+      "explanation": "反復スキャンが無効な状態では、HNSWスキャンはグローバルに最大`hnsw.ef_search`件の候補だけを評価した後に`tenant_id`でフィルタするため、選択性の高いテナントでは`LIMIT`未満の結果しか返りません。`pgvector` 0.8で導入された`hnsw.iterative_scan`（`relaxed_order`または`strict_order`）は、必要な件数が揃うまでグラフ探索を継続します。PostgreSQLはHNSW探索内でGINビットマップを統合せず、`ef_search`を下げると件数不足がさらに悪化します。"
     }
   ]
 } />
-

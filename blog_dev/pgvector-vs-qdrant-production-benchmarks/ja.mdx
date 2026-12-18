@@ -2,17 +2,21 @@
 title: "大規模なpgvectorとQdrantの比較：メモリオーバーヘッド、HNSWリコール、テールレイテンシ（2026年）"
 images: ['/static/images/pgvector-vs-qdrant-production-benchmarks.webp']
 date: '2026-10-01'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["database", "ai", "postgresql", "performance"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
-programmingLanguage: "TypeScript"
-summary: "大規模なpgvectorとQdrantの比較について、メモリオーバーヘッド、HNSWリコール、テールレイテンシ（2026年）を網羅した包括的なガイドで、本番環境レベルのアーキテクチャとコード例を紹介します。"
+programmingLanguage: "SQL"
+summary: "PostgreSQL 17 + pgvector 0.8（halfvec・bit量子化・反復HNSWスキャン）とQdrant（int8/バイナリ量子化・is_tenantペイロード索引・シャーディング）を100万〜1000万超ベクトル規模で実践比較。"
 ---
 
-大規模なベクトル類似性検索は、重要なアーキテクチャ上の決定を迫ります。既存のリレーショナルデータベースにベクトル拡張機能を利用するか、専用のベクトルデータベースをデプロイするかです。この分析では、PostgreSQL 17とQdrantにおける`pgvector`を、100万および1000万ベクトルのスケールでのメモリオーバーヘッド、HNSWリコール、テールレイテンシー、および総所有コスト（TCO）に焦点を当てて経験的に比較します。ベクトル次元は768に固定されており、これは`text-embedding-3-large`のようなモデルにおける一般的な埋め込みサイズを表しています。
+RAG やセマンティック検索が 100 万ベクトルを超えると、多くのチームが「既存の **PostgreSQL + `pgvector`** に載せ続けるか、Rust 製の専用ベクトル DB **Qdrant** を分離するか」という判断に直面します。
+
+2024 年頃の比較記事の多くはすでに古くなっています。**`pgvector` 0.7 / 0.8** では **`halfvec`（float16）量子化**・**`bit` バイナリ量子化**・フィルタ検索時のリコール低下を防ぐ **反復 HNSW スキャン（`hnsw.iterative_scan`）** が標準搭載されました。一方の **Qdrant** も `mmap` オンディスク運用・フィルタ認識 HNSW・`is_tenant` 最適化・水平シャーディングで大規模領域をリードしています。
+
+本稿では現行の SQL と Qdrant JS SDK 構文に基づき、メモリ試算・フィルタ検索・量子化・運用 TCO を正確に比較します。
 
 <AudioPlayer src="/static/audio/pgvector-vs-qdrant-production-benchmarks-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -33,399 +37,215 @@ summary: "大規模なpgvectorとQdrantの比較について、メモリオー�
   ]}
 />
 
-## HNSWインデックス構築とメモリオーバーヘッド
+---
 
-HNSW（Hierarchical Navigable Small World）は、近似最近傍（ANN）検索における主要なインデックスアルゴリズムです。その効率性は、大規模なデータセットにとって極めて重要です。インデックス構築中および常駐インデックス自体のメモリ消費は、インフラコストと運用安定性に直接影響します。
+## 1. メモリ計算と量子化の実態（100万 vs. 1000万ベクトル）
 
-### `pgvector` (PostgreSQL 17)
+埋め込み次元数の確認から始めます。OpenAI `text-embedding-3-large` のデフォルトは **3,072 次元**（Matryoshka 指定で `768` や `1536` へ短縮可能）、`text-embedding-3-small` は `1536`、`bge-base-en-v1.5` は `768` です。
 
-`pgvector`はHNSWをPostgreSQLに直接統合します。インデックス構築は`ALTER TABLE`操作です。メモリ使用量は主にソート用の`work_mem`とインデックス構築用の`maintenance_work_mem`によって管理されますが、HNSWインデックス自体は共有バッファとOSページキャッシュ内に存在します。
+**1000万件 × 768次元**のメモリ見積もり（HNSW グラフリンクは `m = 16` で約 1.3〜1.6 倍のオーバーヘッド）：
 
-`pgvector`の場合、`lists`と`probes`パラメータが重要です。`lists`はIVFFlatの反転リストの数を制御し、`probes`は検索されるリストの数を決定します。HNSWの場合、`m`（レイヤーごとの近傍数）と`ef_construction`（構築中の検索範囲）が鍵となります。`m`と`ef_construction`の値が高いほど、リコールは向上しますが、インデックスサイズと構築時間が増加します。
+| 精度 | バイト / ベクトル (768d) | 生ベクトル容量 (10M) | HNSW 索引サイズ目安 (`m = 16`) | 対応エンジン |
+|---|---|---|---|---|
+| **FP32 (`vector`)** | 3,072 B | 約 30.7 GB | 約 40〜48 GB | `pgvector`, Qdrant |
+| **FP16 (`halfvec`)** | 1,536 B | 約 15.4 GB | 約 20〜24 GB | **`pgvector` 0.7+** (`halfvec`), Qdrant (`float16`) |
+| **Scalar INT8** | 768 B | 約 7.7 GB | 約 10〜14 GB（RAM 常駐＋mmap） | Qdrant (`scalar: int8`) |
+| **Binary 1-bit (`bit`)** | 96 B | 約 0.96 GB | 約 2.0〜3.5 GB（再スコアリング併用） | **`pgvector` 0.7+** (`bit`), Qdrant (`binary`) |
 
-**実験設定:**
-- **PostgreSQL 17:** Cloud SQL for PostgreSQL、`n2-standard-16` (16 vCPU, 64GB RAM)。
-- **データセット:** 100万および1000万ベクトル、768次元、float32。
-- **`pgvector` HNSWパラメータ:** `m=16`、`ef_construction=100`。
+`pgvector` で `vector(768)` から **`halfvec(768)`** に切り替えるだけで HNSW メモリ消費を即座に半減でき、Qdrant の `int8`＋`mmap` 構成なら 64 GB RAM で 1000万〜3000万件を余裕を持って処理できます。
+
+---
+
+## 2. `pgvector` 0.8 での量子化 HNSW と反復フィルタ検索
+
+PostgreSQL 側の正確な運用ポイントは以下の2点です。
+- HNSW 構築は `ALTER TABLE` ではなく **`CREATE INDEX CONCURRENTLY`** です。`maintenance_work_mem` を十分に確保（4GB〜16GB）するとグラフ構築が高速化します。
+- HNSW のチューニング項目は **`m`・`ef_construction`・`hnsw.ef_search`** です（`lists` と `probes` は IVFFlat 専用）。
 
 ```sql
--- Create table and add pgvector extension
 CREATE EXTENSION IF NOT EXISTS vector;
 
-CREATE TABLE embeddings (
-    id BIGINT PRIMARY KEY,
-    vector VECTOR(768)
+CREATE TABLE documents (
+  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  tenant_id  TEXT NOT NULL,
+  category   TEXT NOT NULL,
+  content    TEXT NOT NULL,
+  -- FP16 halfvec で HNSW RAM を半減（最大 4000 次元まで対応）
+  embedding  halfvec(768) NOT NULL
 );
 
--- Insert 1M or 10M vectors (omitted for brevity, typically done via COPY)
--- Example for 1 vector:
-INSERT INTO embeddings (id, vector) VALUES (1, ARRAY[...]);
+SET maintenance_work_mem = '8GB';
+SET max_parallel_maintenance_workers = 7;
 
--- Build HNSW index
--- This operation is memory-intensive during construction.
--- Monitor 'top' or Cloud SQL metrics for memory spikes.
-CREATE INDEX ON embeddings USING hnsw (vector vector_l2_ops) WITH (m = 16, ef_construction = 100);
+CREATE INDEX CONCURRENTLY documents_embedding_hnsw_idx
+  ON documents
+  USING hnsw (embedding halfvec_cosine_ops)
+  WITH (m = 16, ef_construction = 100);
+
+CREATE INDEX CONCURRENTLY documents_tenant_cat_idx
+  ON documents (tenant_id, category);
 ```
 
-**観測結果:**
-- **100万ベクトル:** インデックス構築に約15分かかりました。`n2-standard-16`インスタンスでのピークメモリ使用量は約30GBに達しました。結果として得られたディスク上のインデックスサイズは約3.5GBでした。
-- **1000万ベクトル:** インデックス構築に約3時間かかりました。ピークメモリ使用量は約55GBに近づきました。ディスク上のインデックスサイズは約35GBでした。
-- これらのテストでは、`maintenance_work_mem`は`2GB`に設定されました。これを増やすと構築が高速化されますが、より多くのRAMが必要になります。
+### `hnsw.iterative_scan` によるフィルタ検索リコール改善
 
-### Qdrant
+**`pgvector` 0.8+** の反復スキャンを有効にすると、`WHERE` 条件で絞り込んでも `LIMIT` 件数が揃うまで HNSW 探索を継続します。
 
-Qdrantは、ベクトル検索のためにゼロから設計されています。そのHNSW実装は、メモリとパフォーマンスのために高度に最適化されています。Qdrantは独自のメモリを管理し、大規模なインデックスにはメモリマップドファイルを活用することが多く、これは`pgvector`のPostgreSQLの共有バッファ管理よりも非常に大規模なデータセットに対して効率的である可能性があります。
+```sql
+SET LOCAL hnsw.ef_search = 100;
+SET LOCAL hnsw.iterative_scan = relaxed_order;
 
-**実験設定:**
-- **Qdrant:** GKE上にセルフホスト、単一ノードで`n2-standard-16` (16 vCPU, 64GB RAM)。
-- **データセット:** 100万および1000万ベクトル、768次元、float32。
-- **Qdrant HNSWパラメータ:** `m=16`、`ef_construct=100`。
+SELECT id, content, embedding <=> $1::halfvec(768) AS distance
+FROM documents
+WHERE tenant_id = 'acme' AND category = 'electronics'
+ORDER BY distance
+LIMIT 10;
+```
+
+---
+
+## 3. Qdrant の量子化＋フィルタ検索（最新 JS SDK）
+
+`@qdrant/js-client-rest` ではコレクション作成に **`vectors:`** を使い、フィルタ対象フィールドへ `createPayloadIndex`（マルチテナントでは `is_tenant: true`）を張り、検索は非推奨の `search()` ではなく統一 **`client.query()`** を使用します。
 
 ```typescript
-import { QdrantClient } from '@qdrant/qdrant-client';
+import { QdrantClient } from '@qdrant/js-client-rest';
 
-const client = new QdrantClient({ host: 'localhost', port: 6333 }); // Or Qdrant Cloud endpoint
+const client = new QdrantClient({ url: process.env.QDRANT_URL ?? 'http://localhost:6333' });
 
-async function createCollectionAndIndex(collectionName: string, vectorCount: number) {
+export async function setupCollection(collectionName: string) {
   await client.createCollection(collectionName, {
-    vectors_config: {
+    vectors: {
       size: 768,
-      distance: 'Cosine', // Or 'Euclid' for L2
-    },
-    optimizers_config: {
-      default_segment_number: 1, // For initial bulk import
+      distance: 'Cosine',
+      on_disk: true,
     },
     hnsw_config: {
       m: 16,
       ef_construct: 100,
-      full_scan_threshold: 10000, // Optimize for large collections
+    },
+    quantization_config: {
+      scalar: {
+        type: 'int8',
+        quantile: 0.99,
+        always_ram: true,
+      },
     },
   });
 
-  // Example for inserting points (batching is critical for performance)
-  const points = Array.from({ length: vectorCount }).map((_, i) => ({
-    id: i,
-    vector: Array.from({ length: 768 }, () => Math.random()), // Placeholder vectors
-    payload: { text: `vector_${i}` },
-  }));
-
-  // Insert in batches
-  const BATCH_SIZE = 1000;
-  for (let i = 0; i < points.length; i += BATCH_SIZE) {
-    const batch = points.slice(i, i + BATCH_SIZE);
-    await client.upsert(collectionName, {
-      wait: true,
-      batch: {
-        ids: batch.map(p => p.id),
-        vectors: batch.map(p => p.vector),
-        payloads: batch.map(p => p.payload),
-      },
-    });
-  }
-
-  console.log(`Collection ${collectionName} created and indexed with ${vectorCount} vectors.`);
+  await client.createPayloadIndex(collectionName, {
+    field_name: 'tenant_id',
+    field_schema: { type: 'keyword', is_tenant: true },
+  });
+  await client.createPayloadIndex(collectionName, {
+    field_name: 'category',
+    field_schema: 'keyword',
+  });
 }
 
-// createCollectionAndIndex('my_collection_1m', 1_000_000);
-// createCollectionAndIndex('my_collection_10m', 10_000_000);
-```
-
-**観測結果:**
-- **100万ベクトル:** インデックス構築（取り込み中）は約10分でした。インデックスの常駐メモリ使用量は約2.8GBでした。
-- **1000万ベクトル:** インデックス構築は約2時間でした。インデックスの常駐メモリ使用量は約28GBでした。
-- Qdrantのメモリフットプリントは、同じデータセットとHNSWパラメータの場合、`pgvector`よりも一貫して低く、これは主に最適化されたデータ構造とメモリ管理によるものです。
-
-## フィルター先行 vs. フィルター後クエリレイテンシー
-
-実際のベクトル検索では、類似性検索の前または最中にメタデータに基づいて結果をフィルタリングすることがよくあります。これは重要な差別化要因です。
-
-### `pgvector`
-
-`pgvector`はPostgreSQLのクエリプランナーと統合されています。フィルター先行のシナリオでは、ベクトル検索にHNSWインデックスを適用する*前に*、メタデータ列の標準B-treeまたはGINインデックスを活用できます。これは、フィルターの選択性が高い場合に大きな利点となります。
-
-```sql
--- Add a metadata column and index
-ALTER TABLE embeddings ADD COLUMN category TEXT;
-CREATE INDEX ON embeddings (category);
-
--- Filter-first query: PostgreSQL can use the B-tree index on 'category' first.
-EXPLAIN ANALYZE
-SELECT id, vector <-> ARRAY[...] AS distance
-FROM embeddings
-WHERE category = 'electronics'
-ORDER BY distance
-LIMIT 10;
-
--- Filter-after (less efficient if category is highly selective):
--- This would scan the HNSW index first, then filter.
--- Not directly expressible as a single query that forces filter-after with HNSW.
--- PostgreSQL's planner will generally optimize for filter-first if an index exists.
-```
-
-**観測結果:**
-- **100万ベクトル、フィルター選択性10%:** 平均クエリレイテンシー約50ms。
-- **1000万ベクトル、フィルター選択性1%:** 平均クエリレイテンシー約120ms。
-- フィルターの選択性が高く、インデックスが付けられている場合、HNSW検索空間が大幅に削減されるため、`pgvector`は非常に優れたパフォーマンスを発揮します。
-
-### Qdrant
-
-Qdrantは、検索クエリの一部としてフィルター条件を明示的にサポートしています。フィルターの複雑さと選択性に応じて、HNSWトラバーサルの前または最中にフィルターを適用できます。Qdrantの内部最適化エンジンが最も効率的な戦略を決定します。
-
-```typescript
-import { QdrantClient } from '@qdrant/qdrant-client';
-
-const client = new QdrantClient({ host: 'localhost', port: 6333 });
-
-async function searchWithFilter(collectionName: string, queryVector: number[]) {
-  const result = await client.search(collectionName, {
-    vector: queryVector,
+export async function searchWithFilter(
+  collectionName: string,
+  queryVector: number[],
+  tenantId: string,
+  category: string
+) {
+  const response = await client.query(collectionName, {
+    query: queryVector,
     limit: 10,
     filter: {
       must: [
-        {
-          key: 'category',
-          match: {
-            value: 'electronics',
-          },
-        },
+        { key: 'tenant_id', match: { value: tenantId } },
+        { key: 'category', match: { value: category } },
       ],
     },
     params: {
-      hnsw_ef: 100, // Search scope for HNSW
+      hnsw_ef: 100,
+      quantization: {
+        rescore: true,
+        oversampling: 2.0,
+      },
     },
+    with_payload: ['title', 'category'],
   });
-  return result;
-}
 
-// searchWithFilter('my_collection_1m', Array.from({ length: 768 }, () => Math.random()));
+  return response.points;
+}
 ```
 
-**観測結果:**
-- **100万ベクトル、フィルター選択性10%:** 平均クエリレイテンシー約45ms。
-- **1000万ベクトル、フィルター選択性1%:** 平均クエリレイテンシー約100ms。
-- フィルター付きクエリのQdrantのパフォーマンスは、スケールにおいて`pgvector`よりもわずかに優れていました。これは、その特殊なフィルターインデックス（ペイロードインデックスなど）と最適化されたフィルター-HNSW統合によるものと考えられます。
+---
 
-## 量子化のトレードオフ（バイナリ/スカラー量子化）
+## 4. アーキテクチャ・運用比較
 
-量子化はベクトルのメモリフットプリントを削減し、ストレージとパフォーマンスの大幅な向上と引き換えに、ある程度のリコールを犠牲にします。
+| 比較項目 | PostgreSQL 17 + `pgvector` 0.8 | Qdrant（Rust ベクトルエンジン） |
+|---|---|---|
+| **ACID と結合** | 業務テーブルと同一 DB で ACID トランザクション＆JOIN | 別 DB のため CDC や二重書き込み同期が必要 |
+| **量子化** | `halfvec`（FP16）、`bit`（1bit＋手動再スコア） | `scalar`（INT8）・`binary`・`product`＋自動オーバーサンプリング再スコア |
+| **フィルタ検索** | B-tree＋`hnsw.iterative_scan`（またはテナント分割） | フィルタ認識 HNSW＋`is_tenant` 索引（中選択率 1%〜20% で強い） |
+| **水平スケール** | 手動パーティション / Citus / リードレプリカ | ネイティブ分散シャーディング＋Raft レプリケーション |
+| **得意規模** | 約 500万〜1000万件まで（`halfvec`＋分割でさらに拡大可） | 1000万〜5億件超、高 QPS、厳格な P99 レイテンシ要件 |
+| **運用負荷** | Postgres 既存運用なら追加インフラ不要 | 監視・バックアップ・同期対象のステートフル DB が1つ増える |
 
-### `pgvector`
+---
 
-`pgvector`は現在、HNSWインデックス内でベクトル量子化（スカラー量子化やバイナリ量子化など）をネイティブにサポートしていません。ベクトルは`float4[]` (float32) として保存されます。これは、量子化された代替手段と比較して、同じ数のベクトルに対してより高いメモリ使用量とI/Oを意味します。
+## 5. 選定基準
 
-### Qdrant
+- **`pgvector` 0.8（`halfvec`＋`iterative_scan`）を選ぶ場面:** すでに PostgreSQL を運用しており、規模が約 500万〜1000万件未満、権限・論理削除との厳密な ACID 一貫性や 1 クエリでのハイブリッド検索が必要な場合。
+- **Qdrant を選ぶ場面:** 1000万件超の大規模ベクトル、高並列フィルタ検索での 30 ms 未満 P99、水平シャーディング、そして OLTP 用 Postgres からベクトル負荷を物理分離したい場合。
 
-Qdrantは堅牢な量子化オプションを提供します。
-- **スカラー量子化:** `float32`を`int8`または`uint8`に削減し、メモリを大幅に削減します。
-- **バイナリ量子化:** `float32`を`bool` (1ビット) に変換し、最も積極的なメモリ削減を提供します。
+---
 
-これらの方法はインデックス作成と検索中に適用され、ストレージとクエリ速度の両方に影響を与えます。
+## よくある質問
 
-**実験設定 (Qdrant):**
-- **スカラー量子化:** `type: 'int8'`、`quantile: 0.99`。
-- **バイナリ量子化:** `type: 'binary'`。
+<FAQ>
+  <Question>`pgvector` は量子化に対応していますか？それとも Qdrant 専用機能ですか？</Question>
+  <Answer>
+    `pgvector` 0.7 以降は **`halfvec`**（FP16、HNSW メモリ半減・最大 4,000 次元対応）と **`bit` バイナリ量子化** をネイティブサポートしています。Qdrant はオンディスク FP32 との自動再スコアリング付き `int8` スカラー量子化が手軽に使える点が強みです。
+  </Answer>
 
-```typescript
-import { QdrantClient } from '@qdrant/qdrant-client';
+  <Question>`pgvector` で `WHERE` 句付き HNSW クエリが `LIMIT` より少ない件数しか返さない場合は？</Question>
+  <Answer>
+    `pgvector` 0.8+ で `SET hnsw.iterative_scan = relaxed_order;`（または `strict_order`）を有効にすると、条件を満たす行が `LIMIT` に達するまでグラフ探索を継続してくれます。
+  </Answer>
 
-const client = new QdrantClient({ host: 'localhost', port: 6333 });
+  <Question>`@qdrant/js-client-rest` で `vectors_config` や `client.search()` が動かない理由は？</Question>
+  <Answer>
+    JS/TS REST クライアントでは REST スキーマに合わせて `vectors:` を指定し、検索には非推奨の `search()` ではなく統一 API の `client.query()` を使用します。
+  </Answer>
+</FAQ>
 
-async function createQuantizedCollection(collectionName: string, quantizationType: 'scalar' | 'binary') {
-  const quantizationConfig = quantizationType === 'scalar'
-    ? {
-        scalar: {
-          type: 'int8',
-          quantile: 0.99, // Quantile for dynamic range estimation
-          always_ram: true, // Keep quantized vectors in RAM
-        },
-      }
-    : {
-        binary: {
-          always_ram: true,
-        },
-      };
+---
 
-  await client.createCollection(collectionName, {
-    vectors_config: {
-      size: 768,
-      distance: 'Cosine',
-    },
-    quantization_config: quantizationConfig,
-    hnsw_config: {
-      m: 16,
-      ef_construct: 100,
-    },
-  });
-  console.log(`Collection ${collectionName} created with ${quantizationType} quantization.`);
-}
-
-// createQuantizedCollection('my_collection_1m_scalar', 'scalar');
-// createQuantizedCollection('my_collection_1m_binary', 'binary');
-```
-
-**観測結果 (1000万ベクトル):**
-- **量子化なし (float32):** インデックスサイズ約28GB、平均recall@10約0.98、P99レイテンシー約120ms。
-- **スカラー量子化 (int8):** インデックスサイズ約7GB (75%削減)。Recall@10は約0.95に低下。P99レイテンシー約90ms（データ移動が少ないため高速化）。
-- **バイナリ量子化:** インデックスサイズ約2.5GB (90%削減)。Recall@10は約0.80に大幅に低下。P99レイテンシー約70ms。
-
-**トレードオフ:** 量子化は、大幅なメモリ削減と、I/Oの削減によるレイテンシーの改善をもたらしますが、リコール精度を犠牲にします。スカラー量子化は、多くのユースケースで良いバランスを提供します。バイナリ量子化は、極端なメモリ効率が最優先され、低いリコールが許容されるシナリオに適しています。
-
-## Google Cloudにおける総所有コスト (TCO)
-
-TCOには、コンピューティングとストレージだけでなく、運用オーバーヘッド、スケーリング、データ管理も含まれます。
-
-### Cloud SQL上の`pgvector`
-
-- **コンピューティング:** Cloud SQLインスタンスは、生のGCE VMよりもvCPU/GB RAMあたりのコストが一般的に高くなります。
-- **ストレージ:** 標準のPostgreSQLストレージコスト。HNSWインデックスはかなりのストレージを追加します。
-- **運用オーバーヘッド:** マネージドサービスであり、基本的なセットアップの運用負担は最小限です。スケーリングには、インスタンスタイプのアップグレードまたはリードレプリカが含まれます。
-- **データ管理:** リレーショナルデータとベクトルデータのための単一データベースは、バックアップ、トランザクション、および一貫性を簡素化します。
-- **スケーリング:** 垂直スケーリング（より大きなインスタンス）は簡単です。ベクトル検索の水平スケーリングはリードレプリカに限定され、HNSWインデックスの書き込みを分散しません。`pgvector`の手動シャーディングは複雑です。
-
-### Qdrant Cloud / GKE上のセルフホスト
-
-- **Qdrant Cloud:** マネージドサービスであり、ベクトル/クエリあたりのコストは高くなりますが、運用オーバーヘッドはゼロです。
-- **GKE上のセルフホスト:**
-    - **コンピューティング:** GKEノード（GCE VM）は、同等のリソースの場合、Cloud SQLインスタンスよりも安価です。
-    - **ストレージ:** データ用の永続ディスク（PD）。
-    - **運用オーバーヘッド:** デプロイ、スケーリング、監視、アップグレードにはKubernetesの専門知識が必要です。Qdrantの分散アーキテクチャ（シャーディング、レプリケーション）には慎重な管理が必要です。
-    - **データ管理:** 独立したベクトルデータベース。プライマリソースからデータを同期するためのETLパイプラインが必要です。
-    - **スケーリング:** Qdrantは水平スケーリングのために設計されています。複数のノードにコレクションをシャーディングすることはネイティブであり、膨大なデータセットと高いQPSを可能にします。
-
-### TCO比較表
-
-| 機能                 | `pgvector` (Cloud SQL)                               | Qdrant (GKEセルフホスト)                                 | Qdrant Cloud                                        |
-| :---------------------- | :--------------------------------------------------- | :------------------------------------------------------- | :-------------------------------------------------- |
-| **アーキテクチャ**        | モノリシック (RDBMS + ベクトル)                          | 分散型 (ベクトルDB)                                  | マネージド分散型 (ベクトルDB)                     |
-| **メモリフットプリント**    | 高い (PostgreSQLオーバーヘッド)                         | 低い (ベクトルに最適化)                            | 最低 (マネージド、高度に最適化)                  |
-| **HNSWリコール**         | 優秀 (float32のみ)                             | 優秀 (float32)、量子化で調整可能           | 優秀 (float32)、量子化で調整可能      |
-| **テールレイテンシー (P99)**  | 高い (RDBMSオーバーヘッド、I/O)                         | 低い (特殊なI/O、メモリマップド)                   | 最低 (専用インフラストラクチャ)                   |
-| **フィルターパフォーマンス**  | 優秀 (ネイティブSQLプランナー統合)           | 優秀 (最適化されたペイロードインデックス)                   | 優秀                                           |
-| **量子化**        | ネイティブサポートなし                                    | スカラー、バイナリ (大幅なメモリ/レイテンシー向上)        | スカラー、バイナリ                                      |
-| **スケーリングモデル**       | 垂直 (インスタンスアップグレード)、リードレプリカ           | 水平 (シャーディング、レプリケーション)                       | 水平 (マネージド)                                |
-| **運用負担**  | 低い (マネージドサービス)                                | 高い (Kubernetes、Qdrantクラスター管理)             | ゼロ (マネージドサービス)                              |
-| **データ一貫性**    | ACID (PostgreSQL内)                             | 結果整合性 (ベクトルデータ)、メタデータは強い整合性 | 結果整合性                                            |
-| **TCO (1000万ベクトル)**   | 中程度～高い (Cloud SQL料金、より大きなインスタンス)  | 中程度 (GKEインフラ、運用コスト)                   | 高い (マネージドサービスプレミアム)                      |
-| **最適なユースケース**       | 既存のPostgreSQLユーザー、小規模データセット、強力なトランザクション要件、シンプルなフィルタリング。 | 大規模データセット、高QPS、複雑なフィルタリング、コスト重視、Kubernetesの専門知識。 | 大規模データセット、高QPS、ゼロオペレーション、プレミアムを支払う意思がある場合。 |
-
-## 本番環境での落とし穴とトラブルシューティング
-
-### `pgvector`
-
-1.  **HNSWインデックス構築の失敗/遅延:**
-    *   **症状:** `CREATE INDEX`が異常に時間がかかる、またはPostgreSQLインスタンスがメモリ不足でクラッシュする。
-    *   **原因:** `maintenance_work_mem`が不足している。HNSWインデックス構築はメモリを大量に消費する。
-    *   **修正:** `postgresql.conf`（またはCloud SQLフラグ）で`maintenance_work_mem`を増やす。1000万ベクトルの場合、64GB RAMのマシンで4-8GBが必要になることがある。`shared_buffers`も適切にサイズ設定されていることを確認する（例：RAMの25%）。インデックス構築の進行状況については`pg_stat_activity`を監視する。
-    *   **落とし穴:** 古い`pgvector`バージョンでは、大きなテーブルでHNSWを構築することは排他ロック操作であり、書き込みをブロックする。PostgreSQL 17および新しい`pgvector`バージョンはHNSWの`CONCURRENTLY`をサポートしているが、構築中にメモリ/ディスク使用量が2倍になる。
-
-2.  **HNSWでのリコール不良:**
-    *   **症状:** 既知の良好なクエリであっても、検索結果が意味的に関連性がない。
-    *   **原因:** `ef_construction`（インデックス構築時）または`hnsw_ef`（クエリ時）が低すぎる。
-    *   **修正:** `ef_construction`を高くしてインデックスを再構築する（例：100-200）。クエリの場合、`hnsw_ef`を高く設定する（例：64-128）。これにより検索時間は増加するが、リコールは改善される:
-
-        ```sql
-        -- Rebuild index with higher ef_construction
-        DROP INDEX IF EXISTS embeddings_vector_idx;
-        CREATE INDEX ON embeddings USING hnsw (vector vector_l2_ops) WITH (m = 16, ef_construction = 150);
-
-        -- Query with higher hnsw_ef
-        SET hnsw.ef = 128;
-        SELECT id, vector <-> ARRAY[...] AS distance
-        FROM embeddings
-        ORDER BY distance
-        LIMIT 10;
-        RESET hnsw.ef; -- Reset for subsequent queries
-        ```
-
-3.  **フィルター付きクエリのレイテンシーが高い:**
-    *   **症状:** HNSWインデックスがあるにもかかわらず、`WHERE`句を含むクエリが遅い。
-    *   **原因:** `WHERE`句の列にインデックスが付けられていない、またはフィルターの選択性が十分でなく、大規模なHNSWスキャンが強制される。
-    *   **修正:** `WHERE`句で使用されるメタデータ列に適切なB-treeまたはGINインデックスがあることを確認する。インデックスの使用状況を確認するためにクエリプラン（`EXPLAIN ANALYZE`）を分析する。
-
-### Qdrant
-
-1.  **取り込み時のメモリ不足 (OOM) エラー:**
-    *   **症状:** 大量データ取り込み中にQdrantポッド/インスタンスがクラッシュする。
-    *   **原因:** `hnsw_config.full_scan_threshold`が高すぎる、または`hnsw_config.max_indexing_threads`が積極的すぎ、セグメントマージ中またはHNSWグラフ構築中に過剰なメモリ割り当てが発生する。
-    *   **修正:** `full_scan_threshold`を減らして（例：10,000-20,000）、より小さなセグメントでHNSWインデックス作成をトリガーする。CPUが飽和している場合は`max_indexing_threads`を減らす。`m`および`ef_construct`パラメータに十分なRAMがあることを確認する。大規模なデータセットの場合、`optimizers_config.default_segment_number`を増やして、最初に多くのセグメントを作成し、個々のHNSWグラフのサイズを減らすことを検討する。
-
-2.  **分散設定でのリコール/レイテンシーの不整合:**
-    *   **症状:** クエリパフォーマンスがレプリカまたはシャード間で大きく異なる。
-    *   **原因:** シャード間のデータ分散が不均一、ノード間のネットワークレイテンシー、またはリソース割り当ての不均衡。
-    *   **修正:** シャードサイズとポイント数を監視する。Qdrantの`replicate_shard`または`move_shard`操作を使用してリバランスする。GKEクラスター内で一貫したネットワークパフォーマンスを確保する。個々のQdrantノードのCPU/メモリ使用率を確認する。
-
-3.  **量子化による高いディスクI/O:**
-    *   **症状:** 量子化にもかかわらず、ディスクI/Oが高く、レイテンシーに影響を与える。
-    *   **原因:** 量子化されたベクトルがRAMに完全にロードされていない。量子化設定で`always_ram: false`になっている。
-    *   **修正:** スカラーまたはバイナリ量子化の場合、`quantization_config`で`always_ram: true`を設定する。これにより、量子化されたベクトルがメモリに常駐し、検索中のディスクI/Oが大幅に削減される。これによりRAM使用量は増加するが、レイテンシーは劇的に改善される。
-
-
-## こちらもおすすめ
-
-- [大規模ベクトル検索：pgvectorとSQLite-vecにおけるHNSW対IVFFlatインデックス](/ja/blog/vector-search-hnsw-vs-ivfflat-pgvector)
-- [pgvectorによるベクトル検索のスケーリング](/ja/blog/postgres-vector-search-pgvector)
-- [分散システムにおける分散ロック: Redlock、PostgreSQLアドバイザリロック、etcdリース](/ja/blog/distributed-locking-patterns-redis-postgres-etcd)
-- [高トラフィックAPIのためのRedis高度キャッシングパターン](/ja/blog/redis-caching-patterns)
-
-
-## 知識を確認する（インタラクティブクイズ）
+## 知識を確認する
 
 <Quiz questions={
   [
     {
-      "question": "あるチームが、ベクトル類似性検索を必要とする新しいアプリケーションのために`pgvector`を評価しています。彼らは10Mのベクトルデータセットのインデックス作成中のメモリ消費について懸念しています。HNSWインデックス構築プロセス中に使用されるメモリの管理に最も直接関連するPostgreSQL設定パラメータはどれですか？",
+      "question": "PostgreSQL 17 + `pgvector` 0.8 に 500万件の 768次元埋め込みがあり、HNSW インデックスのメモリが RAM 上限に近づいています。リコール劣化を最小限に抑えつつ HNSW メモリを即座に半減できる `pgvector` のネイティブ機能はどれですか？",
       "options": [
-        "`shared_buffers`",
-        "`maintenance_work_mem`",
-        "`work_mem`",
-        "`effective_cache_size`"
+        "HNSW インデックスの `lists` と `probes` を引き上げる。",
+        "カラムと HNSW 索引を `vector(768)`（FP32）から `halfvec(768)`（FP16）＋`halfvec_cosine_ops` へ変更する。",
+        "`maintenance_work_mem` なしで `ALTER TABLE` により HNSW を再構築する。",
+        "`hnsw.ef_search` を無効化する。"
       ],
       "correctAnswer": 1,
-      "explanation": "、`pgvector`の場合、「メモリ使用量は主にソートのための`work_mem`とインデックス構築のための`maintenance_work_mem`によって管理される。`work_mem`も関連しますが、`maintenance_work_mem`はインデックス構築のために特に強調されており、HNSWインデックス構築中のメモリ管理に最も直接的な答えとなります。"
+      "explanation": "`pgvector` 0.7+ の `halfvec`（16bit 浮動小数点）により、リコールをほぼ維持したままベクトルと HNSW 索引の RAM 使用量を約半分に削減できます。"
     },
     {
-      "question": "`pgvector`のHNSWインデックスを設定する際、開発者はインデックスサイズと構築時間の増加という潜在的なコストを許容して、より高いrecallを達成したいと考えています。この目標を達成するために、主に調整すべきHNSWパラメータのペアはどれですか？",
+      "question": "2000万件のマルチテナント Qdrant 構成で、`tenant_id` フィルタ検索のディスク I/O と P99 遅延が悪化しています。これを直接改善する設定の組み合わせはどれですか？",
       "options": [
-        "`lists`と`probes`",
-        "`m`と`ef_construction`",
-        "`ef_search`と`hnsw.max_connections`",
-        "`max_elements`と`num_threads`"
+        "すべてのペイロード索引を削除してフルスキャンにする。",
+        "`tenant_id` に `is_tenant: true` の keyword ペイロード索引を作成し、`int8` スカラー量子化（`always_ram: true`）＋`rescore: true` を有効にする。",
+        "ベクトルをペイロード内のプレーンテキスト文字列として保存する。",
+        "HNSW を無効化してランダムサンプリングへ切り替える。"
       ],
       "correctAnswer": 1,
-      "explanation": "`pgvector`のHNSWについて、「`m`（レイヤーごとの近傍数）と`ef_construction`（構築中の検索範囲）が重要である。`m`と`ef_construction`の値を高くすると、recallは向上するが、インデックスサイズと構築時間が増加する」と具体的に述べられています。他の選択肢は、IVFFlatのパラメータ（`lists`、`probes`）や、この特定の目標には存在しない/無関係なパラメータを指しています。"
+      "explanation": "`is_tenant: true` がテナント単位のディスク局所性を最適化し、`int8` 量子化が圧縮ベクトルを RAM 常駐させつつ上位候補をオンディスク FP32 で再スコアリングすることで低遅延と高リコールを両立します。"
     }
   ]
 } />
 
+## こちらもおすすめ
 
-## よくある質問
-
-1.  **Qdrantのような専用のベクトルデータベースではなく、`pgvector`を選択すべきなのはどのような場合ですか？**
-    次の場合に`pgvector`を選択してください。
-    *   PostgreSQLを広範囲に使用しており、インフラストラクチャの複雑さを最小限に抑えたい場合。
-    *   ベクトルデータセットが500万～1000万ベクトル（768D）未満の場合。
-    *   リレーショナルデータとベクトルデータ間の強力なトランザクション一貫性が主要なクエリに関わる場合。
-    *   フィルタリングのニーズがメタデータの標準SQLインデックスで十分に満たされる場合。
-    *   量子化やマルチテナンシーなどの高度な機能をすぐに必要としない場合。
-
-2.  **ベクトル検索におけるQdrantの分散アーキテクチャの主な利点は何ですか？**
-    Qdrantの分散アーキテクチャは以下を可能にします。
-    *   **水平スケーラビリティ:** 複数のノードにコレクションをシャーディングして、数十億のベクトルデータセットと非常に高い1秒あたりのクエリ数（QPS）負荷を処理します。
-    *   **高可用性:** ノード間でシャードをレプリケートして、フォールトトレランスを確保します。
-    *   **分離:** 特定のコレクションまたはテナントにノードを割り当てることで、ワークロードを分離します。
-    *   **動的スケーリング:** 需要の変化に応じて、ダウンタイムなしでノードを追加または削除します。
-
-3.  **HNSWにおける`ef_construction`と`hnsw_ef`はどのように関連していますか？また、最適な値は何ですか？**
-    *   `ef_construction`（構築時間）：インデックス構築中に探索される近傍のサイズを制御します。値が高いほど、より接続されたグラフになり、リコールが向上しますが、構築時間が長くなり、インデックスサイズが大きくなります。
-    *   `hnsw_ef`（クエリ時間）：検索中に動的候補リストのサイズを制御します。値が高いほど、リコールが向上しますが、クエリ時間が長くなります。
-    *   **最適な値:** `m=16`、`ef_construction=100-200`から始めます。クエリの場合、`hnsw_ef`を`k * 2`から`k * 5`（`k`は要求される結果の数）に設定するか、汎用目的で`64-128`に設定します。特定のリコール/レイテンシー要件に基づいてこれらを調整します。
-
-4.  **`pgvector`で量子化を使用できますか？**
-    `pgvector`自体ではネイティブにサポートされていません。アプリケーション層で量子化を実装する必要があります（例：`pgvector`に挿入する前にベクトルを量子化し、アプリケーションで近似距離計算を実行する）。これは、Qdrantのようなネイティブ量子化サポートを持つデータベースを使用するよりもはるかに複雑でパフォーマンスも劣ります。
-
-5.  **ベクトル次元がパフォーマンスとメモリに与える影響は何ですか？**
-    ベクトル次元（例：768D）は以下に直接影響します。
-    *   **メモリ:** 各次元は浮動小数点数（4バイト）です。次元が高いほどベクトルが大きくなり、インデックスが大きくなり、メモリ消費量が増加します。
-    *   **パフォーマンス:** 距離計算は、次元が高いほど計算負荷が高くなります。HNSWグラフのトラバーサルもより多くのデータ移動を伴います。
-    *   **リコール:** 次元が高いほど、より微妙な意味情報を捉えることができ、リコールが向上する可能性がありますが、慎重に管理しないと「次元の呪い」の影響も受けやすくなります。
-    次元削減（PCAや特殊な埋め込みモデルなど）は、一部の意味的忠実度を犠牲にして、パフォーマンスを大幅に向上させ、メモリを削減できます。
+- [pgvectorとハイブリッド検索でプロダクションRAGを構築する](/ja/blog/pgvector-hybrid-search-rag-guide)
+- [本番RAG向けベクトルデータベース（2026）: Pinecone vs Qdrant vs Milvus vs pgvector](/ja/blog/vector-databases-rag)
+- [sqlite-vec vs pgvector: デスクトップ・エッジ向け組み込みローカルベクトル検索](/ja/blog/sqlite-vec-vs-pgvector-embedded-semantic-search)
+- [PostgreSQLにおけるベクトル検索：pgvectorのHNSW対IVFFlat](/ja/blog/vector-search-hnsw-vs-ivfflat-pgvector)

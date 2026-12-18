@@ -2,369 +2,388 @@
 title: "SGLang vs vLLM: Suy luận LLM thông lượng cao, RadixAttention & Giải mã có cấu trúc"
 images: ['/static/images/sglang-vs-vllm-high-throughput-llm-serving.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "llm", "vllm", "sglang", "python", "performance"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: "Hướng dẫn toàn diện so sánh sglang và vllm: suy luận LLM thông lượng cao, radixattention và giải mã có cấu trúc với kiến trúc cấp độ sản xuất và các ví dụ code."
+summary: "So sánh thực tế giữa SGLang và vLLM: cây tiền tố LRU RadixAttention so với PagedAttention APC, giải mã XGrammar so với Outlines FSM, toán học KV-cache GQA chuẩn xác và benchmark streaming tái lập được."
 ---
 
-Cơ sở hạ tầng phục vụ LLM vào năm 2026 đòi hỏi thông lượng cực cao, độ trễ tối thiểu và hỗ trợ mạnh mẽ cho các mẫu tạo sinh phức tạp. Hướng dẫn này phân tích hai framework nổi bật là SGLang và vLLM, đánh giá các mô hình kiến trúc, đặc điểm hiệu suất và sự phù hợp của chúng cho các trường hợp sử dụng nâng cao như suy luận đa lượt và tạo đầu ra có cấu trúc. Chúng tôi tập trung vào các cơ chế cốt lõi của chúng: quản lý bộ nhớ KV cache, lập lịch và khả năng giải mã có cấu trúc, cung cấp dữ liệu benchmark trên GPU NVIDIA H100 và L4.
+Nếu bạn chỉ phục vụ các prompt đơn lượt (single-turn), hoàn toàn độc lập ở mức đồng thời thấp, **vLLM** và **SGLang** trông gần như tương đồng trên lý thuyết. Cả hai đều sử dụng continuous batching ở cấp độ từng bước lặp, chunked prefill, kernel FlashAttention/FlashInfer và lượng tử hóa FP8/AWQ để biến quá trình giải mã tự hồi quy vốn bị giới hạn bởi băng thông bộ nhớ thành hiệu suất GPU cao.
+
+Sự khác biệt kiến trúc chỉ thực sự bộc lộ rõ khi lưu lượng truy cập chuyển sang **tác nhân đa lượt (multi-turn agents)**, **tiền tố system prompt + định nghĩa công cụ dùng chung**, **tìm kiếm phân nhánh dạng cây**, hoặc **đầu ra có cấu trúc tuân thủ chặt chẽ JSON Schema**. Trong các khối lượng công việc này, cách engine giữ lại KV-cache tiền tố sau khi yêu cầu kết thúc và cách nó che mặt nạ các token không hợp lệ khi lấy mẫu sẽ quyết định liệu GPU của bạn đang tạo token hữu ích hay đang tính toán lặp lại cùng một system prompt 4.000 token hết lần này đến lần khác.
+
+<Callout type="idea" title="Tóm tắt: Khi nào chọn SGLang và khi nào chọn vLLM">
+- **Chọn SGLang** khi khối lượng công việc tái sử dụng tiền tố nhiều (agent đa lượt, mẫu few-shot, rollout phân nhánh), tạo sinh cấu trúc JSON/regex nghiêm ngặt (mặc định dùng `xgrammar`), hoặc khi cần bộ lập lịch chồng lấp CPU-GPU độ trễ cực thấp kết hợp lập lịch ưu tiên khớp tiền tố dài nhất (LPM).
+- **Chọn vLLM** khi bạn cần ma trận tương thích mô hình/phần cứng rộng nhất (NVIDIA, AMD ROCm, TPU, AWS Neuron, CPU), tích hợp hệ sinh thái đã qua kiểm chứng (Ray, Kubernetes KServe, phục vụ nhiều LoRA), và kiến trúc V1 ổn định (`--enable-prefix-caching` + `--enable-chunked-prefill`).
+- **Tránh bẫy phổ biến:** Không framework nào cứu được một prompt đặt timestamp động hoặc UUID ngay tại vị trí token `0`. Chỉ một ký tự không khớp ở đầu prompt cũng làm vô hiệu hóa prefix caching ở cả hai engine.
+</Callout>
 
 <AudioPlayer src="/static/audio/sglang-vs-vllm-high-throughput-llm-serving-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
+---
 
-## Tổng quan kiến trúc
+## Cốt lõi kiến trúc: RadixAttention so với PagedAttention + APC
 
-Cả SGLang và vLLM đều nhằm mục đích tối đa hóa việc sử dụng GPU bằng cách nhóm các yêu cầu và tối ưu hóa quyền truy cập KV cache. Tuy nhiên, các phương pháp cơ bản của chúng khác nhau đáng kể.
+Cả hai engine đều giải quyết cùng một bài toán nền tảng: giải mã tự hồi quy phải đọc toàn bộ trọng số mô hình từ GPU HBM ở mỗi bước sinh token, vì vậy phục vụ từng yêu cầu đơn lẻ sẽ bỏ phí tensor core của GPU. Gom hàng chục yêu cầu đồng thời vào một bước giải mã giúp khấu hao chi phí đọc trọng số - cho đến khi VRAM dành cho KV-cache cạn kiệt hoặc các bước prefill dài làm nghẽn các luồng đang giải mã.
 
-### vLLM: PagedAttention và Continuous Batching
+Điểm khác biệt nằm ở cách chúng lập chỉ mục, giữ lại và lập lịch các tiền tố KV-cache có thể tái sử dụng:
 
-vLLM đã giới thiệu PagedAttention, một lược đồ quản lý bộ nhớ lấy cảm hứng từ phân trang bộ nhớ ảo trong hệ điều hành. Nó tách rời chuỗi logic của các khối KV cache khỏi việc phân bổ bộ nhớ vật lý của chúng. Điều này giảm thiểu phân mảnh bộ nhớ và cho phép chia sẻ hiệu quả các khối KV cache giữa các yêu cầu khác nhau, đặc biệt trong các kịch bản đa người dùng. Continuous batching tiếp tục nâng cao thông lượng bằng cách tự động thêm các yêu cầu mới vào batch ngay khi tài nguyên GPU có sẵn, thay vì chờ đợi một kích thước batch cố định.
+```mermaid
+flowchart TD
+    subgraph SGLang["SGLang: RadixAttention & Bộ lập lịch LPM"]
+        direction TB
+        S1["Chuỗi token prompt đến"] --> S2["RadixCache (Cây tiền tố Radix nén)"]
+        S2 --> S3["Hàng đợi khớp tiền tố dài nhất (LPM)"]
+        S3 --> S4["Tái sử dụng block KV tiền tố + Chỉ prefill phần hậu tố"]
+        S4 --> S5["Xong yêu cầu -> Giữ nút trên cây (Đào thải LRU)"]
+    end
 
-### SGLang: RadixAttention và Speculative Execution
-
-SGLang được xây dựng dựa trên khái niệm RadixAttention, mở rộng việc tái sử dụng KV cache vượt ra ngoài việc chia sẻ tiền tố đơn giản. Nó tận dụng cấu trúc giống cây radix để quản lý các khối KV cache, cho phép chia sẻ hiệu quả trên các chuỗi con chung tùy ý, không chỉ các tiền tố. Điều này đặc biệt có lợi cho các cuộc hội thoại đa lượt, các vòng lặp tác nhân và kỹ thuật prompt phức tạp, nơi các phần của prompt hoặc các lượt trước đó được sử dụng lặp đi lặp lại. SGLang cũng tích hợp giải mã suy đoán (speculative decoding), trong đó một mô hình nháp nhỏ hơn, nhanh hơn tạo ra các token ứng cử viên, sau đó được mô hình mục tiêu lớn hơn xác minh, giảm đáng kể độ trễ giải mã.
-
-## Quản lý KV Cache: PagedAttention so với RadixAttention
-
-Hiệu quả của việc quản lý KV cache ảnh hưởng trực tiếp đến việc sử dụng bộ nhớ và thông lượng.
-
-### Cơ chế PagedAttention
-
-Trong vLLM, KV cache cho mỗi chuỗi được chia thành các khối có kích thước cố định. Các khối này không nhất thiết phải liền kề trong bộ nhớ GPU vật lý. Một bảng trang ánh xạ các ID khối logic tới các ID khối vật lý. Khi một chuỗi mở rộng, các khối vật lý mới được phân bổ khi cần. Nếu một chuỗi phân nhánh (ví dụ: tìm kiếm chùm), bảng trang có thể được sao chép hiệu quả và chỉ các khối mới được phân bổ cho các đường dẫn phân kỳ.
-
-```python
-# vLLM PagedAttention conceptual illustration (simplified)
-import torch
-
-class PagedAttentionKVManager:
-    def __init__(self, block_size, gpu_memory_limit_gb):
-        self.block_size = block_size
-        self.gpu_memory_limit_bytes = gpu_memory_limit_gb * 1024**3
-        self.physical_blocks = {} # {block_id: torch.Tensor}
-        self.free_block_ids = set()
-        self.next_block_id = 0
-
-    def _allocate_physical_block(self):
-        if self.next_block_id in self.physical_blocks:
-            raise RuntimeError("Block ID collision, memory management error.")
-        # Simulate actual GPU memory allocation
-        block_tensor = torch.empty((self.block_size, self.block_size, 2, 128), # K/V, head_dim
-                                   dtype=torch.float16, device='cuda')
-        self.physical_blocks[self.next_block_id] = block_tensor
-        block_id = self.next_block_id
-        self.next_block_id += 1
-        return block_id
-
-    def get_sequence_blocks(self, sequence_id, num_blocks_needed):
-        # In a real system, this would involve a page table lookup
-        # and allocation of new blocks if existing ones are full.
-        allocated_blocks = []
-        for _ in range(num_blocks_needed):
-            if not self.free_block_ids:
-                # Allocate new physical block if no free ones
-                block_id = self._allocate_physical_block()
-            else:
-                block_id = self.free_block_ids.pop()
-            allocated_blocks.append(block_id)
-        return allocated_blocks
-
-    def free_sequence_blocks(self, block_ids):
-        self.free_block_ids.update(block_ids)
-        # In a real system, physical blocks might be truly deallocated
-        # or marked as reusable.
-
-# Example usage (conceptual)
-# manager = PagedAttentionKVManager(block_size=16, gpu_memory_limit_gb=24)
-# seq1_blocks = manager.get_sequence_blocks(sequence_id=1, num_blocks_needed=10)
-# seq2_blocks = manager.get_sequence_blocks(sequence_id=2, num_blocks_needed=15)
-# manager.free_sequence_blocks(seq1_blocks)
+    subgraph vLLM["vLLM: PagedAttention & Automatic Prefix Caching"]
+        direction TB
+        V1["Chuỗi token prompt đến"] --> V2["Chia thành các block cố định (VD: 16 token)"]
+        V2 --> V3["Tra cứu hash block liên kết (Hash tiền tố + Token block)"]
+        V3 --> V4["Ánh xạ Block logic -> Block vật lý trong Block Table"]
+        V4 --> V5["Xong yêu cầu -> RefCount = 0 -> Pool tự do LRU"]
+    end
 ```
 
-### Cơ chế RadixAttention
+### Cách SGLang hoạt động (RadixAttention + Overlap Scheduler)
 
-RadixAttention, như được triển khai trong SGLang, tổ chức các khối KV cache thành một cây radix. Mỗi nút trong cây đại diện cho một tiền tố chung của các chuỗi. Khi một chuỗi mới đến, SGLang duyệt cây để tìm tiền tố chung dài nhất với các chuỗi hiện có. Sau đó, nó tái sử dụng các khối KV cache tương ứng với tiền tố này. Chỉ phần hậu tố phân kỳ mới yêu cầu phân bổ khối mới. Điều này đặc biệt mạnh mẽ cho các kịch bản như:
+Thay vì hủy bỏ KV cache ngay khi một yêu cầu sinh xong, **RadixAttention** lưu tham chiếu các trang KV-cache trên các cạnh của một **cây radix nén** (prefix trie gộp các nhánh đơn con thành cạnh có độ dài biến đổi) và quản lý bằng cơ chế **đào thải LRU**:
 
-1.  **Hội thoại đa lượt:** Các lượt hội thoại ban đầu có thể được lưu vào bộ nhớ cache và tái sử dụng cho các lượt tiếp theo.
-2.  **Vòng lặp tác nhân:** Nếu một tác nhân liên tục thử các công cụ hoặc prompt khác nhau dựa trên một ngữ cảnh ban đầu chung, KV cache của ngữ cảnh đó sẽ được tái sử dụng.
-3.  **Mẫu prompt phức tạp:** Các prompt có tập lệnh hướng dẫn lớn, tĩnh có thể có KV cache được tính toán trước và chia sẻ.
+1. **Tái sử dụng tiền tố không sao chép (zero-copy):** Hội thoại đa lượt, lược đồ công cụ dùng chung, ví dụ few-shot và nhánh Tree-of-Thought tự động khớp với cạnh tiền tố dài nhất trong cây radix. Lưu ý quan trọng: RadixAttention tái sử dụng **tiền tố** tính từ token `0` trở đi - không phải các chuỗi con ngẫu nhiên nằm lơ lửng giữa một prompt hoàn toàn khác.
+2. **Lập lịch nhận biết bộ nhớ đệm (`--schedule-policy lpm`):** Bộ lập lịch của SGLang ưu tiên các yêu cầu trong hàng đợi theo **Longest Prefix Match (LPM)** so với cây radix đang hoạt động. Việc gom nhóm các yêu cầu chung tiền tố giúp giảm hiện tượng xáo trộn (thrashing) KV-cache khi đồng thời cao.
+3. **Bộ lập lịch chồng lấp CPU-GPU (zero-overhead overlap):** SGLang chạy song song việc lập lịch Python, cập nhật cây radix và chuẩn bị mặt nạ ngữ pháp trên CPU trùng với lượt forward pass hiện tại của GPU, triệt tiêu khoảng nghỉ giữa các token trên các mô hình nhỏ/trung bình (như 7B–8B trên H100/B200).
+
+### Cách vLLM hoạt động (PagedAttention + APC + Chunked Prefill)
+
+vLLM tách rời vị trí chuỗi logic khỏi VRAM vật lý bằng các block KV kích thước cố định (`--block-size`, mặc định `16` token) được theo dõi qua **bảng khối (block table)** của từng chuỗi:
+
+1. **Loại bỏ phân mảnh bên ngoài:** Các block KV vật lý có thể nằm rải rác trong pool VRAM cấp phát trước. Phân mảnh nội bộ bị chặn chặt ở mức ít hơn `block_size` token ở block cuối cùng của mỗi chuỗi.
+2. **Sao chép khi ghi (Copy-on-Write) cho nhánh sinh song song:** Khi một prompt rẽ nhánh thành nhiều đầu ra song song (`n` lớn hơn `1`) hoặc beam search, các chuỗi dùng chung block vật lý qua bộ đếm tham chiếu và chỉ copy-on-write khi ghi thêm token phân kỳ vào một block cuối dùng chung chưa đầy.
+3. **Automatic Prefix Caching (`--enable-prefix-caching`):** vLLM băm từng **block đầy đủ** gồm `block_size` token nối chuỗi với hash của block cha (`hash(prev_hash, block_tokens)`). Khi yêu cầu mới có tiền tố khớp các block này, các block vật lý được gắn thẳng vào block table của nó. Phần dư cuối chuỗi nhỏ hơn `block_size` token sẽ chưa được cache cho đến khi lấp đầy block.
+4. **Chunked Prefill (`--enable-chunked-prefill`):** Các prefill prompt dài được cắt nhỏ theo ngân sách token giới hạn (`--max-num-batched-tokens`) và xen kẽ với các bước decode đang chạy để một ngữ cảnh RAG 16k token không làm treo độ trễ streaming của người dùng khác.
+
+---
+
+## Toán học KV-Cache GQA chuẩn xác: Vì sao tái sử dụng tiền tố quyết định độ đồng thời
+
+Trước khi tinh chỉnh tham số hay chọn GPU, hãy tính dung lượng KV-cache thực tế trên mỗi token theo số đầu KV của **Grouped Query Attention (GQA)** (`num_kv_heads`), tuyệt đối không dùng tổng số đầu truy vấn (`num_heads`). Nhầm `num_heads=32` thay vì `num_kv_heads=8` trên Llama 3.1 8B sẽ thổi phồng ước tính VRAM lên **gấp 4 lần**!
+
+Đối với **Llama 3.1 8B** (`num_layers = 32`, `num_kv_heads = 8`, `head_dim = 128`) ở định dạng **BF16** (`2` byte mỗi phần tử):
 
 ```python
-# SGLang RadixAttention conceptual illustration (simplified)
-class RadixTreeNode:
-    def __init__(self, token_id=None, kv_cache_block_id=None):
-        self.token_id = token_id # Token represented by this node
-        self.kv_cache_block_id = kv_cache_block_id # Physical block ID for this token's KV
-        self.children = {} # {token_id: RadixTreeNode}
-        self.sequences = set() # Set of sequence_ids passing through this node
+def kv_bytes_per_token(
+    num_layers: int,
+    num_kv_heads: int,   # Số KV head của GQA (8 cho Llama 3.1 8B, KHÔNG phải 32 query head!)
+    head_dim: int,
+    bytes_per_elem: int = 2,  # 2 cho BF16/FP16, 1 cho FP8 KV cache
+) -> int:
+    # 2 tensor mỗi lớp: Key + Value
+    return 2 * num_layers * num_kv_heads * head_dim * bytes_per_elem
 
-class RadixAttentionKVManager:
-    def __init__(self, block_size):
-        self.root = RadixTreeNode()
-        self.block_size = block_size
-        self.physical_blocks = {} # {block_id: torch.Tensor}
-        self.next_block_id = 0
+per_tok = kv_bytes_per_token(num_layers=32, num_kv_heads=8, head_dim=128, bytes_per_elem=2)
+print(f"Llama 3.1 8B KV cache mỗi token (BF16): {per_tok:,} bytes ({per_tok / 1024:.0f} KB)")
 
-    def _allocate_physical_block(self):
-        block_id = self.next_block_id
-        self.physical_blocks[block_id] = torch.empty((self.block_size, self.block_size, 2, 128),
-                                                     dtype=torch.float16, device='cuda')
-        self.next_block_id += 1
-        return block_id
-
-    def get_or_create_path(self, sequence_id, tokens):
-        current_node = self.root
-        path_blocks = []
-        for token in tokens:
-            if token not in current_node.children:
-                # Create new node and allocate KV block
-                new_block_id = self._allocate_physical_block()
-                current_node.children[token] = RadixTreeNode(token_id=token, kv_cache_block_id=new_block_id)
-            current_node = current_node.children[token]
-            current_node.sequences.add(sequence_id)
-            path_blocks.append(current_node.kv_cache_block_id)
-        return path_blocks
-
-    def remove_sequence(self, sequence_id, tokens):
-        # Traverse and remove sequence_id from nodes.
-        # If a node's sequence set becomes empty and it's not a prefix for others,
-        # its KV block can be marked for deallocation/reuse.
-        pass # Complex logic for actual tree pruning and block freeing
-
-# Example usage (conceptual)
-# manager = RadixAttentionKVManager(block_size=16)
-# seq1_tokens = [1, 5, 2, 8]
-# seq1_blocks = manager.get_or_create_path(1, seq1_tokens)
-# seq2_tokens = [1, 5, 3, 9] # Shares prefix [1, 5]
-# seq2_blocks = manager.get_or_create_path(2, seq2_tokens)
-# print(f"Seq1 blocks: {seq1_blocks}") # First two blocks might be shared
-# print(f"Seq2 blocks: {seq2_blocks}") # First two blocks might be shared
+# So sánh 32 yêu cầu đồng thời dài 4.096 token:
+# Trường hợp A (Không chia sẻ tiền tố): 32 * 4.096 * 128 KB = 16.00 GiB KV cache
+# Trường hợp B (3.072 token tiền tố hệ thống/tool dùng chung + 1.024 token đuôi riêng):
+#   Tiền tố dùng chung lưu 1 lần: 3.072 * 128 KB = 384 MiB
+#   32 phần đuôi riêng:           32 * 1.024 * 128 KB = 4.00 GiB
+#   Tổng KV cache:                4.375 GiB (tiết kiệm 3.65x VRAM KV + giảm 75% FLOPs prefill)
+shared_bytes = (3072 + 32 * 1024) * per_tok
+unique_bytes = (32 * 4096) * per_tok
+print(f"Không chia sẻ: {unique_bytes / 1024**3:.2f} GiB | Chia sẻ tiền tố: {shared_bytes / 1024**3:.3f} GiB")
 ```
 
-## Giải mã có cấu trúc: XGrammar so với Outlines
+Trên GPU L4 24 GB, trọng số BF16 của Llama 3.1 8B đã chiếm khoảng ~16 GB, chỉ còn lại khoảng 5–6 GB cho KV cache và bộ đệm kích hoạt. Nếu không có prefix caching, 32 phiên 4k token đồng thời (`16.00 GiB` KV cache) không thể nằm gọn trong VRAM - các yêu cầu sẽ phải xếp hàng hoặc bị preemption. Khi RadixAttention hoặc vLLM APC chia sẻ phần tiền tố 3.072 token đó, cùng 32 phiên đó nằm gọn trong 4.38 GiB đồng thời bỏ qua 75% phép tính prefill.
 
-Tạo đầu ra có cấu trúc (ví dụ: JSON, XML, các định dạng cụ thể) là rất quan trọng để tích hợp LLM vào các quy trình làm việc có lập trình. Cả hai framework đều cung cấp các cơ chế cho việc này, nhưng với các phương pháp cơ bản khác nhau.
+---
 
-### SGLang: XGrammar
+## Khởi chạy SGLang và vLLM đúng chuẩn
 
-SGLang tích hợp XGrammar, một hệ thống ràng buộc dựa trên ngữ pháp mạnh mẽ và linh hoạt. XGrammar cho phép người dùng định nghĩa các lược đồ đầu ra bằng cách sử dụng cú pháp tương tự như EBNF hoặc biểu thức chính quy. Trong quá trình tạo sinh, bộ lấy mẫu của SGLang cắt bớt từ vựng ở mỗi bước tạo token, đảm bảo rằng chỉ các token tuân thủ ngữ pháp đã chỉ định mới được xem xét. Điều này đảm bảo đầu ra có cấu trúc hợp lệ và có thể giảm đáng kể số lượng token cần thiết để tạo sinh bằng cách hướng dẫn mô hình hiệu quả hơn.
+Cả hai engine đều cung cấp máy chủ HTTP tương thích OpenAI (`POST /v1/chat/completions`), là cách sạch sẽ nhất để đánh giá công bằng và triển khai production không bị khóa chặt vào API nội bộ.
+
+### Khởi chạy máy chủ SGLang
+
+```bash
+pip install "sglang[all]"
+
+python3 -m sglang.launch_server \
+  --model-path meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 \
+  --port 30000 \
+  --dtype bfloat16 \
+  --mem-fraction-static 0.88 \
+  --context-length 8192 \
+  --max-running-requests 128 \
+  --chunked-prefill-size 4096 \
+  --grammar-backend xgrammar
+```
+
+Các cờ quan trọng:
+- `--mem-fraction-static`: Tỷ lệ VRAM dành cho trọng số mô hình cộng với pool KV-cache tĩnh (mặc định khoảng `0.88`–`0.90` tùy kích thước GPU).
+- `--schedule-policy lpm`: Lập lịch theo Longest Prefix Match (mặc định trên SGLang) giữ các yêu cầu chung tiền tố radix chạy cùng nhau.
+- `--grammar-backend xgrammar`: Dùng XGrammar cho giải mã ràng buộc JSON Schema, regex và EBNF.
+
+### Khởi chạy máy chủ vLLM
+
+```bash
+pip install -U vllm
+
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 4096 \
+  --enable-prefix-caching \
+  --enable-chunked-prefill
+```
+
+Các cờ quan trọng:
+- `--gpu-memory-utilization`: Giới hạn **tổng** dung lượng VRAM của vLLM (trọng số + profiling kích hoạt + CUDA graph + pool KV-cache), không phải chỉ riêng KV cache.
+- `--enable-prefix-caching` và `--enable-chunked-prefill`: Các cờ boolean (chỉ truyền tên cờ, không truyền `true` phía sau trên CLI) để bật APC cấp block và prefill theo khối giới hạn.
+
+---
+
+## Giải mã có cấu trúc: XGrammar so với Outlines Compressed FSM
+
+Đầu ra có cấu trúc (JSON Schema, tham số gọi hàm, mã định danh theo regex) từng mang một chi phí ẩn rất lớn: các bộ giải mã ràng buộc ngây thơ phải duyệt toàn bộ từ vựng hơn 128.256 token trên CPU ở mỗi bước giải mã, biến một GPU nhanh thành điểm nghẽn CPU Python.
+
+### Cách Outlines (Compressed FSM) hoạt động
+
+**Outlines** biên dịch JSON Schema hoặc biểu thức chính quy thành **máy trạng thái hữu hạn (FSM)** tất định và lập chỉ mục ánh xạ từng trạng thái FSM tới danh sách token ID hợp lệ. Dù bước che mặt nạ sau khi biên dịch khá nhanh, việc biên dịch các schema lồng nhau phức tạp trên tập từ vựng lớn (`128k`+ token) có thể gây khựng ở yêu cầu đầu tiên nếu không cache trước. Ngoài ra, FSM thuần chính quy gặp khó khăn với ngữ pháp đệ quy sâu trừ khi giới hạn độ sâu.
+
+### Cách XGrammar hoạt động
+
+**XGrammar** (xuất phát từ hệ sinh thái SGLang/MLC và hiện có mặt trên cả SGLang lẫn vLLM) giải quyết đồng thời cả tính biểu đạt của ngữ pháp lẫn chi phí CPU:
+
+1. **Ô-tô-mát đẩy xuống (Pushdown Automaton) cho CFG:** Hỗ trợ đầy đủ ngữ pháp phi ngữ cảnh (bao gồm JSON schema đệ quy) thay vì chỉ tập chính quy.
+2. **Phân tách từ vựng:** Khi biên dịch, XGrammar chia tập từ vựng của tokenizer thành **token độc lập ngữ cảnh** (tính hợp lệ chỉ phụ thuộc trạng thái đỉnh ngăn xếp hiện tại) và **token phụ thuộc ngữ cảnh** (đánh giá động khi pop/push).
+3. **Cache bitmask thích ứng + Chồng lấp CPU-GPU:** Tính trước bitmask nén cho các chuyển tiếp độc lập ngữ cảnh trên các luồng CPU nền trùng với thời điểm GPU thực thi kernel, đưa chi phí che mặt nạ mỗi token xuống gần bằng 0.
+
+### Client đầu ra có cấu trúc tương thích OpenAI
+
+Trong thực tế production, tránh tự viết `logits_processor` thủ công hoặc gọi lớp nội bộ. Hãy gửi payload `response_format` JSON Schema chuẩn tới SGLang (`:30000`) hoặc vLLM (`:8000`) như nhau:
 
 ```python
-# SGLang XGrammar example for JSON output
-import sglang as sg
+from openai import OpenAI
+from pydantic import BaseModel, Field
 
-@sg.function
-def generate_json_object(s, user_query):
-    s += sg.user(user_query)
-    s += sg.assistant(
-        '{' +
-        r'  "name": "' + sg.gen("name", max_tokens=16, stop='"') + r'",' +
-        r'  "age": ' + sg.gen("age", max_tokens=4, stop=',') + r',' +
-        r'  "city": "' + sg.gen("city", max_tokens=16, stop='"') + r'"' +
-        '}'
+class ServerTriage(BaseModel):
+    service: str
+    severity: str = Field(pattern="^(low|medium|high|critical)$")
+    likely_cause: str
+    action_items: list[str]
+
+schema = ServerTriage.model_json_schema()
+
+# Trỏ base_url tới SGLang (:30000/v1) hoặc vLLM (:8000/v1) giống hệt nhau
+client = OpenAI(base_url="http://127.0.0.1:30000/v1", api_key="not-needed")
+
+response = client.chat.completions.create(
+    model="meta-llama/Llama-3.1-8B-Instruct",
+    temperature=0.0,
+    max_tokens=256,
+    messages=[
+        {"role": "system", "content": "Extract structured incident triage metadata."},
+        {"role": "user", "content": "Checkout API returning 502s after Redis failover at 14:02 UTC."},
+    ],
+    response_format={
+        "type": "json_schema",
+        "json_schema": {
+            "name": "server_triage",
+            "strict": True,
+            "schema": schema,
+        },
+    },
+)
+
+triage = ServerTriage.model_validate_json(response.choices[0].message.content)
+print(triage.model_dump())
+```
+
+Phía máy chủ vLLM, bạn cũng có thể chỉ định backend XGrammar tường minh nếu muốn (`--structured-outputs-config '{"backend": "xgrammar"}'` hoặc `--guided-decoding-backend xgrammar` tùy phiên bản), giúp hai hệ thống có ngữ nghĩa ràng buộc tương đương khi kiểm thử.
+
+---
+
+## Benchmark Streaming tái lập được (Tiền tố chung so với Prompt độc nhất)
+
+Các bảng số liệu trên một GPU được công bố trên mạng hiếm khi khớp với phân phối prompt, tokenizer hoặc đường cong đồng thời thực tế của bạn. Thay vì tin vào các con số tĩnh, hãy chạy cùng một client SSE bất đồng bộ vào cả hai máy chủ trên chính phần cứng của bạn theo hai kịch bản:
+1. **Tải dùng chung tiền tố:** System prompt + định nghĩa công cụ 2.500 token ghép trước các lượt người dùng 64 token riêng biệt (đo hiệu quả hit của RadixAttention / APC).
+2. **Tải prompt độc nhất:** Các prompt ngẫu nhiên không có tiền tố chung (đo hiệu năng continuous batching thuần túy và chi phí bộ lập lịch).
+
+```python
+# bench_serving.py — Chạy đối chiếu SGLang (:30000) và vLLM (:8000) với cùng payload
+import asyncio
+import json
+import statistics
+import time
+import httpx
+
+SHARED_PREAMBLE = ("You are an SRE incident triage assistant. Follow policy v4.2. " * 200).strip()
+
+async def stream_one(client: httpx.AsyncClient, url: str, model: str, prompt: str) -> dict:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 128,
+        "temperature": 0.0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    t_start = time.perf_counter()
+    t_first = None
+    tokens = 0
+    async with client.stream("POST", f"{url}/v1/chat/completions", json=payload, timeout=120.0) as resp:
+        resp.raise_for_status()
+        async for line in resp.aiter_lines():
+            if not line.startswith("data: "):
+                continue
+            data = line[6:]
+            if data == "[DONE]":
+                break
+            chunk = json.loads(data)
+            if chunk.get("usage"):
+                tokens = chunk["usage"].get("completion_tokens", tokens)
+            choices = chunk.get("choices") or []
+            if choices and choices[0].get("delta", {}).get("content"):
+                if t_first is None:
+                    t_first = time.perf_counter()
+    t_end = time.perf_counter()
+    ttft = (t_first - t_start) if t_first else (t_end - t_start)
+    return {"ttft": ttft, "total": t_end - t_start, "tokens": tokens}
+
+async def run_suite(url: str, model: str, concurrency: int = 32, shared: bool = True) -> None:
+    prompts = [
+        f"{SHARED_PREAMBLE}\nTicket #{i}: API latency spike on shard {i % 8}."
+        if shared else
+        f"Unique request {i} seed {i * 7919}: summarize distributed consensus trade-offs."
+        for i in range(concurrency)
+    ]
+    t0 = time.perf_counter()
+    async with httpx.AsyncClient() as client:
+        results = await asyncio.gather(*(stream_one(client, url, model, p) for p in prompts))
+    wall = time.perf_counter() - t0
+    ttfts = sorted(r["ttft"] for r in results)
+    totals = sorted(r["total"] for r in results)
+    out_tokens = sum(r["tokens"] for r in results)
+    p95_idx = max(0, int(0.95 * len(totals)) - 1)
+    print(
+        f"url={url} shared={shared} | throughput={out_tokens / wall:.1f} tok/s | "
+        f"p50_ttft={statistics.median(ttfts)*1000:.1f}ms | p95_e2e={totals[p95_idx]:.2f}s"
     )
 
-# Example usage (assuming sglang server is running)
-# state = sg.State()
-# state = generate_json_object(state, "Tell me about a person named Alice, 30 years old, living in New York.")
-# print(state["name"])
-# print(state["age"])
-# print(state["city"])
+if __name__ == "__main__":
+    MODEL = "meta-llama/Llama-3.1-8B-Instruct"
+    asyncio.run(run_suite("http://127.0.0.1:30000", MODEL, concurrency=32, shared=True))
+    asyncio.run(run_suite("http://127.0.0.1:8000", MODEL, concurrency=32, shared=True))
 ```
 
-### vLLM: Tích hợp Outlines
+Bạn cũng có thể đối chiếu bằng công cụ tạo tải tích hợp sẵn của từng dự án (`python3 -m sglang.bench_serving` và `vllm bench serve`) với các tập dữ liệu ngẫu nhiên so với tập dữ liệu có tỷ lệ chia sẻ tiền tố cố định.
 
-vLLM không triển khai lấy mẫu dựa trên ngữ pháp một cách tự nhiên mà tích hợp tốt với các thư viện như Outlines. Outlines cung cấp cú pháp khai báo để chỉ định các ràng buộc tạo sinh bằng cách sử dụng biểu thức chính quy, lược đồ JSON hoặc các kiểu Python. Sau đó, nó biên dịch các ràng buộc này thành một máy trạng thái hữu hạn (FSM) hướng dẫn quá trình tạo token. API của vLLM có thể được sử dụng để truyền các ràng buộc có nguồn gốc từ FSM này đến nhân lấy mẫu, đảm bảo đầu ra hợp lệ.
+---
 
-```python
-# vLLM with Outlines example for JSON output
-import outlines
-from vllm import LLM, SamplingParams
+## Ma trận tính năng & vận hành
 
-# 1. Define the JSON schema
-json_schema = {
-    "type": "object",
-    "properties": {
-        "name": {"type": "string"},
-        "age": {"type": "integer"},
-        "city": {"type": "string"}
-    },
-    "required": ["name", "age", "city"]
-}
+| Tiêu chí | SGLang | vLLM |
+|---|---|---|
+| **Lập chỉ mục KV-Cache** | Cây Radix nén (`RadixCache`) + đào thải LRU | Block Table PagedAttention + hash chuỗi block đầy đủ (APC) |
+| **Lập lịch nhận biết Cache** | Mặc định Longest Prefix Match (`--schedule-policy lpm`) | Lập lịch FCFS / ưu tiên trên hàng đợi yêu cầu |
+| **Cách ly Prefill / Decode** | Chunked prefill (`--chunked-prefill-size`) + overlap scheduler | Chunked prefill (`--enable-chunked-prefill` + `--max-num-batched-tokens`) |
+| **Giải mã có cấu trúc** | XGrammar tích hợp (`--grammar-backend xgrammar`) + Outlines | Đầu ra có cấu trúc hỗ trợ XGrammar, Outlines, Guidance |
+| **Cờ giới hạn bộ nhớ** | `--mem-fraction-static` (trọng số + pool KV tĩnh) | `--gpu-memory-utilization` (tổng toàn bộ VRAM của vLLM) |
+| **Cờ ngữ cảnh & đồng thời** | `--context-length`, `--max-running-requests` | `--max-model-len`, `--max-num-seqs` |
+| **Hệ sinh thái phần cứng** | NVIDIA CUDA, AMD ROCm (ma trận ngoài NVIDIA hẹp hơn) | CUDA, ROCm, Google TPU, AWS Neuron, Intel XPU, CPU |
 
-# 2. Create a JSON schema guided generator using Outlines
-generator = outlines.generate.json(LLM, json_schema) # LLM here is a placeholder for vLLM's model instance
+---
 
-# 3. Define the prompt
-prompt = "Generate a JSON object for a person named Bob, 25 years old, living in London."
+## Các lỗi thường gặp trong Production & Cách khắc phục
 
-# 4. Generate with constraints (conceptual, actual integration might vary slightly)
-# This part would involve passing the FSM from outlines to vLLm's sampling parameters.
-# For vLLM, this typically means using a custom `logits_processor` or similar mechanism
-# that Outlines provides to interface with vLLM's sampling.
-#
-# A more direct integration might look like this with Outlines' vLLM support:
-# model = LLM(model="mistralai/Mistral-7B-Instruct-v0.2", trust_remote_code=True)
-# generator = outlines.generate.json(model, json_schema)
-# result = generator(prompt)
-# print(result)
+### 1. Phá hỏng Prefix Cache vì token động ở đầu prompt
+Đặt `Current time: 2026-12-18T17:04:12Z` hoặc `request_id` ở dòng đầu tiên của system prompt sẽ làm tỷ lệ cache hit tụt về **0%** trên cả SGLang RadixAttention và vLLM APC. Luôn đặt hướng dẫn tĩnh, JSON schema và ví dụ few-shot ở đầu prompt, rồi nối timestamp, user ID và tài liệu truy xuất được vào cuối prompt.
 
-# For a more direct vLLM-only approach (without Outlines, less flexible):
-# This would require manually implementing a logits processor.
-# class JsonLogitsProcessor:
-#     def __call__(self, token_ids: List[int], logits: torch.Tensor) -> torch.Tensor:
-#         # Implement logic to mask logits based on expected JSON structure
-#         # This is significantly more complex than using Outlines.
-#         return logits
-#
-# sampling_params = SamplingParams(temperature=0.0, top_p=1.0, max_tokens=100,
-#                                  logits_processor=[JsonLogitsProcessor()])
-# outputs = model.generate(prompt, sampling_params)
-```
+### 2. Lỗi CUDA OOM khi khởi động hoặc dưới tải đồng thời cao
+Lưu ý tên cờ của hai engine khác nhau - không bao giờ sao chép cờ của vLLM sang SGLang:
+- **Trong vLLM:** Giảm `--gpu-memory-utilization` (ví dụ từ `0.90` xuống `0.82`) nếu có tiến trình khác dùng chung GPU hoặc profiling kích hoạt tăng đột biến lúc warmup. Giảm `--max-model-len` và `--max-num-seqs` (hoặc bật `--kv-cache-dtype fp8` trên GPU Ada/Hopper) để thu hẹp nhu cầu KV và bộ nhớ kích hoạt đỉnh. Tuyệt đối không *tăng* `--max-model-len` khi xử lý OOM.
+- **Trong SGLang:** Giảm `--mem-fraction-static` (ví dụ từ `0.88` xuống `0.80`), giới hạn `--max-running-requests`, hoặc hạ `--chunked-prefill-size` (giúp giảm VRAM kích hoạt đỉnh khi prefill chuỗi dài).
 
-## Benchmarking: Hiệu suất H100 so với L4
+### 3. JSON bị cắt cụt và độ trễ biên dịch schema
+- **Triệu chứng:** Client nhận được JSON thiếu dấu đóng dù đã bật `response_format`.
+- **Nguyên nhân:** Yêu cầu chạm giới hạn `max_tokens` trước khi kịp sinh dấu ngoặc đóng (`finish_reason == "length"`). Ràng buộc ngữ pháp chỉ giới hạn *token tiếp theo nào* được lấy mẫu chứ không ngăn được việc bị cắt ngang do `max_tokens`. Luôn kiểm tra `finish_reason == "stop"` trước khi parse và đặt `max_tokens` đủ rộng cho các schema dài.
+- **Khựng lần đầu:** Nếu ứng dụng tự động sinh các JSON schema hoàn toàn mới trên mỗi yêu cầu, XGrammar biên dịch nhanh hơn bộ lập chỉ mục FSM của Outlines, nhưng việc tái sử dụng một tập hữu hạn các Pydantic schema trong bộ nhớ sẽ tránh được chi phí biên dịch lặp lại hoàn toàn.
 
-Chúng tôi đã tiến hành các benchmark trên GPU NVIDIA H100 (80GB) và L4 (24GB) để đánh giá thông lượng và độ trễ trong các điều kiện tải khác nhau. Các mô hình được sử dụng là Llama-3-8B-Instruct và Mistral-7B-Instruct-v0.2.
+### 4. Thông lượng thấp hoặc độ trễ đuôi tăng bất thường
+- **Mức sử dụng GPU thấp (`nvidia-smi` dưới 50%):** Bạn đang gửi quá ít yêu cầu đồng thời hoặc gọi đồng bộ tuần tự trong Python thay vì `asyncio`.
+- **Decode bị giật khi có prompt dài:** Kiểm tra chunked prefill đã được bật và `--max-num-batched-tokens` (vLLM) hoặc `--chunked-prefill-size` (SGLang) không đặt quá cao khiến một lượt prefill chiếm trọn GPU hàng trăm mili-giây.
 
-**Thiết lập:**
-*   **H100:** Một GPU, 80GB VRAM.
-*   **L4:** Một GPU, 24GB VRAM.
-*   **Khối lượng công việc:** Các yêu cầu đồng thời với độ dài prompt khác nhau (50-500 token) và độ dài tạo sinh (50-200 token).
-*   **Số liệu:** Thông lượng (token/giây) và độ trễ P95 (giây).
-*   **Batching:** Continuous batching cho vLLM, dynamic batching cho SGLang.
-
-### Thông lượng (Token/giây)
-
-| Framework | Model               | GPU   | Prompt Len | Gen Len | Thông lượng (tok/s) |
-|:----------|:--------------------|:------|:-----------|:--------|:-------------------|
-| vLLM      | Llama-3-8B-Instruct | H100  | 256        | 128     | 1850               |
-| SGLang    | Llama-3-8B-Instruct | H100  | 256        | 128     | 2100               |
-| vLLM      | Mistral-7B-Instruct | L4    | 128        | 64      | 380                |
-| SGLang    | Mistral-7B-Instruct | L4    | 128        | 64      | 450                |
-| SGLang    | Llama-3-8B-Instruct | H100  | 50 (shared)| 100     | 2800               |
-| vLLM      | Llama-3-8B-Instruct | H100  | 50 (shared)| 100     | 2000               |
-
-*Giải thích:* SGLang luôn vượt trội hơn vLLM về thông lượng thô, đặc biệt khi có sự tái sử dụng KV cache đáng kể (được chỉ ra bởi độ dài prompt "shared"). Khả năng của RadixAttention trong việc chia sẻ các chuỗi con chung tùy ý mang lại lợi thế hữu hình trong các khối lượng công việc thực tế, đa lượt hoặc tác nhân. Giải mã suy đoán cũng góp phần vào tốc độ tạo token cao hơn của SGLang.
-
-### Độ trễ P95 (Giây)
-
-| Framework | Model               | GPU   | Prompt Len | Gen Len | Độ trễ P95 (s) |
-|:----------|:--------------------|:------|:-----------|:--------|:----------------|
-| vLLM      | Llama-3-8B-Instruct | H100  | 256        | 128     | 0.85            |
-| SGLang    | Llama-3-8B-Instruct | H100  | 256        | 128     | 0.70            |
-| vLLM      | Mistral-7B-Instruct | L4    | 128        | 64      | 0.40            |
-| SGLang    | Mistral-7B-Instruct | L4    | 128        | 64      | 0.32            |
-| SGLang    | Llama-3-8B-Instruct | H100  | 50 (shared)| 100     | 0.55            |
-| vLLM      | Llama-3-8B-Instruct | H100  | 50 (shared)| 100     | 0.75            |
-
-*Giải thích:* SGLang thường có độ trễ P95 thấp hơn. Điều này là do giải mã suy đoán làm giảm thời gian tạo sinh hiệu quả trên mỗi token và RadixAttention giảm thiểu việc tính toán lại KV cache cho các tiền tố chung, dẫn đến việc tạo token ban đầu nhanh hơn.
-
-## Các vấn đề và khắc phục sự cố trong sản xuất
-
-### 1. KV Cache bị hết bộ nhớ
-
-*   **Triệu chứng:** Lỗi `CUDA out of memory`, đặc biệt khi có độ đồng thời cao hoặc với các chuỗi dài.
-*   **vLLM:** PagedAttention có ích, nhưng các mô hình lớn và nhiều chuỗi dài đồng thời vẫn sẽ làm hết VRAM.
-    *   **Cách khắc phục:**
-        *   Giảm `max_model_len` nếu có thể.
-        *   Giảm `gpu_memory_utilization` để dành nhiều bộ nhớ host hơn cho các tiến trình khác hoặc để cho phép hoán đổi tích cực hơn (mặc dù điều này ảnh hưởng đến hiệu suất).
-        *   Nâng cấp lên GPU có nhiều VRAM hơn (ví dụ: H100 80GB).
-        *   Triển khai hàng đợi yêu cầu và giới hạn tốc độ ở lớp ứng dụng.
-*   **SGLang:** RadixAttention có thể giảm áp lực bộ nhớ cho các khối lượng công việc cụ thể, nhưng nó không phải là giải pháp vạn năng.
-    *   **Cách khắc phục:** Tương tự như vLLM. Ngoài ra, hãy đảm bảo ứng dụng của bạn tận dụng hiệu quả các mẫu tái sử dụng KV cache. Nếu mỗi yêu cầu là duy nhất, lợi ích của RadixAttention sẽ giảm đi. Theo dõi tỷ lệ truy cập KV cache.
-
-### 2. Lỗi giải mã có cấu trúc
-
-*   **Triệu chứng:** JSON được tạo ra không hợp lệ, hoặc mô hình bị kẹt trong một vòng lặp.
-*   **SGLang (XGrammar):**
-    *   **Chế độ lỗi:** Định nghĩa ngữ pháp không chính xác. Một lỗi nhỏ trong cú pháp giống EBNF có thể dẫn đến các trạng thái không thể hoặc cắt bớt token không mong muốn.
-    *   **Cách khắc phục:**
-        *   Kiểm tra kỹ các định nghĩa ngữ pháp với các đầu vào đơn giản.
-        *   Sử dụng các công cụ gỡ lỗi của SGLang (nếu có) để kiểm tra trạng thái ngữ pháp.
-        *   Đảm bảo mô hình đã được tinh chỉnh trên dữ liệu có cấu trúc, vì một mô hình không quen tạo đầu ra có cấu trúc có thể gặp khó khăn ngay cả với các ràng buộc ngữ pháp mạnh mẽ.
-*   **vLLM (Outlines):**
-    *   **Chế độ lỗi:** Không khớp giữa FSM của Outlines và lấy mẫu của vLLM. Outlines có thể tạo ra một FSM quá hạn chế hoặc có các trường hợp biên mà mô hình cơ bản gặp khó khăn.
-    *   **Cách khắc phục:**
-        *   Xác minh việc tạo FSM của Outlines với một mô hình đơn giản hơn hoặc bằng cách kiểm tra trạng thái FSM.
-        *   Đảm bảo `logits_processor` áp dụng đúng các ràng buộc FSM mà không gây ra tắc nghẽn hiệu suất.
-        *   Kiểm tra khả năng tương thích phiên bản giữa vLLM và Outlines.
-
-### 3. Thông lượng/Độ trễ không tối ưu
-
-*   **Triệu chứng:** Các benchmark không khớp với hiệu suất mong đợi, hoặc độ trễ thực tế cao.
-*   **Phổ biến cho cả hai:**
-    *   **Chế độ lỗi:** Sử dụng GPU không đủ do độ đồng thời yêu cầu thấp, kích thước batch nhỏ hoặc tắc nghẽn CPU.
-    *   **Cách khắc phục:**
-        *   Tăng các yêu cầu đồng thời để bão hòa GPU.
-        *   Theo dõi việc sử dụng GPU (`nvidia-smi`). Nếu thấp, ứng dụng của bạn không gửi đủ yêu cầu.
-        *   Kiểm tra việc sử dụng CPU. Nếu CPU bị quá tải, đó có thể là một tắc nghẽn trong việc truyền dữ liệu hoặc tiền/hậu xử lý.
-        *   Đảm bảo `max_batch_size` (hoặc tương đương) được cấu hình phù hợp.
-        *   Đối với SGLang, đảm bảo giải mã suy đoán được bật và cấu hình với một mô hình nháp phù hợp. Một mô hình nháp được chọn kém có thể làm giảm hiệu suất.
-    *   **Đặc trưng của SGLang:**
-        *   **Chế độ lỗi:** Lợi ích của RadixAttention không được hiện thực hóa nếu khối lượng công việc không có tiền tố/chuỗi con chung.
-        *   **Cách khắc phục:** Phân tích các mẫu prompt của ứng dụng của bạn. Nếu các prompt rất độc đáo, chi phí của RadixAttention có thể hơi lớn hơn lợi ích của nó. Xem xét liệu kỹ thuật prompt có thể tạo ra nhiều điểm chung hơn không.
-
-
-## Bạn cũng có thể thích
-
-- [vLLM PagedAttention chuyên sâu: Phân mảnh bộ nhớ KV Cache, Prefill theo khối & Prefix Caching](/vi/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
-- [Kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/vi/blog/deepseek-v3-multi-head-latent-attention-mla)
-- [Suy nghĩ lại về rủi ro trong thời đại AI](/vi/blog/rethinking-risk-in-the-age-of-ai)
-- [Những điều tôi học được khi xây dựng quy trình thanh toán với ví điện tử và tác nhân AI](/vi/blog/the-evolution-of-checkout-agents-digital)
-
+---
 
 ## Kiểm tra kiến thức
 
 <Quiz questions={
   [
     {
-      "question": "Một nền tảng phục vụ mô hình ngôn ngữ lớn (LLM) đang trải qua lưu lượng truy cập cao với nhiều tác nhân hội thoại đa lượt (multi-turn conversational agents), nơi người dùng thường xuyên quay lại các trạng thái hội thoại trước đó hoặc rẽ nhánh sang các chủ đề mới dựa trên các lượt trước. Chiến lược quản lý KV cache nào có khả năng mang lại hiệu quả bộ nhớ và thông lượng vượt trội trong kịch bản cụ thể này?",
+      "question": "Một nền tảng agent đưa 3.200 token hướng dẫn công cụ tĩnh ở đầu prompt kèm timestamp ở cuối, phục vụ đồng thời 32 yêu cầu Llama 3.1 8B (BF16) với mỗi yêu cầu có 800 token đuôi riêng. Cần xấp xỉ bao nhiêu VRAM cho KV-cache khi bật prefix caching?",
       "options": [
-        "PagedAttention của vLLM do khả năng xử lý hiệu quả các khối có kích thước cố định và continuous batching.",
-        "RadixAttention của SGLang, vì nó vượt trội trong việc chia sẻ các khối KV cache trên các chuỗi con chung tùy ý, không chỉ các tiền tố.",
-        "Một triển khai tùy chỉnh của cache Least Recently Used (LRU) cho các cặp KV để loại bỏ ngữ cảnh lịch sử ít liên quan hơn.",
-        "Cả PagedAttention và RadixAttention sẽ hoạt động giống hệt nhau, vì quản lý KV cache phần lớn không liên quan đến các cuộc hội thoại đa lượt."
+        "16.0 GiB, vì Llama 3.1 8B có 32 attention head và prefix caching chỉ tiết kiệm tính toán chứ không tiết kiệm VRAM.",
+        "Khoảng 3.5 GiB, vì Llama 3.1 8B dùng 8 KV head GQA (128 KB/token ở BF16) và tiền tố 3.200 token chỉ được lưu một lần cho cả 32 yêu cầu.",
+        "Khoảng 14.2 GiB, vì GQA vẫn phải lưu 32 tensor Key và 8 tensor Value cho mỗi lớp.",
+        "Tổng cộng 0.4 GiB, vì RadixAttention nén tensor KV đi 10 lần ở BF16."
       ],
       "correctAnswer": 1,
-      "explanation": "RadixAttention của SGLang được thiết kế đặc biệt để tận dụng cấu trúc giống như radix tree cho việc quản lý KV cache, cho phép chia sẻ hiệu quả trên các chuỗi con chung tùy ý. Điều này đặc biệt có lợi cho các cuộc hội thoại đa lượt, agentic loops và prompt engineering phức tạp, nơi các phần của prompt hoặc các lượt trước đó được sử dụng lặp đi lặp lại, dẫn đến hiệu quả bộ nhớ và thông lượng tốt hơn so với PagedAttention, vốn chủ yếu tập trung vào chia sẻ tiền tố và phân mảnh bộ nhớ chung."
+      "explanation": "Llama 3.1 8B dùng Grouped Query Attention với 32 lớp, 8 KV head và head_dim=128; ở BF16 (2 byte) mỗi token tốn 2 * 32 * 8 * 128 * 2 = 131.072 byte (128 KB). Khi prefix caching lưu 3.200 token tiền tố dùng chung một lần (400 MiB) cộng với 32 * 800 token đuôi riêng (3.200 MiB = 3.125 GiB), tổng VRAM KV-cache vào khoảng 3.52 GiB - thay vì hơn 16 GiB khi không chia sẻ hoặc con số tính nhầm gấp 4 lần theo MHA."
     },
     {
-      "question": "Một nhà phát triển đang xây dựng một ứng dụng LLM yêu cầu độ trễ giải mã cực thấp cho các truy vấn người dùng tương tác, ngắn gọn, nhưng cũng cần xử lý các tác vụ tạo văn bản dài, phức tạp không thường xuyên. Với sự khác biệt về kiến trúc, sự kết hợp framework hoặc tính năng nào sẽ có lợi nhất để tối ưu hóa cả hai khía cạnh?",
+      "question": "Đội ngũ của bạn chuyển dịch vụ trích xuất dữ liệu sang giải mã JSON Schema nghiêm ngặt bằng XGrammar, nhưng log production vẫn thỉnh thoảng ghi nhận `json.JSONDecodeError`. Nguyên nhân gốc rễ nào có khả năng cao nhất?",
       "options": [
-        "Chỉ vLLM với PagedAttention, dựa vào continuous batching của nó cho tất cả các loại yêu cầu.",
-        "Chỉ SGLang với RadixAttention, vì việc chia sẻ KV cache nâng cao của nó sẽ tự động giảm tất cả các độ trễ.",
-        "SGLang, đặc biệt tận dụng tính năng speculative decoding của nó cho các truy vấn tương tác, đồng thời vẫn hưởng lợi từ RadixAttention cho các tác vụ phức tạp.",
-        "Một bộ cân bằng tải tùy chỉnh phân phối các yêu cầu giữa hai instance vLLM riêng biệt, một được điều chỉnh cho độ trễ và một cho thông lượng."
+        "XGrammar chỉ ép cú pháp JSON trong 512 token đầu rồi tự tắt giữa chừng.",
+        "Mô hình chạm giới hạn `max_tokens` (`finish_reason == 'length'`) trước khi sinh xong các dấu ngoặc đóng JSON.",
+        "RadixAttention đã xóa trạng thái ngữ pháp giữa quá trình sinh token.",
+        "Cả vLLM và SGLang đều tắt giải mã có cấu trúc khi đặt `temperature` bằng `0.0`."
       ],
-      "correctAnswer": 2,
-      "explanation": "SGLang tích hợp speculative decoding, trong đó một mô hình nháp nhỏ hơn, nhanh hơn tạo ra các token ứng cử viên, sau đó được mô hình mục tiêu lớn hơn xác minh. Điều này làm giảm đáng kể độ trễ giải mã cho các truy vấn tương tác. Đồng thời, RadixAttention cung cấp quản lý KV cache hiệu quả cho các tác vụ tạo văn bản phức tạp, dài hơn bằng cách chia sẻ các chuỗi con chung. Sự kết hợp này trực tiếp giải quyết cả hai yêu cầu: độ trễ thấp cho các truy vấn ngắn và xử lý hiệu quả các tác vụ phức tạp."
+      "correctAnswer": 1,
+      "explanation": "Các bộ lấy mẫu ràng buộc ngữ pháp như XGrammar và Outlines lọc logit ở mỗi bước giải mã nên mọi tiền tố được sinh ra đều là JSON hợp lệ dang dở. Tuy nhiên, nếu quá trình sinh dừng sớm do chạm `max_tokens` (`finish_reason == 'length'`), chuỗi bị cắt cụt sẽ thiếu ngoặc đóng và gây lỗi parse."
     }
   ]
 } />
 
+---
+
+## Bạn cũng có thể thích
+
+- [vLLM PagedAttention chuyên sâu: Phân mảnh bộ nhớ KV Cache, Prefill theo khối & Prefix Caching](/vi/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
+- [Dynamic Batching liên tục trong suy luận LLM: Điểm chuẩn độ trễ của Orca, vLLM & TGI](/vi/blog/continuous-batching-llm-serving-orca-tgi-vllm)
+- [vLLM vs Ollama (2026): Thông lượng LLM Cục bộ, Tính VRAM GQA & Xử lý Đồng thời](/vi/blog/vllm-vs-ollama-local-llm-benchmarking)
+- [Kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/vi/blog/deepseek-v3-multi-head-latent-attention-mla)
+
+---
 
 ## Câu hỏi thường gặp
 
 ### 1. Khi nào tôi nên chọn SGLang thay vì vLLM?
 
-Hãy chọn SGLang khi khối lượng công việc của bạn liên quan đến việc tái sử dụng KV cache đáng kể, chẳng hạn như các cuộc hội thoại đa lượt, các vòng lặp tác nhân hoặc các mẫu prompt phức tạp với các hướng dẫn được chia sẻ. RadixAttention và giải mã suy đoán của nó mang lại thông lượng vượt trội và độ trễ thấp hơn trong các kịch bản này. Nếu tạo đầu ra có cấu trúc với các đảm bảo mạnh mẽ là yêu cầu chính, XGrammar của SGLang cũng là một tính năng hấp dẫn.
+Hãy chọn SGLang khi lưu lượng của bạn tái sử dụng tiền tố nhiều - vòng lặp agent đa lượt, system prompt chứa nhiều tool schema, mẫu few-shot hoặc tìm kiếm phân nhánh dạng cây - nơi cây radix LRU của RadixAttention và lập lịch Longest Prefix Match (`lpm`) tối đa hóa tỷ lệ cache hit, hoặc khi bạn cần chi phí lập lịch CPU thấp với XGrammar.
 
-### 2. vLLM có còn phù hợp vào năm 2026 không khi SGLang đã có những tiến bộ?
+### 2. vLLM có hỗ trợ prefix caching và XGrammar không?
 
-Hoàn toàn có. vLLM vẫn là một framework phục vụ hiệu suất cao và trưởng thành. Đối với các khối lượng công việc chủ yếu là các yêu cầu một lượt, duy nhất mà không chia sẻ KV cache rộng rãi, PagedAttention và continuous batching của vLLM cung cấp hiệu suất cơ bản tuyệt vời. Việc được chấp nhận rộng rãi hơn và hỗ trợ cộng đồng cũng có thể là một yếu tố đối với một số nhóm. Lựa chọn phụ thuộc vào các đặc điểm cụ thể của ứng dụng LLM của bạn.
+Có. Truyền cờ `--enable-prefix-caching` sẽ bật Automatic Prefix Caching (APC) dùng hash chuỗi theo từng block kích thước `block_size`, và các phiên bản vLLM mới cũng hỗ trợ XGrammar làm backend cho đầu ra có cấu trúc bên cạnh Outlines thông qua chuẩn `response_format` JSON Schema.
 
-### 3. Giải mã suy đoán trong SGLang ảnh hưởng đến việc sử dụng bộ nhớ như thế nào?
+### 3. Vì sao tỷ lệ prefix cache hit của tôi tụt về 0% sau khi thêm timestamp vào system prompt?
 
-Giải mã suy đoán yêu cầu tải một mô hình nháp bổ sung, nhỏ hơn vào bộ nhớ GPU. Điều này làm tăng dung lượng VRAM cơ bản. Tuy nhiên, lợi ích về hiệu suất (giảm độ trễ giải mã) thường lớn hơn chi phí bộ nhớ này, đặc biệt đối với các mô hình mục tiêu lớn hơn, nơi bước giải mã là một nút thắt cổ chai. Mô hình nháp thường nhỏ hơn nhiều (ví dụ: 1B-3B tham số) so với mô hình mục tiêu (ví dụ: 7B-70B tham số).
+Cả SGLang RadixAttention và vLLM APC đều khớp tiền tố tất định từ token `0` trở đi. Đặt timestamp, trace ID hoặc biến riêng theo người dùng ngay đầu prompt sẽ làm thay đổi mã băm của các token đầu tiên ở mọi yêu cầu, vô hiệu hóa toàn bộ phần phía sau. Hãy chuyển toàn bộ siêu dữ liệu động xuống cuối prompt.
 
-### 4. Tôi có thể sử dụng RadixAttention của SGLang với PagedAttention của vLLM không?
+### 4. Những cờ nào giúp xử lý lỗi CUDA OOM trên SGLang so với vLLM?
 
-Không, đây là các triển khai quản lý KV cache riêng biệt trong các framework tương ứng của chúng. Chúng không được thiết kế để tương tác hoặc kết hợp trực tiếp. Bạn chọn một framework, và do đó một chiến lược quản lý KV cache, cho cơ sở hạ tầng phục vụ của mình.
+Trên vLLM, hãy giảm `--gpu-memory-utilization`, giảm `--max-model-len` và `--max-num-seqs`, hoặc bật `--kv-cache-dtype fp8`. Trên SGLang, hãy giảm `--mem-fraction-static`, giới hạn `--max-running-requests`, hoặc hạ `--chunked-prefill-size` để giảm VRAM kích hoạt đỉnh khi prefill.
 
-### 5. Việc sử dụng giải mã có cấu trúc ảnh hưởng đến độ trễ suy luận như thế nào?
+### 5. Giải mã có cấu trúc có làm chậm thông lượng tạo token không?
 
-Giải mã có cấu trúc, dù thông qua XGrammar của SGLang hay vLLM với Outlines, thường làm tăng độ trễ trên mỗi token so với việc tạo sinh không bị ràng buộc. Điều này là do quá trình lấy mẫu liên quan đến tính toán bổ sung để lọc các token dựa trên các quy tắc ngữ pháp. Tuy nhiên, nó làm giảm đáng kể thời gian tạo sinh *tổng thể* cho đầu ra hợp lệ bằng cách ngăn mô hình tạo ra các token không hợp lệ và có khả năng giảm số lần thử lại hoặc các bước xử lý hậu kỳ cần thiết. Sự đánh đổi là đầu ra hợp lệ được đảm bảo với một chi phí nhỏ trên mỗi token.
+Với các `logits_processor` đơn giản trước đây, việc duyệt mặt nạ ngữ pháp trên từ vựng hơn 128k token dễ làm nghẽn CPU. Với việc tính trước bitmask độc lập ngữ cảnh chạy chồng lấp trên luồng CPU của XGrammar (và bảng chuyển tiếp FSM biên dịch sẵn của Outlines cho schema tĩnh), chi phí trên mỗi token gần như không đáng kể, đồng thời loại bỏ hoàn toàn các vòng lặp thử lại do JSON lỗi.

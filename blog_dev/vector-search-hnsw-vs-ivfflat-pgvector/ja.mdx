@@ -1,370 +1,358 @@
 ---
-title: 大規模ベクトル検索：pgvectorとSQLite-vecにおけるHNSW対IVFFlatインデックス
+title: '大規模ベクトル検索：pgvectorとSQLite-vecにおけるHNSW対IVFFlatインデックス'
 date: '2026-09-23'
-summary: pgvectorとsqlite-vecにおけるHNSWとIVFFlatベクトルインデックスアルゴリズムを比較。再現率、構築時間、メモリフットプリント、クエリレイテンシを分析します。
+lastUpdated: '2026-12-18'
+summary: 'pgvector 0.8+のHNSW・IVFFlatインデックスとsqlite-vecのvec0厳密SIMDスキャンを比較：リコール精度、halfvec/bit量子化、反復フィルタスキャン、正確なRAM計算、クエリレイテンシを解説。'
 tags:
-- ai
-- vector-search
-- postgresql
-- databases
-- ベクトル検索
-- データベース
+  - ai
+  - vector-search
+  - postgresql
+  - pgvector
+  - databases
 draft: false
 featured: true
 category: Tech
+programmingLanguage: 'SQL'
 images:
-- /static/images/vector-search-hnsw-vs-ivfflat-pgvector.webp
+  - /static/images/vector-search-hnsw-vs-ivfflat-pgvector.webp
 ---
-あなたのRAGパイプラインは本番稼働し、セマンティック検索機能もリリースされました。しかし、レイテンシが徐々に悪化し、ユーザーからのフィードバックは、結果が必ずしも関連性の高いものではないことを示唆しています。根本原因は、LLMや埋め込みモデルではなく、インフラストラクチャスタックの奥深くで下された、より根本的な選択、つまりベクトルインデックスのアルゴリズムにあることが少なくありません。階層的航行可能小世界（HNSW）やフラット圧縮付き転置ファイル（IVFFlat）のような近似最近傍（ANN）アルゴリズムのどちらを選択するかは、再現率、レイテンシ、メモリ使用量、そして運用上の複雑さに深刻な影響を及ぼす決断です。
 
-これは学術的な演習ではありません。シニアエンジニアにとって、適切なインデックスを選択することは、精度（再現率）とパフォーマンス（QPS、秒間クエリ数）のトレードオフを制御することに他なりません。誤った選択は、システムが遅すぎるか、不正確すぎるか、あるいは運用コストが高すぎるかのいずれかにつながる可能性があります。本稿では、これら2つの主要なアルゴリズムを、理論上だけでなく、ますます人気が高まっている本番環境対応の2つのツール、PostgreSQL向けの`pgvector`と組み込みの`sqlite-vec`における実践的な実装を通して徹底的に分析します。これは、あなたのAIインフラストラクチャのために、情報に基づいた、正当性を主張できる決定を下すためのガイドです。
+RAGパイプラインを本番稼働させセマンティック検索をリリースしたのに、テールレイテンシが悪化し検索結果の関連性も安定しない -  - その根本原因はLLMや埋め込みモデルではなく、より下層のストレージ設計、すなわちベクトルインデックス戦略にあることが少なくありません。PostgreSQL `pgvector`における近似最近傍（ANN）インデックスの**HNSW**と**IVFFlat**の選択、さらには組み込み型**`sqlite-vec`**の厳密SIMDスキャンが適する境界の見極めは、リコール、クエリレイテンシ、RAMコスト、再構築負荷を直接左右します。
+
+本ガイドでは、`pgvector` 0.8+におけるIVFFlatとHNSWの内部動作（`halfvec`・`bit`量子化および反復フィルタスキャンを含む）を解説し、`sqlite-vec`の`vec0`厳密SIMDアーキテクチャと対比したうえで、正確なRAM計算式と`EXPLAIN (ANALYZE, BUFFERS)`による検証手順をまとめます。
 
 <AudioPlayer src="/static/audio/vector-search-hnsw-vs-ivfflat-pgvector-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
-<InteractiveToolCard tool="pgvector" />
+<InteractiveToolCard tool="pgvector-hnsw-calculator" />
 
-## 競合アルゴリズム：2つのANNアルゴリズムの物語
+## `pgvector`の2つのANNインデックス
 
-大規模なデータセットに対して、完全なK最近傍（KNN）探索を計算することは不可能です。「次元の呪い」とは、埋め込みベクトルの次元数が増えるにつれて（例：`all-MiniLM-L6-v2`で768次元、OpenAI `text-embedding-ada-002`で1536次元）、探索空間が指数関数的に拡大することを意味します。すべてのクエリに対して数百万のベクトルを線形スキャンすれば、どんな本番システムも機能不全に陥るでしょう。
+厳密なK最近傍（KNN）検索はテーブル全行との距離を計算します。数万行程度の小規模データなら問題ありませんが、埋め込み次元が高く（`nomic-embed-text-v1.5`で768次元、`voyage-3.5`で1,024次元、`text-embedding-3-small`で1,536次元）データ量が数百万行へ増えると、線形スキャンはCPUを飽和させ応答が数秒単位になります。
 
-ANNアルゴリズムは、完全な精度を犠牲にすることで、大幅な速度向上を実現してこの問題を解決します。*絶対的な*最近傍点を保証する代わりに、統計的に非常に可能性の高い近傍点の集合を提供します。
+ANNインデックスはわずかなリコールと引き換えに20ms未満の検索速度を実現します。`pgvector`は特性の異なる2種類のANNインデックス（**IVFFlat**と**HNSW**）を提供します。
 
-### IVFFlat：量子化インデックス
+### IVFFlat：セントロイド分割リスト
 
-転置ファイル（IVF）インデックスは概念的に単純で、その中心的なアイデアは従来の検索エンジンのインデックス作成から借用しています。「Flat」というバリエーションは、ベクトルがインデックス内でどのように格納されるかを示します。
+Inverted File with Flat storage（IVFFlat）は、インデックス構築時にk-meansクラスタリングでベクトル空間を`lists`個のボロノイセルに分割します。
 
-**IVFFlatの仕組み：**
+1. **分割（トレーニング）：** テーブル内の既存データに対してk-meansを実行し、`lists`個のクラスタセントロイドを算出して各ベクトルを最も近いリストに割り当てます。
+2. **検索：** クエリベクトルとセントロイドの距離を計算し、最も近い`ivfflat.probes`個のクラスタ内のベクトルだけを厳密スキャンします。
 
-1.  **分割（トレーニング）：** インデックス作成時、IVFFlatはクラスタリングアルゴリズム（通常はk-means）を使用して、ベクトル空間全体を`nlist`個のクラスタに分割します。各クラスタの中心は「セントロイド」と呼ばれます。インデックスは、各クラスタに属するベクトルのリストを格納します。
-2.  **検索：** クエリベクトルが到着すると：
-    *   まず`nlist`個のセントロイドと比較され、最も近いクラスタが特定されます。
-    *   次に、検索範囲は`nprobe`個の最も近いクラスタ内のベクトルに限定されます。`nprobe`はクエリ時のパラメータです。
-    *   これらの`nprobe`個のクラスタ内で、すべてのメンバーベクトルに対して網羅的で正確な検索が実行されます。
+**主要な調整パラメータ：**
 
-**アナロジー：** 何百万冊もの本（ベクトル）がある巨大な図書館を想像してください。IVFFlatはそれらを`nlist`個の棚（クラスタ）に整理します。特定のトピック（クエリベクトル）に関する本を見つけるには、まず`nprobe`個の最も関連性の高い棚を特定し、その後、それらの棚にあるすべての本を丹念にスキャンします。
+- **`lists`**：構築時に作成するクラスタ数。`pgvector`の目安は100万行までが`rows / 1000`、100万行超では`sqrt(rows)`です。
+- **`ivfflat.probes`**：クエリ時に探索するクラスタ数（デフォルト`1`）。`sqrt(lists)`付近（例：`lists = 1000`なら`probes = 32`）を起点にするとデフォルトよりリコールが劇的に改善しますが、レイテンシはおおむね線形に増加します。
 
-**主要な調整可能パラメータ：**
+### HNSW：多層ナビゲーション可能グラフ
 
-*   `lists` (`nlist`)：作成するクラスタの数。`nlist`を大きくすると、空間の分割がより細かくなり、`nprobe`が小さい場合には検索速度が向上する可能性がありますが、セントロイドのためにより多くのメモリが必要になります。一般的なヒューリスティックは、最大100万ベクトルまでは`nlist = N / 1000`、それ以上のデータセットでは`nlist = sqrt(N)`です。
-*   `ivfflat.probes` (`nprobe`)：クエリ時に検索するクラスタの数。これは速度と精度のトレードオフを調整するための主要なノブです。`nprobe`を高くすると再現率が向上しますが、より多くのベクトルがスキャンされるためレイテンシも増加します。
+Hierarchical Navigable Small World（HNSW）は多層の近傍グラフを構築します。疎な上位層が長距離の「高速道路」として空間を大きく絞り込み、密な下位層できめ細かい局所探索を行います。
 
-### HNSW：ガイド付きグラフ探索
+**主要な調整パラメータ：**
 
-階層的航行可能小世界（HNSW）は、グラフベースのアルゴリズムであり、特に高い再現率レベルでの卓越したパフォーマンスにより、ベクトル検索における支配的な力となっています。
+- **`m`（デフォルト`16`）**：各層のノードあたりの最大双方向エッジ数（レイヤー0では最大`2 * m`本）。`m`を`24`や`32`に上げると高次元データのリコールが向上しますが、インデックス構築は**遅くなり**、ディスクとRAMの消費量も増加します。
+- **`ef_construction`（デフォルト`64`）**：構築時に近傍候補を保持する動的リストサイズ。`pgvector`では`ef_construction`は`2 * m`以上である必要があります。`128`や`200`に上げると構築時間は延びるものの、クエリ速度を落とさずグラフ品質を高められます。
+- **`hnsw.ef_search`（デフォルト`40`）**：クエリ時の動的候補リストサイズ。トランザクションごとに`SET LOCAL hnsw.ef_search = 100;`と引き上げることで、数ミリ秒のレイテンシと引き換えにリコールを高められます。
 
-**HNSWの仕組み：**
+## 実装詳細：PostgreSQLでの`pgvector` 0.8+
 
-1.  **階層グラフの構築：** HNSWは、各ノードがベクトルである多層グラフを構築します。上層はベクトル空間内の遠い点を結ぶ疎な「高速道路」であり、下層は近傍の点を結ぶ密な「一般道」です。挿入時、新しいベクトルがグラフに追加され、さまざまな層でその最近傍点への接続が作成されます。
-2.  **貪欲法探索：** 検索は、最も疎な最上層の事前に定義されたエントリポイントから開始されます。アルゴリズムはグラフを貪欲法的に探索し、常にクエリベクトルに最も近いノードに向かって移動します。現在の層でより近いノードを見つけられなくなると、次のより密な層に降りて検索を続行します。このプロセスは最下層に到達するまで繰り返され、そこで洗練された局所探索が実行されます。
+`pgvector`（`halfvec`、`bit`量子化、反復フィルタスキャンが使える0.8.0以上を推奨）を有効化し、ドキュメントチャンクテーブルを作成します。
 
-**アナロジー：** 多層の地図を使って都市をナビゲートするようなものです。最初に州間高速道路（最上層）を使って長距離を素早く移動し、次に主要な幹線道路（中間層）を通り、最後に一般道（最下層）を使って正確な住所を見つけます。
-
-**主要な調整可能パラメータ：**
-
-*   `m`：ノードがグラフ内で持つことができる双方向接続（エッジ）の最大数。`m`を大きくすると、より密で堅牢なグラフが作成され、再現率の向上と構築の高速化につながりますが、インデックスのサイズとメモリフットプリントが大幅に増加します。
-*   `ef_construction`：新しいノードの近傍点を見つける際の動的な候補リストのサイズを制御する構築時パラメータ。値を大きくすると、より高品質なグラフ（より高い潜在的再現率）が得られますが、インデックス構築時間が大幅に長くなります。
-*   `hnsw.ef_search`：検索中の動的な候補リストのサイズを定義するクエリ時パラメータ。これは再現率とレイテンシのトレードオフにおける重要なノブです。`ef_search`を大きくすると、真の最近傍点を見つける可能性が高まりますが（再現率の向上）、クエリレイテンシが増加します。
-
-## 実装の詳細：PostgreSQLにおける`pgvector`
-
-`pgvector`は、世界で最も先進的なオープンソースリレーショナルデータベースに、最先端のベクトル検索機能をもたらすPostgreSQL拡張です。これにより、構造化データとベクトル検索を同一のトランザクション内で組み合わせることが可能になり、これは本番アプリケーションにとって強力な機能です。
-
-まず、データベースで拡張機能が有効になっていることを確認します：
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
-```
 
-ドキュメントのチャンクを保存するためのテーブルがあると仮定します：
-```sql
 CREATE TABLE documents (
-    id SERIAL PRIMARY KEY,
-    content TEXT,
-    embedding VECTOR(768)
+    id bigserial PRIMARY KEY,
+    tenant_id int NOT NULL,
+    content text NOT NULL,
+    -- halfvec(768)はfloat16：float32のvector(768)と比べてRAMとディスクを50%削減
+    embedding halfvec(768) NOT NULL
 );
--- データ投入...
+
+CREATE INDEX documents_tenant_idx ON documents (tenant_id);
 ```
 
-### `pgvector`におけるIVFFlat
+### `pgvector`でのIVFFlat
 
-IVFFlatインデックスの作成は簡単です。主な決定事項は`lists`の数です。100万ベクトルのテーブルの場合、1000から4000の間の値が妥当な出発点です。
+k-meansが実データ分布を学習できるよう、必ずテーブルにデータを投入した**後**でIVFFlatインデックスを作成します。
 
 ```sql
--- 1000リストのIVFFlatインデックスを作成
--- これはテーブルにデータを投入した後に実行する必要があります。
-CREATE INDEX ON documents
-USING ivfflat (embedding vector_l2_ops)
+-- データ投入後に作成。listsは100万行まで rows / 1000、それ以上は sqrt(rows)
+SET maintenance_work_mem = '2GB';
+
+CREATE INDEX documents_embedding_ivfflat_idx
+ON documents
+USING ivfflat (embedding halfvec_cosine_ops)
 WITH (lists = 1000);
 ```
 
-**本番環境での重要な注意点：** IVFFlatインデックスは増分的に構築されません。まずテーブルにデータを投入し、それから`CREATE INDEX`を実行する必要があります。もし大量の新しいベクトルを追加すると、インデックスが不均衡になりパフォーマンスが低下します。インデックス全体を再構築（`REINDEX INDEX my_ivfflat_index;`）する必要があり、これはダウンタイムを引き起こすか、複雑なブルーグリーンインデックス戦略を必要とする場合があります。
+**運用上のトレードオフ：** IVFFlatはセントロイドを増分更新しません。数百万件の追加でデータ分布が大きく変わるとリコールが劣化するため、`CREATE INDEX CONCURRENTLY`で再構築して差し替える運用が必要です。
 
-クエリ時には、`ivfflat.probes`で精度を制御します。これはセッションレベルのパラメータです。
+クエリ時はトランザクション内で`ivfflat.probes`を引き上げ、選択的な`WHERE`条件を伴う場合は`pgvector` 0.8+の反復スキャンを有効にします。
 
 ```sql
--- 現在のセッション/トランザクションのプローブ数を設定
-SET ivfflat.probes = 10;
+BEGIN;
+SET LOCAL ivfflat.probes = 32;
+SET LOCAL ivfflat.iterative_scan = relaxed_order;
 
--- クエリを実行
-SELECT id, content FROM documents
-ORDER BY embedding <-> (SELECT embedding FROM documents WHERE id = 123)
+SELECT
+    id,
+    content,
+    1 - (embedding <=> $1::halfvec(768)) AS cosine_similarity
+FROM documents
+WHERE tenant_id = $2
+ORDER BY embedding <=> $1::halfvec(768)
 LIMIT 10;
+COMMIT;
 ```
 
-### `pgvector`におけるHNSW
+### `pgvector`でのHNSW
 
-HNSWは、より動的で、多くの場合より高性能な代替手段を提供します。
+HNSWは空のテーブルにもデータ投入済みテーブルにも作成でき、増分挿入に対応しつつIVFFlatより優れたリコール対レイテンシ曲線を示します。
 
 ```sql
--- HNSWインデックスを作成
--- これは空またはデータ投入済みのテーブルに対して実行できます。
-CREATE INDEX ON documents
-USING hnsw (embedding vector_l2_ops)
+-- HNSWグラフ構築をRAM内で完結させて高速化
+SET maintenance_work_mem = '4GB';
+SET max_parallel_maintenance_workers = 4;
+
+CREATE INDEX CONCURRENTLY documents_embedding_hnsw_idx
+ON documents
+USING hnsw (embedding halfvec_cosine_ops)
 WITH (m = 16, ef_construction = 64);
 ```
 
-*   `m = 16`: 標準的な出発点です。メモリを犠牲にしてでも高い再現率が必要な場合は24または32に増やします。
-*   `ef_construction = 64`: 構築品質と構築時間の間の妥当なトレードオフです。より長い構築時間を許容できるなら、より良いグラフのために128に増やします。
-
-**大きな利点：** `pgvector`のHNSWインデックスは増分的に構築されます！空のテーブルにインデックスを追加でき、新しい行を`INSERT`するたびに効率的に更新されます。これは動的なデータセットにとっては画期的な機能です。
-
-クエリは同様に、検索品質のためにセッションレベルのパラメータを使用します。
+RAM制約が厳しい数百万行規模のコーパスでは、`pgvector` 0.7+の**バイナリ量子化（`bit`）**と2段階リスコアリングが有効です。内側のCTEに必ず`ORDER BY`と`LIMIT`を置き、HNSWインデックスで粗い候補を絞ってから再スコアさせます。
 
 ```sql
--- 現在のセッションの検索品質パラメータを設定
-SET hnsw.ef_search = 100;
+-- 軽量なbit HNSW式インデックス（halfvecの約1/16、float32の約1/32サイズ）
+CREATE INDEX CONCURRENTLY documents_embedding_bq_hnsw_idx
+ON documents
+USING hnsw ((binary_quantize(embedding)::bit(768)) bit_hamming_ops)
+WITH (m = 16, ef_construction = 64);
 
--- クエリを実行
-SELECT id, content FROM documents
-ORDER BY embedding <-> (SELECT embedding FROM documents WHERE id = 123)
+-- pgvector 0.8+の反復スキャンを併用した2段階フィルタ検索
+BEGIN;
+SET LOCAL hnsw.ef_search = 100;
+SET LOCAL hnsw.iterative_scan = relaxed_order;
+
+WITH coarse AS (
+    SELECT id, content, embedding
+    FROM documents
+    WHERE tenant_id = $2
+    ORDER BY binary_quantize(embedding)::bit(768)
+             <~> binary_quantize($1::halfvec(768))::bit(768)
+    LIMIT 100
+)
+SELECT
+    id,
+    content,
+    1 - (embedding <=> $1::halfvec(768)) AS cosine_similarity
+FROM coarse
+ORDER BY embedding <=> $1::halfvec(768)
 LIMIT 10;
+COMMIT;
 ```
 
-### `pgvector`におけるクエリフローの比較
+必ず`EXPLAIN (ANALYZE, BUFFERS)`を実行し、`Index Scan`が選ばれていることと`shared hit`比率が高いこと（RAMから応答できていること）を確認してください。
 
-以下の図は、インデックスの種類とセッションパラメータに応じてクエリがたどる異なる実行時パスを示しています。
+### `pgvector` 0.8+におけるクエリフローの比較
 
 ```mermaid
-graph TD
-    subgraph PostgreSQL Backend
-        A[クライアントがSQLクエリを送信] --> B{クエリのパースとプランニング};
-        B --> C{ベクトルインデックスの確認};
-        C -->|インデックスなし| D[シーケンシャルスキャン];
-        C -->|HNSWインデックスあり| E[Read 'hnsw.ef_search' GUC];
-        C -->|IVFFlatインデックスあり| F[Read 'ivfflat.probes' GUC];
-
-        E --> G[ef_searchを使いHNSWグラフを探索];
-        F --> H[IVFFlatセントロイド検索 + プローブスキャン];
-
-        G --> I{ANN結果を返す};
-        H --> I;
-    end
-    I --> J[クライアントが結果を受信];
-
-    subgraph Client Session
-        S1[SET hnsw.ef_search = 100] -.-> E;
-        S2[SET ivfflat.probes = 10] -.-> F;
-    end
-
-    style D fill:#f99,stroke:#333,stroke-width:2px
-    style S1 fill:#ccf,stroke:#333
-    style S2 fill:#ccf,stroke:#333
+flowchart TD
+    A["SQLクエリ + SET LOCAL GUCs"] --> B["PostgreSQLプランナー"]
+    B --> C{"対応するベクトルインデックスあり？"}
+    C -->|"インデックスなし"| D["厳密シーケンシャルスキャン"]
+    C -->|"HNSWインデックス"| E["hnsw.ef_search + hnsw.iterative_scan読込"]
+    C -->|"IVFFlatインデックス"| F["ivfflat.probes + ivfflat.iterative_scan読込"]
+    E --> G["多層グラフ探索"]
+    F --> H["セントロイド検索 + リストスキャン"]
+    G --> I{"LIMIT分のフィルタ一致行あり？"}
+    H --> I
+    I -->|"不足 (iterative_scan有効)"| J["max_scan_tuples上限内でスキャン拡張"]
+    J --> I
+    I -->|"充足"| K["Top-K結果を返却"]
 ```
 
-## 組み込みのエッジ：`sqlite-vec`
+## 組み込みの選択肢：`sqlite-vec`の実際の仕組み
 
-もし完全なPostgreSQLインスタンスが大げさな場合はどうでしょうか？エッジデバイス、サーバーレス関数、またはローカルファーストアプリケーションには、`sqlite-vec`が非常に強力なソリューションを提供します。これは、高性能なベクトル検索エンジンをアプリケーションのデータベースファイルに直接埋め込むSQLite拡張です。
+ローカルファーストのデスクトップアプリ、CLIツール、モバイル、エッジ環境など、フルPostgreSQLサーバーが過剰な場面では**`sqlite-vec`**が単一のSQLiteファイル内でベクトル検索を実現します。
 
-`sqlite-vec`は主に、最初期からあり最も最適化されたHNSW実装の1つである`hnswlib`を活用しています。これにより選択が簡素化されます：HNSWが標準で手に入ります。
+`sqlite-vec`が`hnswlib`やHNSWグラフを使っているという誤解をよく見かけますが、実際は異なります。`sqlite-vec`は純C実装のSQLite拡張であり、**`vec0`仮想テーブル上でSIMD高速化された厳密（ブルートフォース）距離スキャン**（x86のAVX2、ARMのNEON）を実行します。グラフインデックスを持たないため、以下の特性があります。
 
-その力は、そのシンプルさとネットワークオーバーヘッドの欠如にあります。以下にPythonの例を示します：
+- 挿入や削除が即座に完了し、グラフの断片化が起きない。
+- リコールは常に**100%厳密**（float32時）。さらに`int8`や`bit`量子化列を使えばスキャン速度とファイルサイズも最適化できる。
+- 数万件規模ならレイテンシは15ms〜20ms未満に収まるため、おおよそ10万ベクトル以下のローカル用途に最適です。一方、数十万〜数百万行や複数クライアントからの同時検索では`pgvector` HNSWが圧倒的に有利になります。
+
+標準の`sqlite3`と`sqlite_vec.load(conn)`を使った実際のPython実装は次のとおりです。
 
 ```python
+import sqlite3
+import struct
 import sqlite_vec
-import numpy as np
 
-# データベースファイルに接続（または作成）
-db = sqlite_vec.connect('my_app_data.db')
+def serialize_f32(vector: list[float]) -> bytes:
+    return struct.pack(f"{len(vector)}f", *vector)
 
-# 768次元のベクトル列を持つテーブルをHNSWを使用して定義
-# 'hnsw'指定子は新しいバージョンでは暗黙的ですが、明確性のために良い
-db.create_table(
-    'articles',
-    {
-        'embedding': (768, 'f32', {'m': 16, 'ef_construction': 64})
-    }
+conn = sqlite3.connect("my_app_data.db")
+conn.enable_load_extension(True)
+sqlite_vec.load(conn)
+conn.enable_load_extension(False)
+
+# vec0仮想テーブルを作成（厳密SIMDスキャン。int8[768]やbit[768]もサポート）
+conn.execute("""
+    CREATE VIRTUAL TABLE IF NOT EXISTS articles USING vec0(
+        embedding float[768] distance_metric=cosine
+    );
+""")
+
+# サンプルベクトルを挿入
+sample_vec = [0.01] * 768
+conn.execute(
+    "INSERT OR REPLACE INTO articles(rowid, embedding) VALUES (?, ?)",
+    (1, serialize_f32(sample_vec)),
 )
+conn.commit()
 
-# データを挿入
-vectors = np.random.rand(1000, 768).astype('f32')
-db.insert('articles', ['embedding'], vectors)
+# vec0のMATCH構文で厳密KNNクエリを実行
+rows = conn.execute(
+    """
+    SELECT rowid, distance
+    FROM articles
+    WHERE embedding MATCH ?
+      AND k = 10
+    ORDER BY distance;
+    """,
+    (serialize_f32(sample_vec),),
+).fetchall()
 
-# 検索を実行
-query_vector = np.random.rand(768).astype('f32')
-results = db.search(
-    'articles',
-    'embedding',
-    query_vector,
-    k=10,
-    # ef_searchはここでパラメータとして渡される
-    params={'ef': 100}
-)
+for rowid, distance in rows:
+    print(f"RowID: {rowid}, Cosine Distance: {distance:.4f}")
 
-print(f"Found {len(results)} results.")
-for rowid, distance in results:
-    print(f"RowID: {rowid}, Distance: {distance}")
-
-db.close()
+conn.close()
 ```
 
-パターンは明確です：HNSWの優れたパフォーマンス特性により、`sqlite-vec`のような現代的で軽量なベクトル検索実装におけるデフォルトの選択肢となっています。
+## ベンチマーク比較：`pgvector`のIVFFlat対HNSW
 
-## ベンチマーク対決：実践的な比較
+PostgreSQL 17 + `pgvector` 0.8（4 vCPU、16 GiB RAM、ウォームキャッシュ）における**100万件の768次元埋め込み**（`nomic-embed-text-v1.5`など）の代表的な性能特性です。
 
-理論はさておき、重要なのは本番環境でのパフォーマンスです。100万個の768次元ベクトル（`all-MiniLM-L6-v2`埋め込み）のデータセットで、`pgvector`のIVFFlatとHNSW実装をベンチマークしました。
+| インデックスと格納型 | 設定 | 構築時間 | インデックスサイズ | Recall @ 10 | p95レイテンシ |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| IVFFlat（`vector(768)`） | `lists=1000, probes=1` | 約3〜5分 | 約3.1 GB | 約0.38 | 約2 ms |
+| IVFFlat（`vector(768)`） | `lists=1000, probes=10` | 約3〜5分 | 約3.1 GB | 約0.85 | 約12 ms |
+| IVFFlat（`vector(768)`） | `lists=1000, probes=32` | 約3〜5分 | 約3.1 GB | 約0.95 | 約28 ms |
+| HNSW（`vector(768)`） | `m=16, ef_c=64, ef_s=40` | 約25〜45分 | 約4.1 GB | 約0.93 | 約6 ms |
+| HNSW（`vector(768)`） | `m=16, ef_c=64, ef_s=100` | 約25〜45分 | 約4.1 GB | 約0.98 | 約14 ms |
+| HNSW（`halfvec(768)`） | `m=16, ef_c=64, ef_s=100` | 約18〜30分 | 約2.2 GB | 約0.98 | 約10 ms |
+| HNSW（`bit(768)` + 再スコア） | `m=16, ef_c=64, ef_s=100`、上位100再スコア | 約4〜8分 | 約0.35 GB | 約0.95〜0.97 | 約5 ms |
 
-**テスト環境：**
-*   **データセット：** 100万ベクトル、768次元
-*   **ハードウェア：** AWS `db.m6g.xlarge` (4 vCPU, 16 GiB RAM)
-*   **PostgreSQL：** v15 with `pgvector` v0.5.1
+### トレードオフ曲線の分析
 
-| インデックスタイプ | 設定                                 | 構築時間 (分) | インデックスサイズ (GB) | 100 QPS時のRecall@10 | レイテンシ (p95) ms |
-| ---------------- | ------------------------------------ | --------------- | ----------------------- | -------------------- | ------------------- |
-| IVFFlat          | `lists=1000, probes=1`               | **~5**          | 3.1                     | 0.38                 | **~2**              |
-| IVFFlat          | `lists=1000, probes=10`              | ~5              | 3.1                     | 0.85                 | ~12                 |
-| IVFFlat          | `lists=1000, probes=20`              | ~5              | 3.1                     | 0.94                 | ~25                 |
-| HNSW             | `m=16, ef_c=64, ef_s=20`             | ~45             | **4.2**                 | 0.82                 | ~4                  |
-| HNSW             | `m=16, ef_c=64, ef_s=100`            | ~45             | 4.2                     | **0.98**             | ~15                 |
-| HNSW             | `m=32, ef_c=128, ef_s=150`           | ~110            | 5.8                     | **0.995**            | ~22                 |
+1. **ミリ秒あたりのリコール：** 95%以上の高リコール領域ではHNSWがIVFFlatを一貫して上回ります。IVFFlatで98%リコールを狙って`ivfflat.probes`を上げるとレイテンシが30msを超えます。
+2. **量子化がRAM計算を一変させる：** float32の`vector(768)`から`halfvec(768)`へ切り替えるだけでリコールをほぼ落とさずRAM消費が約半分になり、バイナリ量子化と上位100件の`halfvec`再スコアを使えばHNSWインデックスを10分の1以下に圧縮できます。
+3. **構築速度：** 未量子化float32同士の比較ではIVFFlatが圧倒的に高速ですが、`maintenance_work_mem`を十分確保し`halfvec`や`bit`を使えばHNSWの構築時間も大きく縮まります。
 
-### 結果の分析
+## 正確なメモリ見積もり計算式
 
-1.  **再現率とレイテンシ：** 高い再現率を達成する上で、HNSWが明確な勝者です。`ef_search=100`で、ほぼ完璧な98%の再現率を15msのレイテンシで達成しています。これはIVFFlatが85%の再現率でようやく到達するレベルです。IVFFlatで90%以上の再現率を得るには、`nprobe`を非常に高く設定する必要があり、その結果レイテンシが競争力を失います。
-2.  **構築時間：** IVFFlatは構築が劇的に速い（HNSWの45分以上に対して5分）です。これがその主な利点です。データセットが静的で、インデックスを迅速に構築する必要がある場合、IVFFlatは魅力的です。
-3.  **メモリとサイズ：** HNSWインデックスはより大きく、より多くのメモリを消費します。グラフのエッジ（ノードあたり`m`個の接続）は、IVFFlatのより単純なベクトルリスト構造と比較して、かなりのオーバーヘッドを追加します。
-4.  **トレードオフ曲線：** どちらのインデックスでも、検索時パラメータ（`probes`または`ef_search`）を増やすと再現率が向上しますが、レイテンシも増加します。重要な点は、HNSWの曲線がより有利であるということです：支払うことを厭わないレイテンシのミリ秒ごとにより多くの再現率を提供してくれます。
+ホットなHNSWグラフがPostgreSQLの`shared_buffers`とOSページキャッシュから溢れてディスクへスピルアウトすると、レイテンシは数ミリ秒から数百ミリ秒へ悪化します。設計段階で正確にRAMを見積もりましょう。
 
-## メモリ見積もりと本番環境でのチューニング
+### HNSWインデックスのメモリ計算式
 
-不適切なメモリプロビジョニングは、ベクトル検索のパフォーマンスが低下する最大の理由です。インデックスがRAM（PostgreSQLの場合は`shared_buffers`）に収まらない場合、データベースはディスクへのスラッシングを起こし、レイテンシはミリ秒単位から秒単位へと急増します。
+`pgvector`のHNSWインデックスは、各ノードにベクトル本体**に加えて**近傍リンク配列とPostgreSQLのページ/タプルオーバーヘッド（おおむね生バイト数の1.25〜1.4倍）を保持します。
 
-### HNSWのメモリ計算式
+```text
+bytes_per_vector:
+  vector(D)  = D * 4      (float32)
+  halfvec(D) = D * 2      (float16)
+  bit(D)     = D / 8      (バイナリ量子化)
 
-HNSWインデックスのメモリフットプリントは、ベクトル自体のストレージとグラフ接続によって支配されます。
-`合計メモリ ≈ (dim * 4 + m * 2 * 4) * num_vectors`
+graph_links_per_node ≈ (2 * m) * 6〜8 バイト（レイヤー0 + 上位層メタデータ）
+HNSWインデックス概算サイズ ≈ num_vectors * (bytes_per_vector + graph_links_per_node) * 1.25
+```
 
-*   `dim * 4`: 1つのベクトルのバイトサイズ（32ビット浮動小数点数を想定）。
-*   `m * 2 * 4`: 1つのノードの接続サイズ。`m`個の出力接続、双方向リンクのために `* 2`、ポインタあたり`* 4`バイト（ノードIDに32ビット整数を想定）。
-*   我々の100万ベクトル、768次元、`m=16`の例では： `(768 * 4 + 16 * 2 * 4) * 1,000,000` ≈ `(3072 + 128) * 1e6` ≈ **3.2 GB**。ベクトルデータ自体のオーバーヘッドを追加すると、完全なインデックスサイズは約4.2 GBとなり、我々のベンチマークと一致します。
+- **100万件 `vector(768)`、`m = 16`**：`1,000,000 * (3,072 + 256) * 1.25` で約 **4.1 GB**。
+- **100万件 `halfvec(768)`、`m = 16`**：`1,000,000 * (1,536 + 256) * 1.25` で約 **2.2 GB**。
+- **100万件 `bit(768)`、`m = 16`**：`1,000,000 * (96 + 256) * 1.25` で約 **0.44 GB**。
 
 ### IVFFlatのメモリ計算式
 
-IVFFlatのメモリは、セントロイドとクエリ中にロードされるデータの間で分割されます。
-`セントロイドメモリ = nlist * dim * 4`
+IVFFlatはセントロイドとフラットなベクトルリストをページ上に保持します。
 
-クエリ時、システムは`nprobe`個のクラスタからすべてのベクトルをメモリにロードする必要があります。
-`クエリメモリ ≈ nprobe * (num_vectors / nlist) * dim * 4`
+```text
+セントロイドサイズ = lists * bytes_per_vector
+1クエリあたりのスキャン量 ≈ probes * (num_vectors / lists) * bytes_per_vector
+```
 
-*   我々の100万ベクトル、`nlist=1000`、`nprobe=10`の例では：
-*   セントロイドメモリは無視できるほど小さいです： `1000 * 768 * 4` ≈ 3 MB。
-*   スキャン用のクエリメモリは `10 * (1,000,000 / 1000) * 768 * 4` ≈ 30 MB。
-静的なメモリフットプリントは低いですが、クエリ中のI/Oと一時的なメモリ使用量は大きくなる可能性があります。OSが効率的にメモリにページインできるように、3.1 GBのベクトルデータ全体が利用可能でなければなりません。
+100万件の`vector(768)`、`lists = 1000`、`probes = 32`ではセントロイドは約3 MB、1クエリあたりのリスト読み込みは約98 MBになります。安定した30ms未満の応答を維持するには、約3.1 GBのインデックス全体をOSページキャッシュに載せておくことが重要です。
 
-## インタラクティブFAQ
+## よくある質問
 
 <FAQ title="よくある質問">
-  <Question>どのような場合にHNSWよりIVFFlatを選ぶべきですか？</Question>
+  <Question>pgvectorでHNSWではなくIVFFlatを選ぶべきなのはどんなケースですか？</Question>
   <Answer>
-    IVFFlatを検討すべきなのは、特定の条件が揃った場合に限られます：
-    1.  **データセットが静的である。** ベクトルを頻繁に追加・更新しない場合、面倒な再インデックス作成プロセスはそれほど懸念事項になりません。
-    2.  **インデックス構築時間が最も重要な制約である。** 数時間ではなく数分でベクトルインデックスを持つ新しいリードレプリカを立ち上げる必要がある場合、IVFFlatの速度は大きな利点です。
-    3.  **極端にメモリに制約のある環境で運用している。** HNSWグラフのオーバーヘッドが許容できず、より低い再現率の上限を受け入れられる場合。
-    4.  **非常に大規模なデータセットで事前フィルタリングが必要である。** `pgvector`はHNSWのフィルタリングを改善しましたが、IVFFlatのパーティショニングは、高度なクエリプランナーによって、ANN検索*前*に検索空間をより効果的に刈り込むために利用できる場合があります。ただし、これは実装に大きく依存します。
+    主にデータセットがほぼ静的（または定期的なバッチ再構築）であり、インデックス構築時間の短縮が最優先制約で、増分更新の要件が低い場合です。挿入や更新が継続的に発生する一般的なRAGワークロードでは、halfvecやバイナリ量子化bit列を組み合わせたHNSWの方が本番のデフォルトとして安全です。
   </Answer>
-  <Question>これらのインデックスで更新や削除をどのように扱いますか？</Question>
+
+  <Question>更新や削除はHNSW、IVFFlat、sqlite-vecにどう影響しますか？</Question>
   <Answer>
-    これは重要な運用上の問題です。
-    *   **HNSW (`pgvector`):** ここでは明確な勝者です。`INSERT`操作は増分的かつ効率的に処理されます。`UPDATE`は`DELETE`と`INSERT`の組み合わせです。`DELETE`はPostgreSQLのMVCCによって処理されます：古い行バージョンは「dead」とマークされますが、`VACUUM`操作によってクリーンアップされるまでHNSWグラフ内に残ります。これは、グラフに古いノードが含まれる可能性があり、バキュームされるまでパフォーマンスにわずかに影響を与えることを意味します。これは堅牢で本番環境に対応したモデルです。
-    *   **IVFFlat (`pgvector`):** これが最大の弱点です。インデックスは増分的に更新できません。かなりの数の`INSERT`、`UPDATE`、`DELETE`はパフォーマンスと再現率を低下させます。唯一の解決策は完全な`REINDEX`ですが、これはテーブルをロックし、長時間かかるため、本番環境のダウンタイムにつながる可能性があります。これを避けるためには、通常、インデックスのブルーグリーンデプロイメントを手動で実装する必要があります。
-    *   **`sqlite-vec` (HNSW):** これは`hnswlib`を使用しており、ノードを削除対象としてマークすることをサポートしています。これはクエリ時には効率的です（削除されたノードは単にスキップされます）が、`pgvector`と同様に、メモリとディスクスペースはインデックスが再構築されるまで解放されません。
+    pgvectorのHNSWはINSERTを増分処理でき、DELETEやUPDATEで生じたデッドタプルはPostgreSQLのVACUUMで回収されるため、autovacuumを適切に調整すれば安定した性能を保てます。IVFFlatは大量挿入や分布変化でk-meansセントロイドが不均衡になるため、並行再構築が必要です。sqlite-vecのvec0はグラフを持たないフラット構造なので、更新や削除によるグラフ劣化が発生しません。
   </Answer>
-  <Question>事前フィルタリング（例：`WHERE metadata_field = 'value'`）はベクトル検索で効率的に機能しますか？</Question>
+
+  <Question>フィルタ付き検索（WHERE tenant_id = $1）はpgvectorのHNSWリコールを崩しますか？</Question>
   <Answer>
-    これはベクトル検索の聖杯であり、答えは複雑です。
-    *   **事後フィルタリング（一般的なパターン）：** まずANN検索を実行してより多くの候補（例：`k=100`）を取得し、その後、この小さな結果セットに`WHERE`句を適用します。`SELECT ... WHERE user_id = 42 ORDER BY embedding <-> ? LIMIT 10;`は、「上位N個の近傍点を見つけ、次にフィルタリングする」として実行されます。これは高速ですが、`user_id = 42`の真の最近傍点が、より広範な母集団から取得された最初の100個の候補セットに含まれていない場合、不正確になる可能性があります。
-    *   **事前フィルタリング（理想的だが難しいパターン）：** まず`WHERE`句を適用してベクトルのセットを絞り込み、その後ANN検索を実行します。
-        *   **IVFFlat:** ここでは理論的な利点があります。データベースが賢ければ、フィルタ条件に一致するベクトルのサブセットの転置リストのみをスキャンするだけで済むかもしれません。パフォーマンスはフィルタのカーディナリティに大きく依存します。
-        *   **HNSW:** 事前フィルタリングは非常に困難です。HNSWグラフはデータセット全体にわたって構築されており、メタデータフィルタに一致するノードのみを効率的に探索する方法はありません。`pgvector`はここで大きな進歩を遂げていますが、正確性のために事後フィルタリングにフォールバックすることがよくあります。低カーディナリティのフィルタの場合、複数のHNSWインデックス（フィルタ値ごとに1つ）をスキャンするかもしれませんが、これはスケールしません。
-    今日のほとんどのユースケースでは、**拡張された`k`での事後フィルタリング**が最も信頼性の高い戦略です。
+    pgvector 0.7以前では、選択性の高いWHEREフィルタをかけるとef_search件のグローバル候補を調べ終えた時点で探索が止まり、件数不足が起きていました。pgvector 0.8+では反復インデックススキャン（SET LOCAL hnsw.iterative_scan = relaxed_order; または ivfflat.iterative_scan = relaxed_order;）を有効にすることで、LIMIT件揃うまで探索を自動継続できます。特定テナントのデータ偏りが極端な場合は、パーティショニングや部分インデックスとの併用がさらに効果的です。
   </Answer>
-  <Question>`m`、`ef_construction`、`nlist`の適切な初期値は何ですか？</Question>
+
+  <Question>HNSWとIVFFlatの適切な初期パラメータは？</Question>
   <Answer>
-    これらの実績のあるヒューリスティックから始めて、そこからベンチマークを行ってください：
-    *   **HNSW:**
-        *   `m`: **16**から始めます。高い`ef_search`でも再現率が不十分な場合は、**24**または**32**に増やします。これ以上の値は効果が薄れ、メモリ使用量が急激に増加します。
-        *   `ef_construction`: **64**から始めます。これは良いバランスです。構築時間が問題でなく、可能な限り最高のグラフ品質が必要な場合は、**128**に増やします。
-        *   `ef_search`: これはクエリ固有です。希望する`k`より少し大きい値（例：`k=10`に対して**40**）から始めます。`k`から**200**までの範囲でベンチマークを行い、あなた自身のレイテンシ/再現率曲線の変曲点を見つけます。
-    *   **IVFFlat:**
-        *   `lists` (`nlist`): 100万行未満のデータセットでは、`num_rows / 1000`を使用します。100万行を超えるデータセットでは、FacebookのFAISSライブラリから広く引用されている経験則`4 * sqrt(num_rows)`が使われます。
-        *   `probes` (`nprobe`): これもクエリ固有です。**1**から始め、約20までベンチマークします。パフォーマンスの低下は`nprobe`にほぼ線形であるため、レイテンシへの影響を迅速にモデル化できます。
+    HNSWはm = 16、ef_construction = 64、hnsw.ef_search = 40〜100から始めてください（ef_constructionは2 * m以上が必要です）。ef_searchを上げても目標リコールに届かない場合のみmを24や32へ引き上げます。IVFFlatは100万行までlists = rows / 1000（100万行超はsqrt(rows)）、ivfflat.probesはsqrt(lists)付近を起点に調整します。
   </Answer>
 </FAQ>
 
-## 最終的な判断と実用的な takeaways
+## 設計・運用の要点と今後のステップ
 
-HNSWとIVFFlatの選択は、好みの問題ではなく、重要なエンジニアリングの決定です。
-
-*   **デフォルトとしてHNSWを選択してください。** 動的なデータ、高い再現率の要件、許容可能なメモリ予算を伴う現代のアプリケーションの大多数にとって、HNSWは優れたアルゴリズムです。`pgvector`でのその実装は堅牢で、増分更新を優雅に処理し、レイテンシに対する優れた再現率パフォーマンスを提供します。`sqlite-vec`のような組み込みソリューションでのその優位性は、現代の標準としての地位をさらに固めています。
-
-*   **IVFFlatは、ニッチな静的データセットにのみ使用してください。** 大規模で不変のデータセットがあり、主な制約がインデックス構築時間の最小化である場合、IVFFlatは依然として実行可能な選択肢です。その運用上の脆さを管理し、再現率性能の上限が低いことを受け入れる準備をしてください。
-
-*   **メモリは寛大にプロビジョニングしてください。** どちらのアルゴリズムもRAMの有無が生死を分けます。ここで提供されたメモリ見積もり式をキャパシティプランニングのベースラインとして使用してください。キャッシュヒット率を監視してください。メモリに収まらないインデックスは、いつ発生してもおかしくない本番インシデントです。
-
-*   **ベンチマーク、ベンチマーク、そしてベンチマーク。** この記事の数値はガイドです。あなた自身のデータの分布とクエリの性質はユニークです。あなた自身のベクトルを使用して簡単なベンチマークを設定し、主要なパラメータ（`ef_search`、`probes`）を調整し、あなた自身の再現率対レイテンシ曲線を描いてください。これこそが、真にデータ駆動型の決定を下す唯一の方法です。
-
-現代のAIインフラストラクチャにおいて、`pgvector`と`sqlite-vec`は、トップティアのベクトル検索へのアクセスを民主化しました。HNSWとIVFFlatの間の深い技術的なトレードオフを理解することで、強力であるだけでなく、本番環境でスケーラブル、効率的、そして信頼性の高いRAGおよびセマンティック検索システムを構築できます。
+- **PostgreSQLではHNSW + `halfvec`をデフォルトにする：** 10万〜1,000万ベクトル規模の動的RAGでは、`pgvector` 0.8+のHNSWに`halfvec`（または`bit` 2段階再スコア）と`iterative_scan`を組み合わせることで、高リコール・増分更新・ACID整合性を1つのDBで実現できます。
+- **ローカル・エッジ・小規模コーパスには`sqlite-vec`を選ぶ：** おおよそ10万ベクトル以下の単一ノードやクライアント端末用途では、`sqlite-vec`の`vec0`厳密SIMDスキャンがサーバー運用なしで100%のリコールを提供します。
+- **IVFFlatは高速構築が最優先の静的スナップショットに限定する：** 増分書き込みや98%超の高リコールより、バッチ再構築の速さを重視する用途に適しています。
+- **必ず`EXPLAIN (ANALYZE, BUFFERS)`で実測検証する：** ベクトルインデックスが使われていることと`shared hit`対`shared read`を確認し、自社データの分布で`m`・`ef_search`・`probes`をベンチマークしてください。
 
 ### 参考資料
 
-*   **HNSW原著論文：** [Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs](https://arxiv.org/abs/1603.09320) (階層的航行可能小世界グラフを用いた効率的で堅牢な近似最近傍探索)
-*   **FAISSライブラリ (多くのIVFFlatコンセプトの起源)：** [Billion-scale similarity search with GPUs](https://arxiv.org/abs/1702.08734) (GPUを用いた10億スケールの類似性検索)
-*   **pgvector GitHubリポジトリ：** [https://github.com/pgvector/pgvector](https://github.com/pgvector/pgvector)
-*   **sqlite-vec GitHubリポジトリ：** [https://github.com/asg017/sqlite-vec](https://github.com/asg017/sqlite-vec)
-*   **ANN-Benchmarks：** [A benchmarking suite for various ANN algorithms](https://github.com/erikbern/ann-benchmarks) (様々なANNアルゴリズムのためのベンチマークスイート)
+- **HNSW原著論文：** [Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs](https://arxiv.org/abs/1603.09320)
+- **pgvector GitHubリポジトリ：** [https://github.com/pgvector/pgvector](https://github.com/pgvector/pgvector)
+- **sqlite-vec GitHubリポジトリ：** [https://github.com/asg017/sqlite-vec](https://github.com/asg017/sqlite-vec)
+- **ANN-Benchmarks：** [各種ANNアルゴリズムのベンチマークスイート](https://github.com/erikbern/ann-benchmarks)
 
 ## こちらもおすすめ
 
-- [pgvectorによるベクトル検索のスケーリング](/ja/blog/postgres-vector-search-pgvector)
-- [分散システムにおける分散ロック: Redlock、PostgreSQLアドバイザリロック、etcdリース](/ja/blog/distributed-locking-patterns-redis-postgres-etcd)
-- [高トラフィックAPIのためのRedis高度キャッシングパターン](/ja/blog/redis-caching-patterns)
-- [RedisからValkey 8への本番環境移行: 無停止レプリケーションとレイテンシベンチマーク](/ja/blog/valkey-vs-redis-7-migration-benchmarks)
-
+- [pgvectorのHNSWチューニングで1,000万ベクトルを15ms未満で検索する方法](/ja/blog/postgres-vector-search-pgvector)
+- [pgvectorとハイブリッド検索でプロダクションRAGを構築する](/ja/blog/pgvector-hybrid-search-rag-guide)
+- [sqlite-vec vs pgvector: 組み込みローカルベクトル検索とPostgreSQL比較 (2026)](/ja/blog/sqlite-vec-vs-pgvector-embedded-semantic-search)
+- [本番RAG向けVectorDatabase (2026): Pinecone vs Qdrant vs Milvus vs pgvector](/ja/blog/vector-databases-rag)
 
 ## 知識を確認する（インタラクティブクイズ）
 
 <Quiz questions={
   [
     {
-      "question": "データサイエンティストが、IVFFlatインデックスを搭載した新しいセマンティック検索機能が、ベンチマークデータセットでは高いrecallを示すにもかかわらず、ニッチなクエリに対して無関係な結果を返すと報告しています。エンジニアリングチームは、クエリレイテンシが優れていることを確認しています。この不一致を引き起こしている最も可能性の高い設定の問題は何ですか？",
+      "question": "あるデータサイエンティストが、`pgvector`のIVFFlatインデックスを使うセマンティック検索エンドポイントはレイテンシが非常に速い（約2ms）にもかかわらず、ニッチなクエリで無関係な結果を返すと報告しています。最も可能性の高い設定ミスはどれですか？",
       "options": [
-        "`nlist`パラメータが低すぎ、クラスターが広すぎる。",
-        "インデックス作成に使用された埋め込みモデルが、クエリに使用されたものと異なる。",
-        "`nprobe`パラメータが低すぎ、検索が関連するクラスターを見逃している。",
-        "ベクトルの次元が高すぎ、'次元の呪い'を引き起こしている。"
+        "`lists`パラメータを高く設定しすぎてセントロイドが未構築になっている。",
+        "インデックス時とクエリ時で全く関係のない埋め込みモデルを使用している。",
+        "`ivfflat.probes`がデフォルト値（`1`）のままで探索するボロノイクラスタが少なすぎ、クラスタ境界付近の真の近傍を見逃している。",
+        "`hnsw.ef_search`を100に引き上げる必要がある。"
       ],
       "correctAnswer": 2,
-      "explanation": "IVFFlatは、まず最も近いクラスターを特定し、次にそれらのクラスターのサブセット（`nprobe`）内で検索することによって機能します。`nprobe`が低すぎると、検索はごく少数のクラスターしか探索せず、ニッチなクエリに対して真に関連するが、おそらく中心から離れたベクトルを含むクラスターを見逃す可能性があります。これにより、レイテンシは良好（検索されるベクトルが少ない）になりますが、recallは低下します。低い`nlist`も問題になる可能性がありますが、`nprobe`はクエリ時の検索の広さを直接制御します。異なる埋め込みモデルは、レイテンシが良好なニッチなクエリだけでなく、一般的な無関係さを引き起こします。高次元のベクトルはANNにとって一般的な課題であり、IVFFlatのrecallとレイテンシのトレードオフに関する特定の設定の問題ではありません。"
+      "explanation": "IVFFlatのデフォルトは`ivfflat.probes = 1`であり、1クエリあたり1つのクラスタしかスキャンしません。そのためレイテンシは極めて低い（約2ms）ものの、隣接ボロノイセルにある真の近傍を取りこぼしてリコールが約0.38まで落ちます。`ivfflat.probes`を`sqrt(lists)`付近へ引き上げることでリコールを回復できます。"
     },
     {
-      "question": "あなたのチームは、新しいユーザーアクティビティ（および新しいベクトル）が常に到着するリアルタイムレコメンデーションシステムを構築しています。このシステムは、最新のデータに対して非常に低いクエリレイテンシと高いrecallを必要としますが、古く、アクセス頻度の低いデータに対してはわずかに低いrecallを許容できます。議論されたトレードオフを考慮すると、このシナリオに最も適したベクトルインデックス戦略は何ですか？",
+      "question": "本番環境における`sqlite-vec`と`pgvector` 0.8+の比較として正確な記述はどれですか？",
       "options": [
-        "新しいデータを取り込むために定期的に再構築される、単一の大きなIVFFlatインデックス。",
-        "構築速度のために`efConstruction`が最適化された、単一の大きなHNSWインデックス。",
-        "最近のデータには小さく頻繁に更新されるHNSWインデックスを、履歴データにはより大きく静的なIVFFlatインデックスを使用するハイブリッドアプローチ。",
-        "最大のrecallを確保するために、すべてのデータに対して厳密なK-Nearest Neighbor (KNN) 検索を使用する。"
+        "`sqlite-vec`は`hnswlib`をラップしてインメモリHNSWグラフを構築し、`pgvector`はfloat32ベクトルのみをサポートする。",
+        "`sqlite-vec`は`vec0`仮想テーブル上でSIMD高速化された厳密スキャンを実行し（約10万ベクトル以下のローカル/エッジ用途に最適）、`pgvector` 0.8+はPostgreSQL内でHNSW/IVFFlatのANNインデックス、`halfvec`/`bit`量子化、反復フィルタスキャンを提供する。",
+        "`pgvector`ではクエリ高速化のため`ef_construction`を`m`より小さく設定する必要がある。",
+        "`sqlite-vec`はIVFFlatのセントロイド再均衡のために専用バックグラウンドデーモンを必要とする。"
       ],
-      "correctAnswer": 2,
-      "explanation": "このシナリオではハイブリッドアプローチが必要です。HNSWは一般的にIVFFlatよりも優れたrecallとクエリレイテンシを提供しますが、特に動的なデータでは、メモリ消費量が多く、非常に大規模なデータセットの構築には時間がかかる場合があります。IVFFlatは、そのパーティショニングの性質上、静的またはゆっくりと変化する大規模なデータセットに適しています。小さく頻繁に更新されるHNSWインデックスを最近の重要なデータに使用することで、新しい情報に対して高いrecallと低いレイテンシが保証されます。より大きく静的なIVFFlatインデックスは、recallがわずかに低くても許容される履歴データの大部分を効率的に処理でき、その構築コストは時間とともに償却されます。厳密なKNNは、リアルタイムシステムでは大規模に計算的に実行不可能です。大規模なIVFFlatインデックスを定期的に再構築すると、かなりのダウンタイムやリソースの急増が発生し、単一のHNSWインデックスでは、すべてのデータに対する継続的な更新とメモリフットプリントに苦労する可能性があります。"
+      "correctAnswer": 1,
+      "explanation": "`sqlite-vec`はC拡張で、`vec0`仮想テーブルによるSIMD厳密スキャン（HNSWグラフなし）を行うため、約10万ベクトル以下のローカル/エッジ用途で軽量かつ100%厳密に動作します。一方`pgvector` 0.8+はPostgreSQL内でHNSW・IVFFlat、ネイティブな`halfvec`（float16）および`bit`（バイナリ）量子化、フィルタ検索用の反復インデックススキャンを提供します。"
     }
   ]
 } />
-

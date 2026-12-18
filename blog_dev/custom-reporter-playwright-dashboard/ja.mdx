@@ -3,67 +3,83 @@ draft: false
 title: "Next.jsダッシュボード向けカスタムPlaywright Reporterの構築方法"
 category: Tech
 date: "2026-07-28"
-lastUpdated: '2026-09-22'
-tags: ["playwright", "testing", "automation", "nextjs"]
-summary: "カスタムJSON Playwright reporterの記述、リアルタイムなend-to-endテスト実行結果のNext.jsダッシュボードへのストリーミング、flakiness分析、CI shardingサポート、PostgreSQL永続化に関するステップバイステップのチュートリアル。"
+lastUpdated: '2026-12-18'
+tags: ["playwright", "testing", "automation", "nextjs", "typescript"]
+proficiencyLevel: "Intermediate"
+programmingLanguage: "TypeScript"
+summary: "@playwright/testのReporterインターフェース（onBegin・onTestEnd・onEnd）でリトライ重複を排除し、blobレポートと--merge-reportsでCIシャードを統合してNext.js＋PostgreSQLへ集約する実践ガイド。"
 images: ['/static/images/custom-reporter-playwright-dashboard.webp']
 ---
 
-Playwright 用のカスタムレポーターを構築することは、ライブテスト自動化の結果を独自の Next.js ダッシュボードにストリーミングする最も効果的な方法です。静的な HTML レポートに依存したり、サードパーティのサービスに料金を支払ったりする代わりに、正確なテストメトリクスをキャプチャしてバックエンドに直接投稿する専用のレポーターを作成できます。これにより、チームはベンダーロックインなしでプライベートなセルフホスト型分析プラットフォームを利用できます。
+カスタムのPlaywright Reporterを構築すれば、E2Eテストの構造化メトリクスを自社運用のNext.jsダッシュボードへ直接送信でき、SaaSベンダーに依存せず履歴推移・フレイキーテストのランキング・PR単位の回帰分析を実現できます。
 
-このガイドでは、Playwright でカスタム JSON レポーターを実装し、Next.js で受信 API ルートを構築し、不安定性追跡を追加し、複数のランナーにわたる CI シャーディングをサポートし、Prisma 経由で PostgreSQL に結果を永続化する方法を正確に学びます。
+一般的な解説記事で見落とされがちな本番バグが2つあります。**`onTestEnd` でのリトライ二重計上**と、**CIシャード並列実行時の集計破綻**です。本記事では公式 `@playwright/test/reporter` の `Reporter` インターフェースを正しく実装し、`test.outcome()` によるリトライ集約、Playwright標準の `blob` レポーター＋`--merge-reports` によるシャード統合、そしてZod検証＋PrismaでのPostgreSQL永続化までを一貫して解説します。
 
 <AudioPlayer src="/static/audio/custom-reporter-playwright-dashboard-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
-## 標準 HTML レポートが不十分な理由
+## 標準HTMLレポートだけでは不十分な理由
 
-標準の Playwright HTML レポートは、単一の目的を果たします。それは、単一のテスト実行の合否を示すことです。履歴追跡、複数実行にわたる不安定性検出、チーム全体のダッシュボード、アラートシステムとの統合は提供されません。
+Playwright標準のHTMLレポートは単一実行の確認には優秀ですが、チームが毎日PRごとに数百本のE2Eテストを回す規模になると、静的ファイルだけでは次の問いに答えられません。
 
-チームが複数の CI パイプラインで毎日何千ものテストを実行している場合、次のものが必要です。
+- **履歴トレンド:** 過去30日で実行時間（p95）や成功率は悪化していないか？
+- **フレイキーランキング:** リトライ時だけ通る不安定なテストはどれか？
+- **ブランチ単位の回帰:** どのコミットで失敗が増えたか？
+- **シャード全体の統合結果:** 4並列のCIランナーを合わせた最終ステータスはどうか？
 
-- **履歴トレンドデータ**: リファクタリング後、テストの安定性は向上していますか？
-- **不安定性リーダーボード**: 再試行でのみ合格するテストはどれですか？
-- **ブランチごとの可視性**: この PR は新しい失敗を導入しましたか？
-- **リアルタイムストリーミング**: 開発者は実行中、実行後ではなく、結果を見ることができますか？
+```mermaid
+flowchart LR
+    S1["CI Shard 1 (--shard=1/4)<br/>reporter: blob"] --> Merge["CIマージジョブ<br/>playwright merge-reports"]
+    S2["CI Shard 2 (--shard=2/4)<br/>reporter: blob"] --> Merge
+    S3["CI Shard 3 (--shard=3/4)<br/>reporter: blob"] --> Merge
+    S4["CI Shard 4 (--shard=4/4)<br/>reporter: blob"] --> Merge
+    Merge -->|"カスタムReporterを1回だけ実行"| API["Next.js Route Handler<br/>POST /api/reports (Zod + HMAC)"]
+    API --> DB["PostgreSQL (Prisma)<br/>TestRun & TestResult"]
+    DB --> UI["Next.js分析ダッシュボード<br/>推移 & フレイキーランキング"]
+```
 
-カスタム Playwright レポーターは、Playwright の組み込み `Reporter` インターフェースを実装し、構造化データを独自の API に投稿することで、これらすべてを解決します。
+---
 
-## Playwright レポーターインターフェースの実装
+## 1. Playwright `Reporter` インターフェースの安全な実装
 
-Playwright は、テスト実行中の正確なタイミングで起動するライフサイクルフックを備えた `Reporter` インターフェースを公開しています。主なフックは次のとおりです。
+`@playwright/test/reporter` の `Reporter` インターフェースは次のライフサイクルフックを提供します。
+- `onBegin(config, suite)` - テスト実行開始時に1回呼ばれる。
+- `onTestEnd(test, result)` - リトライを含む**すべての試行終了ごと**に呼ばれる。
+- `onEnd(result)` - 全テスト完了後に1回呼ばれる。`Promise` を返すとPlaywrightは完了を待機してからプロセスを終了する。
 
-- `onBegin(config, suite)`: テスト実行開始時に一度呼び出されます
-- `onTestBegin(test, result)`: 個々のテストの前に呼び出されます
-- `onTestEnd(test, result)`: 各テストが完了した後（合格、失敗、スキップ）に呼び出されます
-- `onEnd(result)`: 実行全体が終了したときに一度呼び出されます
+### リトライ二重計上の落とし穴
 
-Playwright プロジェクトのルートに `dashboard-reporter.ts` を作成します。
+テストが試行 `0` で失敗しリトライ `1` で成功した場合、同じ `test.id` に対して `onTestEnd` が**2回**呼び出されます。配列へそのまま `push` すると `totalTests` が膨らみ、同一テストが `failed` と `flaky` の両方で計上されてしまいます。
 
-```typescript
+`test.id` をキーとした `Map<string, TestPayload>` で上書き保持し、`test.outcome()`（`'expected' | 'unexpected' | 'flaky' | 'skipped'`）から最終ステータスを決定します。
+
+```typescript filename="reporters/dashboard-reporter.ts"
+import { randomUUID } from 'node:crypto';
 import type {
+  FullConfig,
+  FullResult,
   Reporter,
+  Suite,
   TestCase,
   TestResult,
-  FullResult,
-  Suite,
-  FullConfig,
 } from '@playwright/test/reporter';
 
-interface TestPayload {
+export type ReportedStatus = 'passed' | 'failed' | 'flaky' | 'skipped' | 'timedOut' | 'interrupted';
+
+export interface TestPayload {
   testId: string;
   title: string;
   fullTitle: string;
   filePath: string;
-  status: 'passed' | 'failed' | 'flaky' | 'skipped' | 'timedOut';
+  status: ReportedStatus;
   retryCount: number;
   durationMs: number;
   workerIndex: number;
   errorMessage: string | null;
   errorStack: string | null;
-  attachmentUrls: string[];
+  attachmentNames: string[];
 }
 
-interface RunPayload {
+export interface RunPayload {
   runId: string;
   branch: string;
   commitSha: string;
@@ -78,61 +94,81 @@ interface RunPayload {
   tests: TestPayload[];
 }
 
+interface DashboardReporterOptions {
+  dashboardUrl?: string;
+}
+
 class NextjsDashboardReporter implements Reporter {
-  private results: TestPayload[] = [];
-  private startedAt: string = '';
+  // test.idをキーにしてリトライ試行を上書きし、二重計上を防ぐ
+  private resultsById = new Map<string, TestPayload>();
+  private startedAt = '';
   private runId: string;
   private dashboardUrl: string;
 
-  constructor(options: { dashboardUrl?: string } = {}) {
-    this.runId = process.env.CI_RUN_ID ?? crypto.randomUUID();
+  constructor(options: DashboardReporterOptions = {}) {
+    this.runId = process.env.CI_RUN_ID ?? randomUUID();
     this.dashboardUrl =
-      options.dashboardUrl ??
-      process.env.DASHBOARD_URL ??
-      'http://localhost:3000';
+      options.dashboardUrl ?? process.env.DASHBOARD_URL ?? 'http://localhost:3000';
   }
 
-  onBegin(_config: FullConfig, _suite: Suite) {
+  onBegin(_config: FullConfig, _suite: Suite): void {
     this.startedAt = new Date().toISOString();
-    console.log(`[Reporter] Run ${this.runId} started at ${this.startedAt}`);
+    console.log(`[DashboardReporter] Run ${this.runId} started at ${this.startedAt}`);
   }
 
-  onTestEnd(test: TestCase, result: TestResult) {
-    // A test that passed but only after retries is flaky
-    const isFlaky = result.status === 'passed' && result.retry > 0;
+  onTestEnd(test: TestCase, result: TestResult): void {
+    const outcome = test.outcome();
+    let status: ReportedStatus;
 
-    this.results.push({
+    if (outcome === 'flaky') {
+      status = 'flaky';
+    } else if (outcome === 'skipped') {
+      status = 'skipped';
+    } else if (result.status === 'timedOut') {
+      status = 'timedOut';
+    } else if (result.status === 'interrupted') {
+      status = 'interrupted';
+    } else if (outcome === 'expected') {
+      status = 'passed';
+    } else {
+      status = 'failed';
+    }
+
+    const existing = this.resultsById.get(test.id);
+    const totalDuration = (existing?.durationMs ?? 0) + result.duration;
+
+    this.resultsById.set(test.id, {
       testId: test.id,
       title: test.title,
-      fullTitle: test.titlePath().join(' > '),
+      fullTitle: test.titlePath().filter(Boolean).join(' > '),
       filePath: test.location.file,
-      status: isFlaky ? 'flaky' : result.status,
+      status,
       retryCount: result.retry,
-      durationMs: result.duration,
-      workerIndex: result.workerIndex ?? -1,
+      durationMs: totalDuration,
+      workerIndex: result.workerIndex,
       errorMessage: result.errors[0]?.message?.slice(0, 2000) ?? null,
       errorStack: result.errors[0]?.stack?.slice(0, 4000) ?? null,
-      // Attachments are uploaded to S3/R2 separately; we store only URLs
-      attachmentUrls: result.attachments
-        .filter((a) => a.path)
-        .map((a) => `${this.dashboardUrl}/artifacts/${this.runId}/${a.name}`),
+      attachmentNames: result.attachments.map((a) => a.name),
     });
   }
 
-  async onEnd(result: FullResult) {
+  async onEnd(result: FullResult): Promise<void> {
+    const tests = Array.from(this.resultsById.values());
     const payload: RunPayload = {
       runId: this.runId,
       branch: process.env.GITHUB_REF_NAME ?? 'local',
-      commitSha: process.env.GITHUB_SHA ?? 'unknown',
+      commitSha: process.env.GITHUB_SHA ?? 'local',
       status: result.status,
-      startedAt: this.startedAt,
+      startedAt: this.startedAt || new Date().toISOString(),
       finishedAt: new Date().toISOString(),
-      totalTests: this.results.length,
-      passedTests: this.results.filter((t) => t.status === 'passed').length,
-      failedTests: this.results.filter((t) => t.status === 'failed').length,
-      flakyTests: this.results.filter((t) => t.status === 'flaky').length,
-      skippedTests: this.results.filter((t) => t.status === 'skipped').length,
-      tests: this.results,
+      totalTests: tests.length,
+      passedTests: tests.filter((t) => t.status === 'passed').length,
+      failedTests: tests.filter(
+        (t) => t.status === 'failed' || t.status === 'timedOut' || t.status === 'interrupted'
+      ).length,
+      flakyTests: tests.filter((t) => t.status === 'flaky').length,
+      skippedTests: tests.filter((t) => t.status === 'skipped').length,
+      tests,
     };
 
     try {
@@ -143,16 +179,19 @@ class NextjsDashboardReporter implements Reporter {
           'x-reporter-secret': process.env.REPORTER_SECRET ?? '',
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
       });
 
       if (!response.ok) {
-        console.error(`[Reporter] Upload failed: ${response.status} ${await response.text()}`);
+        console.error(
+          `[DashboardReporter] 送信失敗 (${response.status}): ${await response.text()}`
+        );
       } else {
-        console.log(`[Reporter] Run ${this.runId} uploaded successfully.`);
+        console.log(`[DashboardReporter] Run ${this.runId} の ${tests.length} 件を送信しました`);
       }
-    } catch (err) {
-      // Never let reporter errors crash the CI process
-      console.error('[Reporter] Network error during upload:', err);
+    } catch (err: unknown) {
+      // ダッシュボードの通信障害でCIのテスト結果自体を壊さない
+      console.error('[DashboardReporter] 送信時の通信エラー:', err);
     }
   }
 }
@@ -160,117 +199,167 @@ class NextjsDashboardReporter implements Reporter {
 export default NextjsDashboardReporter;
 ```
 
-`playwright.config.ts` にレポーターを登録します。
+`playwright.config.ts` ではCIシャード時に `blob` レポーターを出力し、後段のマージジョブでカスタムレポーターを1回実行する構成にします。
 
-```typescript
+```typescript filename="playwright.config.ts"
 import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
-  reporter: [
-    ['list'],                                    // Console output during run
-    ['./dashboard-reporter.ts', {               // Custom dashboard reporter
-      dashboardUrl: process.env.DASHBOARD_URL,
-    }],
-  ],
+  retries: process.env.CI ? 2 : 0,
+  reporter: process.env.CI
+    ? [['blob']]
+    : [
+        ['list'],
+        [
+          './reporters/dashboard-reporter.ts',
+          { dashboardUrl: process.env.DASHBOARD_URL },
+        ],
+      ],
 });
 ```
 
-## Next.js API レシーバーの構築
+---
 
-API ルートは、受信ペイロードを検証し、PostgreSQL に書き込み、すぐに返します。`app/api/reports/route.ts` の App Router を使用します。
+## 2. 堅牢なNext.js APIルート受信エンドポイント
 
-```typescript
+共有シークレットは定数時間比較（`crypto.timingSafeEqual`）で検証し、`any` を排して **Zod** でペイロードを検証したうえでPrismaトランザクションで保存します。
+
+```typescript filename="app/api/reports/route.ts"
+import { timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
+import { z } from 'zod';
 import { prisma } from '@/lib/prisma';
 
-const REPORTER_SECRET = process.env.REPORTER_SECRET;
+const TestResultSchema = z.object({
+  testId: z.string().min(1),
+  title: z.string(),
+  fullTitle: z.string(),
+  filePath: z.string(),
+  status: z.enum(['passed', 'failed', 'flaky', 'skipped', 'timedOut', 'interrupted']),
+  retryCount: z.number().int().min(0),
+  durationMs: z.number().int().min(0),
+  workerIndex: z.number().int(),
+  errorMessage: z.string().nullable(),
+  errorStack: z.string().nullable(),
+});
+
+const RunPayloadSchema = z.object({
+  runId: z.string().min(1),
+  branch: z.string().min(1),
+  commitSha: z.string().min(1),
+  status: z.enum(['passed', 'failed', 'timedout', 'interrupted']),
+  startedAt: z.string().datetime(),
+  finishedAt: z.string().datetime(),
+  totalTests: z.number().int().min(0),
+  passedTests: z.number().int().min(0),
+  failedTests: z.number().int().min(0),
+  flakyTests: z.number().int().min(0),
+  skippedTests: z.number().int().min(0),
+  tests: z.array(TestResultSchema),
+});
+
+function verifySecret(provided: string | null, expected: string | undefined): boolean {
+  if (!expected || !provided) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 export async function POST(request: Request) {
-  // Validate the shared secret
-  if (REPORTER_SECRET) {
-    const secret = request.headers.get('x-reporter-secret');
-    if (secret !== REPORTER_SECRET) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  if (!verifySecret(request.headers.get('x-reporter-secret'), process.env.REPORTER_SECRET)) {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const data = await request.json();
+  const parsed = RunPayloadSchema.safeParse(await request.json());
+  if (!parsed.success) {
+    return NextResponse.json(
+      { error: '不正なペイロードです', issues: parsed.error.flatten() },
+      { status: 400 }
+    );
+  }
 
-  // Upsert the run record (idempotent for CI sharding where multiple workers post)
-  const run = await prisma.testRun.upsert({
-    where: { runId: data.runId },
-    create: {
-      runId: data.runId,
-      branch: data.branch,
-      commitSha: data.commitSha,
-      status: data.status,
-      startedAt: new Date(data.startedAt),
-      finishedAt: new Date(data.finishedAt),
-      totalTests: data.totalTests,
-      passedTests: data.passedTests,
-      failedTests: data.failedTests,
-      flakyTests: data.flakyTests,
-      skippedTests: data.skippedTests,
-    },
-    update: {
-      // Merge shard results: aggregate counts
-      totalTests: { increment: data.totalTests },
-      passedTests: { increment: data.passedTests },
-      failedTests: { increment: data.failedTests },
-      flakyTests: { increment: data.flakyTests },
-      skippedTests: { increment: data.skippedTests },
-      status: data.status === 'failed' ? 'failed' : undefined,
-      finishedAt: new Date(data.finishedAt),
-    },
+  const data = parsed.data;
+
+  const run = await prisma.$transaction(async (tx) => {
+    const record = await tx.testRun.upsert({
+      where: { runId: data.runId },
+      create: {
+        runId: data.runId,
+        branch: data.branch,
+        commitSha: data.commitSha,
+        status: data.status,
+        startedAt: new Date(data.startedAt),
+        finishedAt: new Date(data.finishedAt),
+        totalTests: data.totalTests,
+        passedTests: data.passedTests,
+        failedTests: data.failedTests,
+        flakyTests: data.flakyTests,
+        skippedTests: data.skippedTests,
+      },
+      update: {
+        status: data.status,
+        finishedAt: new Date(data.finishedAt),
+        totalTests: data.totalTests,
+        passedTests: data.passedTests,
+        failedTests: data.failedTests,
+        flakyTests: data.flakyTests,
+        skippedTests: data.skippedTests,
+      },
+    });
+
+    await tx.testResult.createMany({
+      data: data.tests.map((t) => ({
+        runId: record.id,
+        testId: t.testId,
+        title: t.title,
+        fullTitle: t.fullTitle,
+        filePath: t.filePath,
+        status: t.status,
+        retryCount: t.retryCount,
+        durationMs: t.durationMs,
+        workerIndex: t.workerIndex,
+        errorMessage: t.errorMessage,
+      })),
+      skipDuplicates: true,
+    });
+
+    return record;
   });
 
-  // Batch-insert all individual test results
-  await prisma.testResult.createMany({
-    data: data.tests.map((t: any) => ({
-      runId: run.id,
-      testId: t.testId,
-      title: t.title,
-      fullTitle: t.fullTitle,
-      filePath: t.filePath,
-      status: t.status,
-      retryCount: t.retryCount,
-      durationMs: t.durationMs,
-      workerIndex: t.workerIndex,
-      errorMessage: t.errorMessage,
-    })),
-    skipDuplicates: true,
-  });
-
-  return NextResponse.json({ success: true, runId: run.runId });
+  return NextResponse.json({ success: true, runId: run.runId }, { status: 201 });
 }
 ```
 
-## テスト永続化のための Prisma スキーマ
+---
 
-```prisma
+## 3. Prismaスキーマとフレイキーランキングクエリ
+
+マージジョブが再実行されても重複行が入らないよう、`@@unique([runId, testId])` の複合ユニーク制約を定義します。
+
+```prisma filename="prisma/schema.prisma"
 model TestRun {
-  id          Int          @id @default(autoincrement())
-  runId       String       @unique
-  branch      String
-  commitSha   String
-  status      String
-  startedAt   DateTime
-  finishedAt  DateTime
-  totalTests  Int          @default(0)
-  passedTests Int          @default(0)
-  failedTests Int          @default(0)
-  flakyTests  Int          @default(0)
-  skippedTests Int         @default(0)
-  results     TestResult[]
-  createdAt   DateTime     @default(now())
+  id           Int          @id @default(autoincrement())
+  runId        String       @unique
+  branch       String
+  commitSha    String
+  status       String
+  startedAt    DateTime
+  finishedAt   DateTime
+  totalTests   Int          @default(0)
+  passedTests  Int          @default(0)
+  failedTests  Int          @default(0)
+  flakyTests   Int          @default(0)
+  skippedTests Int          @default(0)
+  results      TestResult[]
+  createdAt    DateTime     @default(now())
 
-  @@index([branch])
+  @@index([branch, startedAt])
   @@index([commitSha])
 }
 
 model TestResult {
   id           Int     @id @default(autoincrement())
-  run          TestRun @relation(fields: [runId], references: [id])
+  run          TestRun @relation(fields: [runId], references: [id], onDelete: Cascade)
   runId        Int
   testId       String
   title        String
@@ -282,107 +371,163 @@ model TestResult {
   workerIndex  Int
   errorMessage String?
 
+  @@unique([runId, testId])
   @@index([testId])
   @@index([status])
   @@index([filePath])
 }
 ```
 
-## 不安定性ダッシュボードクエリ
+直近30日間のフレイキーテスト上位10件をNext.js Server Componentから取得します。
 
-結果が永続化されると、単一のクエリでブランチ全体のテストごとの不安定性率を計算できます。
+```typescript filename="lib/queries/flaky.ts"
+import { prisma } from '@/lib/prisma';
 
-```typescript
-// Top 10 flaky tests in the last 30 days
-const flakyLeaderboard = await prisma.testResult.groupBy({
-  by: ['testId', 'fullTitle', 'filePath'],
-  where: {
-    run: { startedAt: { gte: new Date(Date.now() - 30 * 86400_000) } },
-  },
-  _count: { testId: true },
-  _sum: { retryCount: true },
-  having: { retryCount: { _sum: { gt: 0 } } },
-  orderBy: { _sum: { retryCount: 'desc' } },
-  take: 10,
-});
+export async function getFlakyLeaderboard(days = 30) {
+  const since = new Date(Date.now() - days * 86_400_000);
+
+  return prisma.testResult.groupBy({
+    by: ['testId', 'fullTitle', 'filePath'],
+    where: {
+      status: 'flaky',
+      run: { startedAt: { gte: since } },
+    },
+    _count: { testId: true },
+    _sum: { retryCount: true },
+    orderBy: { _count: { testId: 'desc' } },
+    take: 10,
+  });
+}
 ```
-
-## CI シャーディングのサポート
-
-Playwright CI シャーディングは、テストスイートを複数のランナーに分割して高速化します。各シャードは独立して実行され、その結果を同じエンドポイントに投稿します。API ルートは `CI_RUN_ID` を介して設定された `runId` をキーとする `upsert` を使用するため、すべてのシャードは単一の統合された実行レコードにマージされます。
-
-```yaml
-# .github/workflows/e2e.yml
-strategy:
-  matrix:
-    shardIndex: [1, 2, 3, 4]
-    shardTotal: [4]
-env:
-  CI_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
-  DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
-  REPORTER_SECRET: ${{ secrets.REPORTER_SECRET }}
-```
-
-4 つのシャードのそれぞれが `CI_RUN_ID` を投稿し、`upsert` のインクリメントロジックを介して集計カウントがデータベースに正しく蓄積されます。
 
 ---
 
+## 4. `--shard` と `--merge-reports` によるCIシャード統合
 
-## 知識を確認する（インタラクティブクイズ）
+4並列のシャードから個別にAPIへ `POST` する設計は、失敗シャードを再実行した際にカウントが二重加算されがちです。Playwright標準の **`blob` レポーター＋`merge-reports`** を使えば、各シャードが軽量な `blob-report/*.zip` を出力し、後段の単一ジョブが全結果を統合したうえでカスタムレポーターを**1回だけ**実行できます。
 
-<Quiz questions={
-  [
-    {
-      "question": "あるチームは、Playwright E2E スイートで断続的なテスト失敗に悩んでおり、リグレッションの特定が困難になっています。彼らは現在、標準の Playwright HTML レポートに依存しています。カスタム Playwright reporter によって有効になる以下の機能のうち、この問題に対処するのに最も効果的なものはどれですか？",
-      "options": [
-        "すべての CI 実行に対して、単一の統合された HTML レポートを生成する。",
-        "外部のバグ追跡システムと統合し、失敗したテストのチケットを自動的に作成する。",
-        "複数の実行にわたって頻繁に失敗するテストを追跡し、優先順位を付けるための「不安定性リーダーボード」（flakiness leaderboard）を実装する。",
-        "個々の開発者コンソールにテスト結果をリアルタイムでストリーミングする。"
-      ],
-      "correctAnswer": 2,
-      "explanation": "根本的な問題は断続的な失敗（flakiness）です。「不安定性リーダーボード」は、リトライ時のみ合格したり、実行間で一貫性なく失敗したりするテストを特定し追跡することで、この問題に直接対処します。これにより、チームは最も不安定なテストの修正を優先できます。バグ追跡システムとの統合などの他のオプションも有用ですが、説明されている主要な課題である、過去の実行におけるテストの*不安定な*性質を直接特定するのには役立ちません。"
-    },
-    {
-      "question": "大規模なエンジニアリングチームは、複数のマイクロサービスにわたる E2E テストに Playwright を使用しており、テストは複数の CI ランナーで並行して実行されています（シャーディング）。彼らはテストの健全性を監視するためのカスタムダッシュボードを構築したいと考えています。バックエンド API に送信する前に、シャーディングされたテスト実行全体の最終的な集計ステータス（合計テスト数、合格数、失敗数、不安定なテスト数を含む）をキャプチャするのに最も適した Playwright Reporter ライフサイクルフックはどれですか？",
-      "options": [
-        "`onTestEnd(test, result)`",
-        "`onBegin(config, suite)`",
-        "`onEnd(result)`",
-        "`onTestBegin(test, result)`"
-      ],
-      "correctAnswer": 2,
-      "explanation": "`onEnd(result)` フックは、*テスト実行全体*が終了したときに一度だけ呼び出されます。これは、個々のテスト結果（`onTestEnd` を介して収集される）をすべて集計し、シャーディングされたインスタンスを含む完全な実行の最終的な要約統計（合計、合格、失敗、不安定なテスト）をコンパイルし、包括的なペイロードをダッシュボード API にポストするのに理想的な場所です。`onTestEnd` は個々のテスト結果用、`onBegin` は実行開始用、`onTestBegin` は個々のテスト開始用であり、これらはいずれも最終的な集計された実行ステータスを提供しません。"
-    }
-  ]
-} />
+```yaml filename=".github/workflows/e2e-dashboard.yml"
+name: Playwright E2E + Dashboard Telemetry
 
+on: [push, pull_request]
+
+jobs:
+  playwright-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test --shard=${{ matrix.shard }}/4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blob-report-${{ matrix.shard }}
+          path: blob-report
+          retention-days: 1
+
+  merge-and-report:
+    if: always()
+    needs: [playwright-tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          path: all-blob-reports
+          pattern: blob-report-*
+          merge-multiple: true
+      - name: Merge Shards and Stream to Next.js Dashboard
+        env:
+          CI_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
+          REPORTER_SECRET: ${{ secrets.REPORTER_SECRET }}
+        run: npx playwright merge-reports --reporter=html --reporter=./reporters/dashboard-reporter.ts ./all-blob-reports
+```
+
+---
+
+## 知識を確認する
+
+<Quiz questions={[
+  {
+    "question": "Playwrightでリトライを有効にしているとき、`onTestEnd(test, result)` の結果をそのまま配列へ `push` すると集計が不正確になる理由は何ですか？",
+    "options": [
+      "Playwrightは成功したテストに対して `onTestEnd` を呼び出さないため。",
+      "`onTestEnd` は同一 `test.id` の各リトライ試行ごとに呼ばれるため、`test.id` で重複排除しないとリトライされたテストが二重計上されるから。",
+      "`onTestEnd` はシャード1でのみ実行されるため。",
+      "`retries` が1以上になると `test.outcome()` が常に空になるため。"
+    ],
+    "correctAnswer": 1,
+    "explanation": "Playwrightは試行ごとに `onTestEnd` を呼び出します。`test.id` をキーとした `Map<string, TestPayload>` に格納し `test.outcome()` を参照することで、各テストを正しい最終ステータス（`flaky`・`passed`・`failed`）で1回だけ計上できます。"
+  },
+  {
+    "question": "CIシャードで `blob` レポーターを出力し、後段ジョブで `npx playwright merge-reports --reporter=./reporters/dashboard-reporter.ts` を実行する最大の利点は何ですか？",
+    "options": [
+      "CIランナーへのChromiumインストールが不要になる。",
+      "全シャードの結果を1つの完全な実行データへ統合してからカスタムレポーターを1回だけ送信でき、ジョブ再実行時の冪等性も保てる。",
+      "不安定なCSSセレクタをテストファイル内で自動修正してくれる。",
+      "TypeScriptレポーターをRustバイナリへコンパイルできる。"
+    ],
+    "correctAnswer": 1,
+    "explanation": "シャードごとに `blob` レポートを保存して後段で `merge-reports` することで、途中欠損や個別シャード再実行によるカウント二重加算を防止できます。"
+  },
+  {
+    "question": "Next.js APIへ最終的な集計結果をHTTP POST送信するのに最も適した `Reporter` ライフサイクルフックはどれですか？",
+    "options": [
+      "`onBegin(config, suite)`",
+      "`onTestBegin(test, result)`",
+      "`onEnd(result)`（Promiseを返すことでPlaywrightが送信完了まで待機してから終了する）",
+      "`onStdOut(chunk)`"
+    ],
+    "correctAnswer": 2,
+    "explanation": "`onEnd(result)` は全テスト完了後に1回だけ呼ばれ、返却したPromiseの解決をPlaywrightが待機するため、プロセス終了前に確実にテレメトリを送信できます。"
+  }
+]} />
+
+---
 
 ## よくある質問
 
-<FAQ>
-  <Question>カスタム Playwright ダッシュボードの実行にはどのくらいの費用がかかりますか？</Question>
-  <Answer>カスタムダッシュボードの実行費用はごくわずかです。レシーバーを Vercel にデプロイし、テレメトリを Supabase またはサーバーレス Neon PostgreSQL に保存する場合、中小規模のエンジニアリングチームにとって運用コストは実質的にゼロです。</Answer>
-
-  <Question>スクリーンショットやトレース zip ファイルなどの添付ファイルを Next.js に送信できますか？</Question>
-  <Answer>はい。大きなバイナリファイルを JSON ペイロード内に送信する代わりに、テスト実行中に署名付き URL を使用して Cloudflare R2 または Amazon S3 にアーティファクトを直接アップロードし、署名付きアーティファクト URL のみをレポーターペイロードに含めます。これにより、JSON ペイロードが小さく保たれ、タイムアウトの問題が回避されます。</Answer>
-
-  <Question>カスタムレポーターは Playwright テスト実行を遅くしますか？</Question>
-  <Answer>いいえ。Playwright はテストライフサイクルフックを非同期で実行します。インメモリデータ集計はバックグラウンドで行われ、すべてのテストが完了した後、onEnd フックでネットワークペイロードがディスパッチされます。唯一のオーバーヘッドは最終的な HTTP POST であり、通常は 500ms 未満です。</Answer>
-
-  <Question>このカスタムレポーターは Playwright CI シャーディングと互換性がありますか？</Question>
-  <Answer>はい。すべてのランナーシャードに共有の CI_RUN_ID 環境変数を渡します。各ワーカーシャードは、同じ実行 ID でバッチを Next.js API に投稿し、データベースの upsert ロジックはそれらを正しい集計カウントを持つ統合されたテスト実行ビューに集約します。</Answer>
-
-  <Question>Slack または PagerDuty で新しいテストの失敗をアラートするにはどうすればよいですか？</Question>
-  <Answer>API ルートの onEnd ハンドラーで、結果を永続化した後、`data.failedTests > 0` と `data.branch === 'main'` を確認します。もしそうであれば、Slack ウェブフックまたは PagerDuty Events API v2 に追加のフェッチ呼び出しを行います。これにより、別の CI ステップなしでリアルタイムアラートが提供されます。</Answer>
-</FAQ>
+<FAQ
+  questions={[
+    {
+      question: "スクリーンショットやPlaywrightトレースのzipファイルはどう保存すべきですか？",
+      answer: "バイナリをNext.js宛のJSONペイロードへ埋め込まず、CIから署名付きURLでS3やCloudflare R2へ直接アップロード（またはGitHub Actionsアーティファクトへリンク）し、PostgreSQLにはURLやオブジェクトキーのみを保存してください。"
+    },
+    {
+      question: "カスタムレポーターはPlaywrightのテスト実行速度を低下させますか？",
+      answer: "低下させません。各試行の記録はインメモリの `Map` 操作のみで数マイクロ秒しかかからず、HTTP POSTも全ワーカー終了後の `onEnd` で1回だけ行われるため、オーバーヘッドは通常500ms未満です。"
+    },
+    {
+      question: "x-reporter-secretの検証にcrypto.timingSafeEqualを使う理由は何ですか？",
+      answer: "通常の文字列比較（`!==`）は最初の不一致バイトで即終了するためタイミング情報の漏洩リスクがあります。`timingSafeEqual` による定数時間比較と、未設定時に必ず `401` を返す設計により認証バイパスを防げます。"
+    },
+    {
+      question: "mainブランチでの新規失敗をSlackやPagerDutyへ通知するには？",
+      answer: "`app/api/reports/route.ts` でPrismaトランザクション完了後に `data.branch === 'main'` かつ `data.failedTests` が0より大きいか判定し、失敗テスト名とダッシュボードURLを添えてSlack WebhookやPagerDuty Events API v2へ通知します。"
+    }
+  ]}
+/>
 
 ---
 
 ## こちらもおすすめ
 
-- [2026年における自動ビジュアルリグレッションテストサービス](/ja/blog/automated-visual-regression-testing-services)
-- [実際のブラウザでVueコンポーネントをテストする：アーキテクチャ、リアクティビティ、QUnit](/ja/blog/testing-vue-components-in-the-browser)
-- [KatalonStudio入門+BootstrapDatepickerの自動化](/ja/blog/basic-katalon-studio)
-- [最新CSSアニメーション：高性能GPUトランジション](/ja/blog/modern-css-animations-gpu-performance)
-
+- [PlaywrightによるE2Eテスト習得2026年版](/ja/blog/playwright-e2e)
+- [Playwright大規模ビジュアルリグレッションテスト: Dockerベースライン、Pixelmatch、不安定なCIからの保護](/ja/blog/playwright-visual-regression-testing-turborepo)
+- [PlaywrightとCypressのパフォーマンスとメモリ比較（2026）: CI速度とワーカーRAM](/ja/blog/playwright-vs-cypress-performance-benchmark)
+- [Vitestモノレポ単体テストとパフォーマンス最適化 (2026)](/ja/blog/vitest-monorepo-unit-testing-performance)

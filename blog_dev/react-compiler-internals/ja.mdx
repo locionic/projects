@@ -1,198 +1,274 @@
 ---
-title: "Reactコンパイラの仕組み：React Forgetを徹底解説"
+title: "Reactコンパイラの内部構造：HIR・SSA・きめ細かい自動メモ化の仕組み"
 date: '2026-10-30'
+lastUpdated: '2026-12-18'
 draft: false
-summary: "ReactForgetとReactコンパイラの内部動作をAST変換、データフロー解析、そしてuseMemoを削除できる理由を理解することで詳細に解説します。"
-image: "/static/images/react_compiler_internals_1786471417067.jpg"
-tags: ["react", "javascript", "compiler", "performance"]
+category: Tech
+proficiencyLevel: "Advanced"
+programmingLanguage: "TypeScript"
+summary: "babel-plugin-react-compilerの内部を詳解：JSXをHIRとSSA形式へ変換し、Rules of Reactに基づくミューテーション・エイリアス解析を経て _c(N) キャッシュスロットを生成する仕組み。"
+tags: ["react", "compiler", "performance", "typescript"]
 images: ['/static/images/react-compiler-internals.webp']
 ---
 
-## 手動メモ化の終わり
+長年にわたり、大規模なReact開発では厄介な二者択一を強いられてきました。親の再レンダリングに伴うオブジェクトやコールバックの再生成による無駄な描画を受け入れるか、コードベース全体を `useMemo`・`useCallback`・`React.memo` で覆い依存配列の書き漏れに怯え続けるかです。
 
-長年、React開発者は共通の悩みを抱えてきました。それは手動メモ化です。中規模から大規模のReactアプリケーションに携わった経験がある方なら、`useMemo`、`useCallback`、`React.memo`には嫌というほど馴染みがあるでしょう。これらはReactのレンダリングモデルにおける必要悪であり、フレームワークが高価な操作を再計算したり、あらゆる状態変更でDOMを過剰にレンダリングしたりするのを防ぐために、値、関数、コンポーネントをラップするために使うツールです。
+**React Compiler**（`babel-plugin-react-compiler`、Next.jsでは `reactCompiler: true` で有効化）はこの作業をビルド時へ移行します。単純なAST書き換えやランタイムProxyではなく、本格的な最適化コンパイラとしてコンポーネントを制御フローグラフへ落とし込み、ミューテーションとエイリアスを解析したうえで `useMemoCache` による細粒度キャッシュスロットを出力します。
 
-その結果、多くの人が「メモ化地獄」と呼ぶ状況に陥ります。
-
-```jsx
-// The old way: Manual dependency arrays and cognitive overhead
-function DataDashboard({ user, metrics }) {
-  const processedMetrics = useMemo(() => {
-    return heavyDataProcessing(metrics);
-  }, [metrics]);
-
-  const handleExport = useCallback(() => {
-    exportToCsv(processedMetrics, user.id);
-  }, [processedMetrics, user.id]);
-
-  return <DashboardChart data={processedMetrics} onExport={handleExport} />;
-}
-```
-
-React Compiler（当初のコードネームは*React Forget*）は、「**Reactをデフォルトで高速にする**」という単一の野心的な目標を掲げて開発されました。メモ化の負担を開発者からビルドツールに移すことで、React Compilerは参照等価性のパフォーマンス上の利点を失うことなく、プレーンなJavaScriptを書くことを可能にします。
-
-この魔法がどのように機能するのか、内部を見てみましょう。
+本記事ではそのコンパイルパイプラインの仕組みと、コンパイラでは解決**できない**領域を明確に解説します。
 
 <AudioPlayer src="/static/audio/react-compiler-internals-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
-## すべてはAST（抽象構文木）にかかっている
+## コンパイルパイプライン：ASTからHIR・SSA・`_c(N)` まで
 
-React Compilerはランタイムライブラリではありません。ブラウザに到達する前にReactコンポーネントを分析する、ビルド時のBabelプラグイン（そして、ますますRustベースのツールチェーン）です。
+React Compilerは「Babel ASTを走査して式を `useMemo` で包むツール」と誤解されがちですが、早期 `return`・条件分岐・変数の再代入・JSX生成前のローカルな配列操作を含む実際のJavaScriptでは単純なAST変換では破綻します。
 
-このプロセスの最初のステップは、JSXとJavaScriptを**抽象構文木（AST）**にパースすることです。ASTは、コードの階層的なツリー表現です。コンパイラは`const x = 5;`を見る代わりに、`Identifier`（「x」）と`NumericLiteral`（5）を含む`VariableDeclaration`を見ます。
+`babel-plugin-react-compiler` は各コンポーネントやカスタムHookを次の中間表現（IR）パイプラインで処理します。
 
-コンパイラがこのツリーを持つと、**静的データフロー解析**を実行できます。
+```mermaid
+flowchart TD
+    Source["JSX / TypeScriptコンポーネント"] --> Parse["1. Babel ASTパース"]
+    Parse --> HIR["2. HIRへ変換<br/>(基本ブロックの制御フローグラフ)"]
+    HIR --> SSA["3. SSA形式へ変換<br/>(代入ごとに一意の変数バージョン)"]
+    SSA --> Analysis["4. 型・エイリアス・ミューテーション解析<br/>(Rules of React検証)"]
+    Analysis --> Decision{"Rules of Reactを<br/>満たすか?"}
+    Decision -->|"違反を検出"| Bailout["安全にベイルアウト<br/>(元コードを無変更で出力)"]
+    Decision -->|"純粋かつ有効"| Scopes["5. Reactive Scope推論<br/>(依存関係とライフタイムをグループ化)"]
+    Scopes --> Codegen["6. useMemoCacheコード生成<br/>(const $ = _c(N) スロットガード)"]
+```
 
-### データフロー解析と型推論
+### 1. ASTからHIR（高水準中間表現）への変換
 
-標準的なミニファイアやバンドラーとは異なり、React Compilerはコードの*意図*を理解する必要があります。どの変数が状態に依存しているか、どの変数がミューテーションされるか、どの値が子コンポーネントにプロップとして渡されるかを知る必要があります。
+まずBabel ASTを **HIR（High-Level Intermediate Representation）** へ落とし込みます。`if`/`else`、ループ、`try`/`catch`、短絡評価、早期 `return` を明示的な制御フローグラフ（CFG）として表現することで、手動の `useMemo` ではRules of Hooks違反となる「早期 `return` の後にある値のメモ化」まで安全に扱えます。
 
-コンパイラはASTを走査し、データ依存関係をマッピングします。次のような質問をします。
-1. この変数はReactのプロップから派生していますか？
-2. このオブジェクトはレンダリング関数内で後でミューテーションされますか？
-3. この関数は外部APIまたはReact Hookを呼び出しますか？
+### 2. SSA（静的単一代入）形式への変換
 
-コンパイラが値が決定論的である（入力のみに依存し、グローバルな状態のミューテーションに依存しない）と判断した場合、それをメモ化の候補としてマークします。
+続いてHIRを **SSA（Static Single Assignment）** 形式へ変換し、すべての変数代入に一意なバージョン（`x_1`、`x_2`...）を割り当て、分岐の合流点を `Phi` ノードで結びます。これにより `let` の再代入があっても各値のデータ依存を正確に追跡できます。
 
-## 変換：コードは内部でどのように変化するか
+### 3. エイリアス・ミューテーション・エフェクト解析
 
-React Compilerが実際にコードをどのように変換するかを見てみましょう。
+JavaScriptではレンダリング中に新しく作ったローカル配列へ要素を詰める処理（例：`const items = []; items.push(a);`）自体はJSXやHookに渡して「凍結」される前であれば正当です。
 
-この標準的な、メモ化されていないReactコンポーネントを見てください。
+コンパイラは値の生存期間とエイリアスを解析し、以下を厳密に区別します。
+- **安全なローカルミューテーション:** 新規生成した配列・オブジェクトを返却前に組み立てる処理。
+- **不正なレンダー中ミューテーション:** props・state・Context、または既にJSXやHookへ渡されたオブジェクトを直接書き換える処理。
+
+### 4. Reactive Scope推論と `useMemoCache` コード生成
+
+最後に、依存関係とミューテーション範囲を共有する計算群を **Reactive Scope** としてまとめ、`react/compiler-runtime` から `c as _c` としてインポートされる `useMemoCache` を使ったキャッシュガード付きコードを生成します。
+
+---
+
+## 変換前と変換後：`_c(N)` スロットメモ化の中身
+
+手動メモ化を一切書かないTypeScriptコンポーネントを例に見ます。
+
+```tsx
+interface User {
+  id: string;
+  preferences: { themeColor: string };
+  history: number[];
+}
+
+export function UserProfile({
+  user,
+  onSelect,
+}: {
+  user: User;
+  onSelect: (id: string) => void;
+}) {
+  if (!user) {
+    return null;
+  }
+
+  const theme = { color: user.preferences.themeColor };
+  const summary = computeHistorySummary(user.history);
+  const handleSelect = () => onSelect(user.id);
+
+  return (
+    <section style={theme}>
+      <HistoryGraph summary={summary} onSelect={handleSelect} />
+    </section>
+  );
+}
+```
+
+`babel-plugin-react-compiler` が生成するコードの概念図は次の通りです。
 
 ```javascript
-function UserProfile({ user }) {
-    // 1. Object allocation
-    const userTheme = { color: user.preferences.themeColor };
-    
-    // 2. Heavy computation
-    const formattedData = processUserHistory(user.history);
-    
-    // 3. JSX allocation
-    return (
-        <div style={userTheme}>
-            <HistoryGraph data={formattedData} />
-        </div>
+import { c as _c } from "react/compiler-runtime";
+
+export function UserProfile(t0) {
+  const $ = _c(10);
+  const { user, onSelect } = t0;
+
+  if (!user) {
+    return null;
+  }
+
+  let t1;
+  if ($[0] !== user.preferences.themeColor) {
+    t1 = { color: user.preferences.themeColor };
+    $[0] = user.preferences.themeColor;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  const theme = t1;
+
+  let t2;
+  if ($[2] !== user.history) {
+    t2 = computeHistorySummary(user.history);
+    $[2] = user.history;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  const summary = t2;
+
+  let t3;
+  if ($[4] !== onSelect || $[5] !== user.id) {
+    t3 = () => onSelect(user.id);
+    $[4] = onSelect;
+    $[5] = user.id;
+    $[6] = t3;
+  } else {
+    t3 = $[6];
+  }
+  const handleSelect = t3;
+
+  let t4;
+  if ($[7] !== theme || $[8] !== summary || $[9] !== handleSelect) {
+    t4 = (
+      <section style={theme}>
+        <HistoryGraph summary={summary} onSelect={handleSelect} />
+      </section>
     );
+    $[7] = theme;
+    $[8] = summary;
+    $[9] = handleSelect;
+  } else {
+    t4 = $[9];
+  }
+
+  return t4;
 }
 ```
 
-コンパイラがない場合、`UserProfile`がレンダリングされるたびに（`user`が変更されていなくても）、Reactは新しい`userTheme`オブジェクトをメモリに割り当てます。これは新しいオブジェクト参照であるため、子コンポーネントに渡すと、その子は再レンダリングされます。
+*(補足：実際の出力ではキャッシュ済みJSX本体も依存スロットとは独立した専用スロットへ格納され、未初期化スロットには `Symbol.for("react.memo_cache_sentinel")` が入ることで `undefined` 値とも正確に区別されます。)*
 
-React CompilerがASTを変換した後の出力の近似値は次のとおりです。
+### なぜ `_c(N)` は手動 `useMemo` より優れているのか
 
-```javascript
-import { c as _useMemoCache } from "react/compiler-runtime";
+1. **条件分岐・早期 `return` 後でもメモ化可能:** `const $ = _c(N)` は関数先頭で無条件に呼ばれ、各スロットの比較ガードは `if (!user) return null;` の後でも安全に実行されます。
+2. **サブプロパティ単位の依存追跡:** `user` 全体ではなく `user.preferences.themeColor` や `user.id` を個別に比較するため、無関係なフィールド更新による再計算を抑えます。
+3. **JSX要素そのもののキャッシュ:** 返却する `<section>` や `<HistoryGraph>` 自体が同一参照のまま再利用されるため、`React.memo` で子コンポーネントを囲まなくてもサブツリーの再照合をスキップできます。
 
-function UserProfile({ user }) {
-    // Allocate a cache array for this component
-    const $ = _useMemoCache(4);
-    
-    // Cache the userTheme object
-    let userTheme;
-    if ($[0] !== user.preferences.themeColor) {
-        userTheme = { color: user.preferences.themeColor };
-        $[0] = user.preferences.themeColor;
-        $[1] = userTheme;
-    } else {
-        userTheme = $[1];
-    }
-    
-    // Cache the formatted data
-    let formattedData;
-    if ($[2] !== user.history) {
-        formattedData = processUserHistory(user.history);
-        $[2] = user.history;
-        $[3] = formattedData;
-    } else {
-        formattedData = $[3];
-    }
-    
-    // Return the JSX (which can also be cached!)
-    return (
-        <div style={userTheme}>
-            <HistoryGraph data={formattedData} />
-        </div>
-    );
+---
+
+## Rules of React：不変性・純粋性・安全なベイルアウト
+
+コンパイラの最適化は **Rules of React** を前提に成立します。
+- **レンダリングは純粋であること:** 同じprops・state・Contextから副作用なく同じJSXを返す。
+- **propsとstateは不変であること:** 渡されたオブジェクトや配列を直接書き換えない。
+- **レンダー中にrefを読み書きしないこと:** `ref.current` の操作はイベントハンドラやEffect内で行う。
+
+```tsx
+// ルール違反: レンダリング中にpropsオブジェクトを直接書き換えている
+function BadComponent({ data }: { data: { name: string; lastViewed?: number } }) {
+  data.lastViewed = Date.now();
+  return <div>{data.name}</div>;
 }
 ```
 
-### 変換の内訳
+静的解析で違反を検出すると、`babel-plugin-react-compiler` はそのコンポーネントの最適化を安全に **ベイルアウト** し、元コードをそのまま出力します。一方で、*別モジュールや外部の旧式ライブラリ* がオブジェクトをインプレースで書き換えるケースは静的解析では見抜けません。コンパイラは不変性を前提に `$[i]` の参照一致を判定するため、更新を見逃して古いUI（stale UI）が残る原因になります。該当箇所を不変更新に改めるか、一時的な回避策として `'use no memo'` ディレクティブを使用します。
 
-1. **`_useMemoCache(n)`**: コンパイラは、値をキャッシュするための`n`スロットの配列を割り当てる特別な内部フックを挿入します。これは、複数の`useMemo`フックを呼び出すよりも信じられないほど高速でメモリ効率が良いです。
-2. **きめ細かな依存関係追跡**: コンパイラが`$[0] !== user.preferences.themeColor`をどのようにチェックしているかに注目してください。`user`オブジェクト全体を監視するだけでなく、変数が依存する正確なネストされたプロパティを追跡します！
-3. **暗黙的なオブジェクトキャッシュ**: `userTheme`オブジェクトはキャッシュされるようになりました。`themeColor`が変更されない限り、その参照同一性はレンダリング間でまったく同じままです。
+エディタとCIには `eslint-plugin-react-hooks`（最新系ではReact Compiler診断ルールを統合）を導入し、マージ前に違反を検出しましょう。
 
-## Reactのルールはさらに厳しくなった
+---
 
-コンパイラは静的解析に依存しているため、慣用的でルールに準拠したReactを書いていることを前提としています。Reactのルールを破ると、コンパイラはコードを安全に最適化できません。
+## React Compilerが解決しないパフォーマンス課題
 
-具体的には、コンパイラは**レンダリング関数が純粋であること**を期待しています。
+自動メモ化は不要な再レンダリングやオブジェクト生成を削減しますが、フロントエンド性能の万能薬ではありません。以下の4つは引き続きアーキテクチャ設計で解決する必要があります。
 
-レンダリング中にオブジェクトをミューテーションした場合：
+| ボトルネック | コンパイラで解決できない理由 | 本質的な対策 |
+| :--- | :--- | :--- |
+| **巨大なDOMリスト（1,000行以上）** | 再レンダリングは減っても初期DOM生成・レイアウト・ペイント負荷は減らない | リスト仮想化（`@tanstack/react-virtual`）やページネーション |
+| **通信・RSCウォーターフォール** | ビルド時メモ化は直列 `await` の待ち時間を並列化できない | `Promise.all`・Server Componentストリーミング・`<Suspense>` |
+| **粒度の粗いグローバル状態** | 1キー入力ごとに巨大オブジェクト参照が変われば全リーダーのキャッシュが無効化される | Context分割、状態のローカル化、Zustand/Jotaiの原子セレクタ |
+| **入力変化に伴う重い同期計算** | 入力そのものが変わった場合、計算自体はメインスレッドで同期実行される | `useTransition`・`useDeferredValue`・Web Workers |
 
-```javascript
-function BadComponent({ data }) {
-    // 🚨 Mutating variables during render!
-    data.lastViewed = Date.now(); 
-    return <div>{data.name}</div>;
-}
-```
+---
 
-コンパイラはこのミューテーションを検出します。現在、React Compilerが安全に回避できないReactのルール違反を検出した場合、その特定のコンポーネントの最適化を**中止**し、メモ化されていない状態のままにします。アプリが壊れることはありませんが、パフォーマンス上の利点は失われます。
+## コンパイラ vs Signals：Reactがビルド時最適化を選んだ理由
 
-コードベースがコンパイラに対応していることを確認するには、`eslint-plugin-react-hooks`と新しい`eslint-plugin-react-compiler`を厳密に適用する必要があります。
+Solid・Vue・Preactなどはランタイムの **Signals** によってコンポーネント関数を再実行せず細粒度更新を行います。対してReactは「**UIは不変状態の純粋関数である**」というメンタルモデルを維持するためにコンパイラを選びました。`.value` ラッパーやリアクティブProxyを書かずに標準のTypeScriptとJSXを書けるまま、ビルド時にきめ細かい更新境界を自動導出できます。
 
-## なぜSignalsを使わないのか？
+---
 
-現代のフロントエンドエコシステムでよくある質問は、「Vue、Solid、PreactがSignalsを使ってきめ細かなリアクティビティを実現しているのに、なぜReactは何年もかけてコンパイラを構築したのか？」というものです。
+## 知識を確認する
 
-その答えは、Reactの核となる哲学にあります。それは「**UIは状態の関数である**」というものです。
+<Quiz questions={[
+  {
+    "question": "`babel-plugin-react-compiler` が単純なASTレベルの `useMemo` 挿入ではなく、HIRとSSA形式へ変換して解析する理由は何ですか？",
+    "options": [
+      "SSAなしではBabelがTypeScriptのinterfaceをパースできないため。",
+      "HIRで早期returnや分岐を含む制御フローを明示し、SSAで各変数代入に一意のバージョンを与えることで、正確な依存関係・エイリアス・ミューテーション解析が可能になるから。",
+      "SSAがJavaScriptコンポーネントをWebAssemblyへ変換するため。",
+      "HIRがRules of Reactを無効化し、propsの直接変更を許容するため。"
+    ],
+    "correctAnswer": 1,
+    "explanation": "制御フローグラフ（HIR）と静的単一代入（SSA）を用いることで、コンパイラは値のデータ来歴、凍結前の安全なローカル変更、条件分岐や早期return後のメモ化まで厳密に解析できます。"
+  },
+  {
+    "question": "React Compilerでコンパイルされたコンポーネントが `config` propを受け取っています。外部の旧式スクリプトが新しいオブジェクトを作らず `config.theme = 'dark'` と直接書き換えた場合、何が起きますか？",
+    "options": [
+      "コンパイラが自動的に `config` を `Proxy` で包み、インプレース変更を検知する。",
+      "コンパイラはpropsの不変性を前提に `_c(N)` スロットで参照比較を行うため、同一参照とみなしてUI更新をスキップし古い表示が残る。",
+      "すべての外部ライブラリに対してビルド時に構文エラーが発生する。",
+      "コンパイラがブラウザのページ全体を再読み込みする。"
+    ],
+    "correctAnswer": 1,
+    "explanation": "React CompilerはReactの不変性ルールに依存しています。外部からのインプレース変更はオブジェクト参照を変えないため、`$[i] !== config` がfalseになりstale UIを引き起こします。"
+  },
+  {
+    "question": "`reactCompiler: true` を有効化しただけでは解決しないパフォーマンス課題はどれですか？",
+    "options": [
+      "親の無関係な再レンダリング時に子へ渡すインライン `onClick` コールバックが再生成される問題。",
+      "毎レンダリングでインラインスタイルオブジェクトが新規割り当てされる問題。",
+      "仮想化されていない5,000行のテーブルをブラウザDOMへ同時にマウント・レイアウトするコスト。",
+      "入力が変わっていない純粋な派生計算が毎回再実行される問題。"
+    ],
+    "correctAnswer": 2,
+    "explanation": "React Compilerは不要な再レンダリングやオブジェクト生成を抑えますが、DOMノード数そのものや通信ウォーターフォールは削減できないため、大規模リストでは引き続き仮想化（`@tanstack/react-virtual`）が必要です。"
+  }
+]} />
 
-Signalsはまったく異なるメンタルモデルを導入します。値は特別なオブザーバブルオブジェクト（例：`signal.value`）でラップする必要があります。シグナルが更新されると、コンポーネント関数を再実行することなく、DOMを外科的に更新します。
+---
 
-Reactチームは、「関数を再実行する」モデルの方が推論しやすいと考えています。それは標準的なJavaScriptのように感じられます。コンパイラを構築することで、Reactはきめ細かなリアクティビティ（Signalsのような）のパフォーマンス特性を提供しながら、プレーンでイミュータブルなJavaScript変数を書くことを可能にします。両方の良いとこ取りができるのです。
+## よくある質問
 
-
-## 知識を確認する（インタラクティブクイズ）
-
-<Quiz questions={
-  [
+<FAQ
+  questions={[
     {
-      "question": "あるチームが、大規模でパフォーマンスが重要なReactアプリケーションをReact Compilerを使用するように移行しています。彼らは、親コンポーネントがレンダリングされるたびにオブジェクトのpropが再作成されるため、頻繁に再レンダリングされるコンポーネントに遭遇しました。その内容はシャローに等しいにもかかわらずです。React Compilerを導入する前は、子コンポーネントで`React.memo`を、propには`useMemo`を使用していました。React Compilerを有効にした後、彼らはすべての手動メモ化を削除しました。この特定のコンポーネントの再レンダリング動作に関して、最も可能性の高い結果は何ですか？",
-      "options": [
-        "React Compilerは関数のみを最適化し、オブジェクトリテラルは最適化しないため、コンポーネントは不必要に再レンダリングされ続けるでしょう。",
-        "React Compilerは、オブジェクトリテラルの依存関係が変更されていない場合、自動的にメモ化するため、コンポーネントの再レンダリング頻度は減少するでしょう。",
-        "React Compilerは主に`useCallback`の置き換えに焦点を当てており、オブジェクトの`useMemo`には焦点を当てていないため、コンポーネントの再レンダリング動作は変わらないでしょう。",
-        "コンパイラのランタイムチェックによって導入されるオーバーヘッドのため、コンポーネントはより頻繁に再レンダリングされるでしょう。"
-      ],
-      "correctAnswer": 1,
-      "explanation": "React Compilerの核となる目標は、手動メモ化を排除することです。これは静的データフロー分析を実行し、決定論的であり、その入力のみに依存する値（例の`userTheme`のようなオブジェクトリテラルを含む）を特定します。オブジェクトリテラルの入力（例：`user.preferences.themeColor`）が変更されていない場合、コンパイラはオブジェクトを自動的にメモ化し、不必要な再作成を防ぎ、それを受け取る子コンポーネントの再レンダリングを減らします。これは、本稿で解説した「オブジェクトアロケーション」の問題に直接対処します。"
+      question: "Next.jsやViteプロジェクトでReact Compilerを有効にする方法は？",
+      answer: "`babel-plugin-react-compiler` をインストールします。Next.js 16以降では `next.config.ts` のトップレベルで `reactCompiler: true` を設定します（Next.js 15では `experimental: { reactCompiler: true }`）。ViteやカスタムBabel環境ではBabelプラグイン配列の先頭に `babel-plugin-react-compiler` を追加します。"
     },
     {
-      "question": "開発者がReactアプリケーションのパフォーマンス問題をデバッグしています。コンポーネント内の複雑な計算が、React Compilerが有効になっているにもかかわらず、予期せず再実行されています。この計算はオブジェクトであるpropに依存しており、このオブジェクトはコンポーネントツリーのより上位にある*別の*コンポーネントのイベントハンドラ内で直接ミューテーションされています。このシナリオでReact Compilerが複雑な計算の再実行を防ぐことに失敗する可能性が高いのはなぜですか？",
-      "options": [
-        "React Compilerはプリミティブ値のみをメモ化し、ミューテーションに関係なく複雑なオブジェクトはメモ化しません。",
-        "コンパイラの静的データフロー分析は、現在のコンポーネントのレンダー関数の外で発生するミューテーションを検出できないため、不正確なメモ化の仮定につながります。",
-        "React Compilerは正確性よりもランタイムパフォーマンスを優先するため、ミューテーションパスが複雑すぎて迅速に分析できない場合、メモ化をスキップする可能性があります。",
-        "コンパイラは純粋な関数のみを最適化するように設計されており、イベントハンドラを持つコンポーネントは不純と見なされるため、メモ化が無効になります。"
-      ],
-      "correctAnswer": 1,
-      "explanation": "React Compilerが「静的データフロー分析」を実行し、「このオブジェクトはレンダー関数の後でミューテーションされますか？」のような質問をすると述べています。同じレンダー関数内のミューテーションを検出できますが、その静的分析機能は分析するスコープに限定されます。オブジェクトのpropが*親*または*兄弟*コンポーネントのイベントハンドラによって直接ミューテーションされる場合、*現在の*コンポーネントを分析しているコンパイラは、この外部ミューテーションが受け取るpropの参照等価性に影響するかどうかを静的に判断できない可能性があります。これにより、コンパイラがpropの参照が安定していると誤って仮定したり、外部の追跡不可能な（その視点から見て）ミューテーションのために決定論を保証できないため、依存する計算をメモ化しなかったりする状況につながります。これは、外部の副作用やコンポーネント境界を越えて参照透過性を破るミューテーションを扱う際の静的分析の限界を浮き彫りにします。"
+      question: "既存コードベースのuseMemoとuseCallbackを直ちに全削除すべきですか？",
+      answer: "いいえ。導入初期は既存のメモ化を残したままReact DevToolsの `Memo` バッジとProfilerで挙動を確認するのが安全です。コンパイラは手動メモ化の意図を尊重するため、改修対象ファイルから段階的に削減していくのが現実的です。"
+    },
+    {
+      question: "`'use no memo'` ディレクティブの役割は何ですか？",
+      answer: "コンポーネントやHookの関数本体先頭に `'use no memo'` と記述すると、`babel-plugin-react-compiler` はその関数の最適化をスキップします。インプレース変更を行う外部ライブラリとの連携時に一時的な回避策として使用します。"
     }
-  ]
-} />
+  ]}
+/>
 
-
-## アーキテクチャの要点と設計指針
-React Compilerは、2018年のHooks導入以来、React開発者体験における最も重要な変化を表しています。参照等価性と高価な計算の負担を開発者からビルドステップに移すことで、Reactは元の約束に戻ります。つまり、特定の状態に対してUIがどのように見えるべきかを記述するだけで、フレームワークが残りの部分を効率的に処理するというものです。
-
-ついに`useMemo`を削除できます。
+---
 
 ## こちらもおすすめ
 
-- [VitestとReactTestingLibraryによるモダンなReactテスト](/ja/blog/vitest-react-testing-library)
-- [JestからVitestへの移行：実践的なガイド](/ja/blog/migrating-jest-to-vitest)
-- [fireEventを使うのをやめよう: React Testing user-event v14ガイド](/ja/blog/react-testing-library-user-event-best-practices)
-- [ReactQueryとSWR:2026年に最適なデータフェッチングライブラリを選ぶ](/ja/blog/react-query-vs-swr-data-fetching)
-
+- [React Compilerをプロダクションで利用：自動メモ化、ルール、パフォーマンスベンチマーク](/ja/blog/react-compiler-production-deep-dive)
+- [React実践入門：本番環境パターン、Hook規律、よくある落とし穴](/ja/blog/react)
+- [React 19 Actions実践ガイド: useActionState, useOptimistic & Server Actionの回復性](/ja/blog/react-19-actions-useoptimistic-useactionstate)
+- [カスタムReact Hookのパフォーマンス最適化パターン（2026）: 安定Ref・セレクタ・useSyncExternalStore](/ja/blog/custom-react-hook-performance-patterns)

@@ -1,19 +1,20 @@
 ---
 title: "How We Tuned pgvector HNSW to Search 10M Vectors Under 15ms"
 date: '2026-11-01'
+lastUpdated: '2026-12-18'
 draft: false
-summary: 'How we tuned PostgreSQL pgvector and HNSW indexing to query 10M vector embeddings under 15ms: memory calculations, shared_buffers, and hybrid SQL filtering.'
+category: Tech
+programmingLanguage: 'SQL'
+summary: 'How to tune PostgreSQL pgvector 0.8+ HNSW to search 10M embeddings under 15ms: exact RAM math, halfvec and binary quantization rescoring, iterative scans, and EXPLAIN ANALYZE verification.'
 tags: ["postgresql", "pgvector", "vector-search", "rag", "ai"]
 images: ['/static/images/postgres-vector-search-pgvector.webp']
 ---
 
-Before you sign a contract for a specialized vector database like Pinecone, Weaviate, or Qdrant for your RAG pipeline, take a hard look at your primary database. If your stack already runs PostgreSQL, you probably do not need a dedicated vector database.
+Before signing a contract for a dedicated vector database like Pinecone, Weaviate, or Qdrant for your RAG pipeline, take a hard look at your primary database. If your stack already runs PostgreSQL, you can often scale to 10 million vectors without adding a second datastore.
 
-Spinning up a standalone vector database means managing two sources of truth, writing dual-write synchronization scripts, and dealing with eventual consistency nightmares whenever users delete or update records.
+Spinning up a standalone vector database means maintaining two sources of truth, building dual-write sync pipelines, and debugging eventual-consistency drift whenever users update permissions or delete records. With the `pgvector` extension, your embeddings live directly beside your relational tables, sharing the same ACID transactions, backups, and SQL joins.
 
-With the `pgvector` extension, your embeddings live directly alongside your relational tables: sharing the same ACID guarantees, automatic backups, and seamless hybrid SQL joins.
-
-Here is how vector search works in RAG pipelines, how to configure `pgvector`, build HNSW indexes that scale past a million embeddings, and perform fast cosine similarity searches without leaving Postgres.
+However, getting 10 million 1,536-dimensional vectors under 15ms in `pgvector` does not happen with naive float32 defaults. It requires accurate RAM sizing, `pgvector` 0.7+ quantization (`halfvec` or `bit` with two-stage rescoring), `pgvector` 0.8+ iterative index scans for filtered queries, and `EXPLAIN ANALYZE` verification.
 
 ![PostgreSQL pgvector and HNSW Index Search Architecture](/static/images/postgres-vector-search-pgvector-infographic.webp)
 
@@ -21,165 +22,183 @@ Here is how vector search works in RAG pipelines, how to configure `pgvector`, b
 
 <InteractiveToolCard tool="pgvector" />
 
-## Where standalone vector databases fall down
+## Why Naive Float32 Fails at 10M Vectors
 
-Dedicated vector databases like Pinecone, Milvus, or Qdrant are solid tools, but introducing one into your stack means:
-1. You maintain a secondary database and write dual-sync pipelines.
-2. If a user deletes an account or edits an article in Postgres, you must coordinate a distributed delete/update in the vector store.
-3. Permission checks (`WHERE org_id = $1`) turn into an awkward pre-filtering or two-step query dance.
+An HNSW index delivers sub-15ms queries only when the hot graph stays resident in RAM (`shared_buffers` plus the OS page cache). If traversal spills to random SSD reads, p95 latency jumps from 10ms to 200ms or higher.
 
-With `pgvector`, your embeddings live right in your primary database. An insert is an ACID transaction. A delete cleans up both the row and its vector simultaneously.
+Do the exact memory math for 1,536-dimensional embeddings (such as `text-embedding-3-small`) before provisioning hardware:
 
-## Setting Up pgvector
+| Storage Type (`pgvector` 0.7+) | Bytes / Vector | Raw Data (1M) | Raw Data (10M) | Approx. HNSW Index Size (10M, `m = 16`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `vector(1536)` (float32) | 6,144 B | ~6.14 GB | ~61.4 GB | ~80 GB to 95 GB |
+| `halfvec(1536)` (float16) | 3,072 B | ~3.07 GB | ~30.7 GB | ~40 GB to 50 GB |
+| `bit(1536)` (binary quantized) | 192 B | ~192 MB | ~1.92 GB | ~3.0 GB to 4.5 GB |
 
-Getting started with `pgvector` is highly straightforward. If you are using a modern managed PostgreSQL provider (such as AWS RDS, Supabase, Google Cloud SQL, or Neon), `pgvector` is almost certainly already supported and merely needs to be enabled.
+Notice why a default float32 `vector(1536)` HNSW index catches teams off guard: even 1 million float32 vectors already need ~8 GB to 10 GB of RAM for the HNSW index alone, and 10 million float32 vectors demand nearly 90 GB of memory just to keep the graph hot.
 
-If you are running PostgreSQL locally or on a custom server, you can compile and install it from the source. Once the binary is installed on your server, enable the extension in your database by running the following SQL command:
+By switching storage to `halfvec(1536)` (float16, introduced in `pgvector` 0.7.0) and indexing a binary-quantized `bit(1536)` expression for candidate retrieval with exact `halfvec` rescoring, the entire 10M-vector HNSW graph shrinks to roughly 3 GB to 4.5 GB of RAM.
 
-```sql
--- Enable the pgvector extension in your database
-CREATE EXTENSION IF NOT EXISTS vector;
+## Two-Stage Binary Quantization Architecture
+
+Instead of holding 90 GB of float32 vectors in an HNSW graph, we use the compact `bit(1536)` HNSW index in memory to gather the top 50 to 100 coarse candidates via Hamming distance (`<~>`), then rescore only those candidates against full-precision `halfvec(1536)` vectors using cosine distance (`<=>`):
+
+```mermaid
+flowchart LR
+    Q["Query Vector (1536d)"] --> BQ["binary_quantize(query)::bit(1536)"]
+    BQ --> HNSW["RAM-Resident bit HNSW Index"]
+    HNSW -->|"Top 100 Coarse Candidates (ORDER BY + LIMIT)"| RESCORE["Exact halfvec(1536) Cosine Rescore"]
+    RESCORE -->|"Top 10 Final Results"| OUT["Sub-15ms High-Recall Matches"]
 ```
 
-With the extension successfully enabled, you can now utilize the new `vector` data type. Let's create a table to store our text document chunks and their corresponding embeddings. For example, if we are using OpenAI's standard embeddings, the dimensions typically equal 1536.
+## Schema Setup and Expression Indexing
+
+Enable `pgvector` (0.8.0 or newer is strongly recommended for iterative filtered scans) and store your embeddings as `halfvec(1536)` to cut table storage and I/O in half with negligible recall loss:
 
 ```sql
--- Create a table to store documents, metadata, and their vector embeddings
+-- Enable pgvector (0.8+ recommended for halfvec, bit, and iterative scans)
+CREATE EXTENSION IF NOT EXISTS vector;
+
 CREATE TABLE documents (
     id bigserial PRIMARY KEY,
+    tenant_id int NOT NULL,
+    category text NOT NULL,
     content text NOT NULL,
-    metadata jsonb,
-    -- Store a vector array with precisely 1536 dimensions
-    embedding vector(1536)
+    fts tsvector GENERATED ALWAYS AS (to_tsvector('english', content)) STORED,
+    embedding halfvec(1536) NOT NULL
 );
+
+-- B-Tree and GIN indexes for structured filters and native full-text search
+CREATE INDEX documents_tenant_cat_idx ON documents (tenant_id, category);
+CREATE INDEX documents_fts_idx ON documents USING gin (fts);
 ```
 
-Inserting data into this table is just as simple as inserting into any other Postgres table. You simply provide the vector as a formatted string or a standard array from your application code:
+Before building an HNSW index on millions of rows, raise `maintenance_work_mem` and parallel workers for your build session so PostgreSQL keeps the graph in memory during construction instead of thrashing disk:
 
 ```sql
--- Insert a sample document and its semantic embedding
-INSERT INTO documents (content, metadata, embedding)
-VALUES (
-    'Vector search enables semantic matching based on meaning, rather than keywords.',
-    '{"author": "Jane Doe", "category": "AI", "tenant_id": 101}',
-    '[0.012, -0.045, 0.088, ..., 0.011]'
-);
-```
+-- Tune build session memory so HNSW graph construction stays in RAM
+SET maintenance_work_mem = '8GB';
+SET max_parallel_maintenance_workers = 7;
 
-## Performing Cosine Similarity Search
-
-To find the most relevant documents for a given query, we must first convert the user's plain-text query into an embedding using the exact same embedding model, and then search the database for the closest vectors. `pgvector` supports several distance metrics natively, including Euclidean distance (`<->`), inner product (`<#>`), and cosine distance (`<=>`).
-
-For most modern LLM embeddings (which are often normalized by the provider), cosine distance is the standard and recommended metric. Here is how you can perform a K-Nearest Neighbors (KNN) search to rapidly find the top 5 most semantically similar documents:
-
-```sql
--- Find the 5 most semantically similar documents to a user's query vector
-SELECT 
-    id, 
-    content, 
-    -- Calculate cosine similarity by subtracting distance from 1
-    1 - (embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]') AS similarity_score
-FROM documents
-ORDER BY embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]'
-LIMIT 5;
-```
-
-Notice that the custom operator `<=>` computes the cosine distance. Because cosine similarity is mathematically defined as `1 - cosine_distance`, we simply subtract the distance from 1 in our `SELECT` clause to retrieve an intuitive similarity score.
-
-## Scaling with HNSW Indexes
-
-A standard KNN query as shown above performs a sequential scan, examining every single row in the table to calculate the exact distance. While this Exact Nearest Neighbor (ENN) approach guarantees perfect accuracy, it becomes incredibly slow as your dataset grows into the hundreds of thousands or millions of rows.
-
-To scale vector search to enterprise levels, we must use Approximate Nearest Neighbor (ANN) algorithms. These algorithms trade a tiny, often imperceptible bit of accuracy (recall) for massive, logarithmic performance gains. Starting in version 0.5.0, `pgvector` introduced robust support for HNSW (Hierarchical Navigable Small World) indexes: widely considered the gold standard algorithm for vector search today.
-
-HNSW builds a multi-layered graph where each node represents a vector. Searches start at the highest, sparsest layer, making large jumps across the vector space to quickly narrow down the neighborhood, and progressively drill down to lower, denser layers for fine-grained navigation.
-
-Here is how you create an HNSW index in `pgvector`, explicitly optimized for cosine distance:
-
-```sql
--- Create an HNSW index optimized for cosine distance calculations
-CREATE INDEX documents_embedding_hnsw_idx 
-ON documents 
-USING hnsw (embedding vector_cosine_ops)
+-- Build a compact binary-quantized HNSW index over the halfvec column
+CREATE INDEX CONCURRENTLY documents_embedding_bq_hnsw_idx
+ON documents
+USING hnsw ((binary_quantize(embedding)::bit(1536)) bit_hamming_ops)
 WITH (m = 16, ef_construction = 64);
 ```
 
-### Performance Tuning: `m` and `ef_construction`
+### Tuning `m`, `ef_construction`, and `hnsw.ef_search`
 
-The HNSW index creation command accepts two critical parameters that allow you to precisely tune the tradeoff between build time, memory footprint, and search recall:
+Getting HNSW parameters right prevents both OOM incidents and slow builds:
 
-- **`m`**: The maximum number of bidirectional links created for each element during graph construction. A higher `m` (e.g., 32, 64, or even 96) improves recall for high-dimensional data (like 1536-dimensional vectors) but significantly increases the index size on disk and RAM, as well as the build time. The default is 16, but 64 is often recommended for heavy production workloads.
-- **`ef_construction`**: The size of the dynamic candidate list used when building the index. Increasing this value (e.g., to 128, 256, or 512) results in a meticulously constructed, higher-quality graph and better recall, at the explicit cost of significantly longer index creation times. It only impacts index build time, not query time.
+- **`m` (default `16`)**: Maximum bidirectional links per node per layer. For most production workloads, `16` to `32` is the sweet spot. Higher `m` improves recall on high-dimensional data, but increases index size, RAM footprint, and build time. Rarely jump straight to `64` unless benchmarks prove `m = 32` cannot meet your recall target.
+- **`ef_construction` (default `64`)**: Dynamic candidate list size during index build. PostgreSQL enforces `ef_construction` to be at least `2 * m`. Raising it to `128` or `200` produces a higher-quality graph at the cost of slower build times without slowing queries.
+- **`hnsw.ef_search` (default `40`)**: Query-time candidate list size. Raise it per transaction (`SET LOCAL hnsw.ef_search = 100;`) to trade a few milliseconds for higher recall.
 
-Additionally, during query execution, you can dynamically tune `ef_search` for the current transaction or session to control the number of candidates considered during the search phase. Higher values increase recall but slightly reduce search speed.
+## Two-Stage Rescoring Query (With Safe CTE Ordering)
 
-```sql
--- Adjust ef_search for the current session to prioritize recall (default is 40)
-SET hnsw.ef_search = 100;
-```
-
-## Hybrid Search: The Ultimate Postgres Advantage
-
-One of the most compelling reasons to use `pgvector` over a standalone vector database is the ability to perform complex hybrid searches. You can smoothly and transactionally combine vector similarity with traditional SQL filters and joins. For instance, you can effortlessly filter documents by a specific author, tenant ID, or a strict date range before ranking the remaining subset by semantic relevance.
+When writing a two-stage rescoring CTE, always place `ORDER BY` and `LIMIT` inside the inner CTE so PostgreSQL uses the HNSW index to fetch a bounded candidate pool before rescoring:
 
 ```sql
-SELECT 
+BEGIN;
+SET LOCAL hnsw.ef_search = 100;
+
+WITH coarse_candidates AS (
+    SELECT id, content, embedding
+    FROM documents
+    ORDER BY binary_quantize(embedding)::bit(1536)
+             <~> binary_quantize($1::halfvec(1536))::bit(1536)
+    LIMIT 100
+)
+SELECT
+    id,
     content,
-    metadata->>'author' AS author,
-    1 - (embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]') AS similarity
-FROM documents
-WHERE metadata->>'category' = 'AI'
-  AND (metadata->>'tenant_id')::int = 101
-ORDER BY embedding <=> '[0.015, -0.042, 0.091, ..., 0.021]'
-LIMIT 5;
+    1 - (embedding <=> $1::halfvec(1536)) AS cosine_similarity
+FROM coarse_candidates
+ORDER BY embedding <=> $1::halfvec(1536)
+LIMIT 10;
+COMMIT;
 ```
 
-If your standard columns are properly indexed (e.g., using B-Tree or GIN indexes on the `metadata` JSONB column), PostgreSQL's sophisticated query planner can aggressively filter the dataset first, applying the expensive vector search only to the relevant, highly targeted subset. This is notoriously difficult, heavily latent, and error-prone to achieve efficiently in split architectures where relational metadata lives in Postgres and vectors live completely isolated in a separate database system.
+Always check the actual execution plan with `EXPLAIN (ANALYZE, BUFFERS)` to verify an `Index Scan using documents_embedding_bq_hnsw_idx` rather than a `Seq Scan`, and confirm `shared hit` dominates `shared read` (proving the graph is served from RAM).
 
-## Operational rules of thumb before you scale
+## Filtered Search and Hybrid Search in PostgreSQL
 
-`pgvector` with HNSW handles millions of vectors easily, but keep these practical limits in mind:
+Multi-tenant filtering (`WHERE tenant_id = $2`) used to be the Achilles' heel of HNSW in `pgvector`. Prior to `pgvector` 0.8, an HNSW scan inspected up to `hnsw.ef_search` global neighbors and then discarded rows failing the `WHERE` clause. On selective tenants, that caused silent recall collapse or fewer rows than `LIMIT`.
 
-1. **RAM constraints:** HNSW indexes must fit in memory. 1 million 1536-dimensional vectors with `m = 32` will consume roughly 2.5GB to 3GB of RAM for the index alone. If your index spills to disk, query latency jumps from 8ms to 200ms+. Size your `shared_buffers` and RAM accordingly.
-2. **Read replicas:** Vector search is CPU and memory intensive. Once search traffic climbs, spin up a dedicated Postgres read replica just for vector queries so you never starve your primary OLTP connection pool.
-3. **Filtered ANN recall:** If you run heavy multi-tenant filters (`WHERE tenant_id = $1`), consider partial HNSW indexes per tenant or pgvector 0.7's iterative index scans to prevent recall degradation.
+In **`pgvector` 0.8.0+**, **iterative index scans** fix this natively. Enabling `relaxed_order` (or `strict_order`) instructs the HNSW index to continue expanding graph traversal automatically until enough filtered tuples satisfy `LIMIT` (bounded by `hnsw.max_scan_tuples`, default 20,000):
 
-If you have under 10 million vectors, start with Postgres. It keeps your stack simple and your operational overhead near zero.
+```sql
+BEGIN;
+SET LOCAL hnsw.ef_search = 80;
+SET LOCAL hnsw.iterative_scan = relaxed_order;
+
+WITH filtered_candidates AS (
+    SELECT id, content, embedding
+    FROM documents
+    WHERE tenant_id = $2
+      AND category = 'architecture'
+    ORDER BY binary_quantize(embedding)::bit(1536)
+             <~> binary_quantize($1::halfvec(1536))::bit(1536)
+    LIMIT 100
+)
+SELECT
+    id,
+    content,
+    1 - (embedding <=> $1::halfvec(1536)) AS similarity
+FROM filtered_candidates
+ORDER BY embedding <=> $1::halfvec(1536)
+LIMIT 10;
+COMMIT;
+```
+
+### Native `ts_rank_cd` vs. ParadeDB `pg_search` BM25
+
+For hybrid semantic plus keyword RAG inside Postgres, distinguish clearly between two lexical options:
+
+- **Native PostgreSQL Full-Text Search (`tsvector` + `ts_rank_cd`)**: Built into every Postgres installation with zero extra extensions. It works well for phrase matching and exact identifiers (like error codes or SKUs), though `ts_rank_cd` is a cover-density ranker rather than true corpus-IDF BM25.
+- **ParadeDB `pg_search` (BM25)**: An open-source Postgres extension powered by Tantivy that adds true BM25 scoring (`@@@`) directly inside SQL, giving better long-document lexical ranking when fused with `pgvector` via Reciprocal Rank Fusion (RRF).
+
+## Production Operational Checklist
+
+1. **Keep the active HNSW index in RAM**: Monitor `pg_statio_user_indexes` for your HNSW index. If `idx_blks_read` grows rapidly under load, either increase RAM/`shared_buffers`, switch from `vector` to `halfvec` or `bit` quantization, or partition by tenant.
+2. **Isolate heavy vector traffic on a read replica**: HNSW traversal and rescoring burn CPU cycles. Route high-QPS search workloads to a dedicated read replica so vector queries never starve primary OLTP writes.
+3. **Partition or create partial HNSW indexes for giant tenants**: If one enterprise tenant owns 20% of rows while thousands of small tenants own 0.01% each, list-partitioning by `tenant_id` (or partial indexes for top tenants) keeps per-tenant HNSW graphs tiny and fast even without broad iterative scans.
+4. **Account for `VACUUM` overhead**: Deleted or updated tuples remain dead entries inside the HNSW graph until `autovacuum` cleans them up. Tune `autovacuum_vacuum_scale_factor` aggressively on write-heavy document tables.
+
+When your corpus sits at or below 10 million vectors and already lives in PostgreSQL, pairing `pgvector` 0.8+ with `halfvec`, binary quantization rescoring, and iterative index scans delivers sub-15ms latency while keeping your entire data stack ACID-compliant.
 
 ## You Might Also Like
 
-- [Distributed Locking in Distributed Systems: Redlock, PostgreSQL Advisory Locks & etcd Leases](/en/blog/distributed-locking-patterns-redis-postgres-etcd)
-- [Advanced Redis Caching Patterns for High Traffic APIs](/en/blog/redis-caching-patterns)
-- [Migrating from Redis to Valkey 8 in Production: Zero-Downtime Replication & Latency Benchmarks](/en/blog/valkey-vs-redis-7-migration-benchmarks)
-- [Redis Memory Optimization: Internals, Data Structure Encoding, and Memory Profiling](/en/blog/redis-memory-optimization-internals)
-
+- [Building Production RAG with pgvector & Hybrid Search](/en/blog/pgvector-hybrid-search-rag-guide)
+- [Vector Search at Scale: HNSW vs IVFFlat Indexing in pgvector and SQLite-vec](/en/blog/vector-search-hnsw-vs-ivfflat-pgvector)
+- [Vector Databases for Production RAG (2026): Pinecone vs Qdrant vs Milvus vs pgvector](/en/blog/vector-databases-rag)
+- [pgvector vs Qdrant at Scale: Memory Overhead, HNSW Recall & Tail Latencies (2026)](/en/blog/pgvector-vs-qdrant-production-benchmarks)
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A development team is building a RAG pipeline and evaluating `pgvector` in PostgreSQL versus a standalone vector database like Pinecone. Given primary concerns around data consistency, operational overhead, and query flexibility, which scenario best highlights the primary advantage of `pgvector`?",
+      "question": "A team has 10 million 1,536-dimensional embeddings in PostgreSQL and only 16 GB of RAM allocated to the database node. Their float32 `vector(1536)` HNSW index suffers 250ms+ p95 latency due to disk reads. Which `pgvector` 0.7+ strategy best reduces the HNSW index RAM footprint while preserving high recall?",
       "options": [
-        "The need to scale vector search to billions of embeddings with minimal latency, where specialized indexing algorithms in standalone databases offer superior performance.",
-        "The requirement for real-time synchronization of user profile updates (e.g., `tenant_id` changes) and document deletions across both the relational data and vector embeddings.",
-        "The desire to completely offload vector search operations from the primary database to reduce its computational load and improve its transactional throughput.",
-        "The necessity to support multiple, diverse embedding models simultaneously, each requiring its own optimized vector index and search infrastructure."
+        "Increase `m` from 16 to 64 so the graph requires fewer hops on disk.",
+        "Store embeddings as `halfvec(1536)`, build a `bit(1536)` binary-quantized HNSW expression index (~3-4.5 GB) for coarse candidate retrieval, and rescore the top 100 candidates with exact `halfvec` cosine distance.",
+        "Remove the `LIMIT` clause inside the coarse CTE so PostgreSQL can parallelize the full table scan.",
+        "Replace HNSW with a standard PostgreSQL B-Tree index on the `vector(1536)` column."
       ],
       "correctAnswer": 1,
-      "explanation": "Using `pgvector` inside PostgreSQL unifies transactional consistency: row inserts and vector embeddings are written within a single ACID transaction, and row deletions atomically purge associated embeddings. This eliminates distributed synchronization bugs and dual-write consistency issues between disparate operational and vector datastores."
+      "explanation": "10M float32 1,536-dim vectors require ~80-95 GB for an HNSW index, causing severe disk thrashing on a 16 GB node. Storing `halfvec(1536)` and indexing `binary_quantize(embedding)::bit(1536)` shrinks the RAM-resident HNSW graph to roughly 3-4.5 GB, and exact `halfvec` rescoring over the top 100 coarse candidates recovers high recall while keeping queries under 15ms. Raising `m` makes the index even larger, removing `LIMIT` forces a full scan, and B-Tree indexes do not support vector nearest-neighbor search."
     },
     {
-      "question": "A company is using `pgvector` for semantic search in their PostgreSQL database. They have a `documents` table with an `embedding vector(1536)` column. They frequently need to filter search results based on user permissions, specifically `WHERE metadata->>'tenant_id' = 'some_id'`. What is the most efficient way to perform such a query while maintaining good search performance?",
+      "question": "A multi-tenant RAG app runs `SELECT ... FROM documents WHERE tenant_id = $2 ORDER BY embedding <=> $1 LIMIT 10` using an HNSW index in `pgvector`. For small tenants owning 0.5% of rows, the query frequently returns only 2 or 3 rows instead of 10. What is the cleanest fix introduced in `pgvector` 0.8+?",
       "options": [
-        "Perform the vector similarity search first on the entire dataset, then filter the top N results by `tenant_id` in a separate application layer.",
-        "Create a GIN index on the `metadata` column for `tenant_id` and combine it with an HNSW index on the `embedding` column in a single SQL query.",
-        "Extract all embeddings for the specific `tenant_id` into a temporary table, then perform the vector similarity search only on that temporary table.",
-        "Use a `WHERE` clause with `metadata->>'tenant_id' = 'some_id'` directly within the vector similarity query, relying solely on the HNSW index for filtering."
+        "Drop the `ORDER BY` clause before `LIMIT` so PostgreSQL evaluates the `WHERE` filter first.",
+        "Enable iterative index scans (`SET LOCAL hnsw.iterative_scan = relaxed_order;`) so the HNSW scan automatically expands until enough filtered rows satisfy `LIMIT`.",
+        "Add a GIN index on `tenant_id` because PostgreSQL merges GIN bitmaps directly inside HNSW graph traversal.",
+        "Lower `hnsw.ef_search` to 10 so the index scans fewer non-matching tenants."
       ],
       "correctAnswer": 1,
-      "explanation": "Permission checks (`WHERE org_id = $1`) turn into an awkward pre-filtering or two-step query dance. with standalone vector databases, but with `pgvector`, embeddings live alongside relational tables, enabling 'seamless hybrid SQL joins.' This implies that combining relational filtering with vector search is a strength. Creating a GIN index on the `jsonb` `metadata` column for `tenant_id` allows PostgreSQL to efficiently filter by `tenant_id` before or during the vector search, leveraging both the relational indexing and the HNSW index for the vector column. Option 0 is inefficient as it processes irrelevant vectors. Option 2 adds unnecessary overhead for temporary tables. Option 3 would not leverage the HNSW index effectively for filtering, as the HNSW index is primarily for similarity search, not for filtering on other columns."
+      "explanation": "Without iterative scans, an HNSW scan evaluates only up to `hnsw.ef_search` global candidates before post-filtering by `tenant_id`, causing fewer than `LIMIT` rows to return for selective tenants. `pgvector` 0.8 introduced `hnsw.iterative_scan` (`relaxed_order` or `strict_order`), which continues scanning the HNSW graph until the requested number of matching rows is found. PostgreSQL does not merge GIN bitmaps inside HNSW traversal, and lowering `ef_search` makes under-returning worse."
     }
   ]
 } />
-

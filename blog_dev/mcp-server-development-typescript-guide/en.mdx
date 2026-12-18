@@ -2,51 +2,52 @@
 title: 'Building Custom MCP Servers with TypeScript: Complete Architecture & Deployment Guide'
 images: ['/static/images/mcp-server-development-typescript-guide.webp']
 date: '2026-09-30'
-lastUpdated: '2026-09-30'
+lastUpdated: '2026-12-18'
 tags: ["ai", "mcp", "typescript", "architecture"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Intermediate"
 programmingLanguage: "TypeScript"
-summary: 'Step-by-step guide to developing production MCP servers in TypeScript: input validation with Zod, secure tool handler patterns, and Claude integration.'
+summary: 'Build production Model Context Protocol (MCP) servers in TypeScript using McpServer, Zod validation, stdio and Streamable HTTP transports, multi-stage Docker, and Cloud Run.'
 ---
 
-The Model Context Protocol (MCP) defines a standardized interface for AI models to interact with external tools, resources, and context providers. This guide details the construction of a custom MCP server using TypeScript and the official `@modelcontextprotocol/sdk`, focusing on robust architecture, schema validation, transport mechanisms, and cloud deployment.
+The **Model Context Protocol (MCP)** gives AI clients (Claude Code, Claude Desktop, Cursor, and custom agents) a single JSON-RPC 2.0 contract for discovering tools, reading resources, and invoking prompt templates. Writing an MCP server in TypeScript is fast - until subtle transport and build bugs bite you in production: a single `console.log()` corrupts `stdio` JSON-RPC framing, a broken `Dockerfile` strips `typescript` before `tsc` runs, or legacy dual-endpoint SSE breaks behind stateless load balancers.
+
+This guide builds a clean, compiling TypeScript MCP server with `@modelcontextprotocol/sdk` (`McpServer`), strict **Zod** validation, both **stdio** (for local clients) and **Streamable HTTP** (`/mcp`, the 2025-03-26+ standard transport), a working multi-stage **Docker** build for Google Cloud Run, and real JSON-RPC 2.0 `curl` verification.
 
 <AudioPlayer src="/static/audio/mcp-server-development-typescript-guide.mp3" title="Listen to this article" />
 
-
 <InteractiveToolCard tool="mcp" />
 
-## Core MCP Server Architecture
+---
 
-An MCP server fundamentally processes incoming `MCPRequest` objects and generates `MCPResponse` objects. The server's responsibilities include:
+## 1. Architecture & Project Setup
 
-1.  **Transport Layer**: Handling communication (e.g., HTTP, stdio).
-2.  **Request Deserialization & Validation**: Parsing and validating `MCPRequest` payloads against defined schemas.
-3.  **Tool/Resource Orchestration**: Executing requested tools or fetching specified resources.
-4.  **Response Serialization**: Formatting `MCPResponse` objects.
-
-We will implement a server that supports both stdio and Server-Sent Events (SSE) transports, leveraging Zod for schema validation and Google Cloud Run for deployment.
-
-### Project Setup
-
-Initialize a new TypeScript project:
-
-```bash
-mkdir mcp-server-ts
-cd mcp-server-ts
-npm init -y
-npm install typescript @types/node ts-node zod @modelcontextprotocol/sdk express @types/express
-npm install --save-dev @types/ws ws
-npx tsc --init
+```mermaid
+flowchart LR
+    Local["Local MCP Client<br/>(Claude Code / Desktop)"] -->|"JSON-RPC 2.0 over stdin/stdout"| Stdio["StdioServerTransport"]
+    Remote["Remote MCP Client<br/>(IDE / Cloud Agent)"] -->|"POST /mcp (Streamable HTTP)<br/>Bearer Auth + Origin Check"| HTTP["StreamableHTTPServerTransport<br/>(Express on Cloud Run)"]
+    Stdio --> Core["createMcpServer()<br/>(McpServer + Zod Schemas)"]
+    HTTP --> Core
+    Core --> Tools["Tools (search_docs)"]
+    Core --> Resources["Resources (docs://adr)"]
+    Core --> Prompts["Prompts (security-review)"]
 ```
 
-Configure `tsconfig.json` for strictness and ESNext modules:
+Initialize an ESM TypeScript project (`"type": "module"` in `package.json` is mandatory for `NodeNext` resolution):
+
+```bash
+mkdir mcp-server-ts && cd mcp-server-ts
+npm init -y
+npm pkg set type="module" scripts.build="tsc" scripts.start="node dist/index.js"
+npm install @modelcontextprotocol/sdk express zod
+npm install -D typescript @types/node @types/express tsx
+```
+
+Configure `tsconfig.json`:
 
 ```json
-// tsconfig.json
 {
   "compilerOptions": {
     "target": "ES2022",
@@ -54,628 +55,368 @@ Configure `tsconfig.json` for strictness and ESNext modules:
     "moduleResolution": "NodeNext",
     "rootDir": "./src",
     "outDir": "./dist",
-    "esModuleInterop": true,
-    "forceConsistentCasingInFileNames": true,
     "strict": true,
-    "skipLibCheck": true
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true
   },
   "include": ["src/**/*.ts"],
-  "exclude": ["node_modules"]
+  "exclude": ["node_modules", "dist"]
 }
 ```
 
-### Schema Definition and Tool Validation with Zod
+---
 
-In the official Model Context Protocol TypeScript SDK, request schemas are exported directly from `@modelcontextprotocol/sdk/types.js`, and tool input schemas are validated cleanly using standard `zod`.
+## 2. Implementing Tools, Resources & Prompts with `McpServer`
 
-```typescript
-// src/schemas.ts
-import { z } from 'zod';
+The official SDK's high-level `McpServer` eliminates boilerplate JSON-RPC schema wiring: you pass Zod field schemas directly to `server.tool(...)`, and the SDK converts them into JSON Schema for `tools/list` and validates every incoming `tools/call` automatically.
 
-export const SearchToolInputSchema = z.object({
-  query: z.string().describe("The search query to execute."),
-  limit: z.number().int().min(1).max(20).optional().default(5).describe("Max results to return."),
-});
-
-export type SearchToolInput = z.infer<typeof SearchToolInputSchema>;
-```
-
-### Implementing Tools, Resources, and Prompts with `@modelcontextprotocol/sdk`
-
-MCP servers expose capabilities through `tools`, `resources`, and `prompts`. In the official SDK, you instantiate a `Server` and register typed request handlers:
+**Critical rule:** Never call `console.log()` inside an MCP server - `process.stdout` carries raw JSON-RPC frames in `stdio` mode. Always log diagnostics to **`console.error()`** (`stderr`).
 
 ```typescript
 // src/server.ts
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
-import {
-  CallToolRequestSchema,
-  ListToolsRequestSchema,
-  ListResourcesRequestSchema,
-  ReadResourceRequestSchema,
-  ListPromptsRequestSchema,
-  GetPromptRequestSchema,
-  McpError,
-  ErrorCode,
-} from '@modelcontextprotocol/sdk/types.js';
-import { SearchToolInputSchema } from './schemas.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
 
-export function createMcpServer() {
-  const server = new Server(
-    {
-      name: 'production-mcp-server',
-      version: '1.0.0',
-    },
-    {
-      capabilities: {
-        tools: {},
-        resources: {},
-        prompts: {},
-      },
-    }
-  );
+const KNOWLEDGE_BASE = [
+  {
+    id: 'adr-001',
+    title: 'PostgreSQL Connection Pooling with PgBouncer',
+    body: 'Use transaction pooling with prepare_threshold=0 in psycopg3 clients.',
+  },
+  {
+    id: 'adr-002',
+    title: 'Remote MCP Authentication Policy',
+    body: 'All remote /mcp endpoints require Bearer JWT verification and Origin checks.',
+  },
+];
 
-  // --- 1. Tools: List and Call Handlers ---
-  server.setRequestHandler(ListToolsRequestSchema, async () => {
-    return {
-      tools: [
-        {
-          name: 'search',
-          description: 'A tool for searching internal knowledge bases.',
-          inputSchema: {
-            type: 'object',
-            properties: {
-              query: { type: 'string', description: 'The search query to execute.' },
-              limit: { type: 'number', description: 'Max results to return (1-20).' },
-            },
-            required: ['query'],
-          },
-        },
-      ],
-    };
+export function createMcpServer(): McpServer {
+  const server = new McpServer({
+    name: 'engineering-kb-mcp',
+    version: '1.0.0',
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    if (request.params.name === 'search') {
-      const parsed = SearchToolInputSchema.safeParse(request.params.arguments);
-      if (!parsed.success) {
-        throw new McpError(ErrorCode.InvalidParams, `Invalid parameters: ${parsed.error.message}`);
-      }
-
-      const { query, limit = 5 } = parsed.data;
-      console.log(`Executing search for query: "${query}" (limit: ${limit})`);
-
-      // Simulated database / search engine query
-      const results = [
-        `Article 1: Architecture patterns for "${query}"`,
-        `Article 2: Production gotchas when scaling "${query}"`,
-      ].slice(0, limit);
+  // 1. Tool: typed with Zod; SDK validates inputs & generates JSON Schema automatically
+  server.tool(
+    'search_docs',
+    'Search internal engineering architecture decision records (ADRs) by keyword.',
+    {
+      query: z.string().min(2).max(200).describe('Keyword or phrase to search for'),
+      limit: z.number().int().min(1).max(10).default(5).describe('Maximum results to return'),
+    },
+    async ({ query, limit }) => {
+      console.error(`[mcp] search_docs query="${query}" limit=${limit}`);
+      const q = query.toLowerCase();
+      const matches = KNOWLEDGE_BASE.filter(
+        (doc) => doc.title.toLowerCase().includes(q) || doc.body.toLowerCase().includes(q)
+      ).slice(0, limit);
 
       return {
         content: [
           {
             type: 'text',
-            text: JSON.stringify({ query, count: results.length, results }),
+            text: JSON.stringify({ query, count: matches.length, matches }, null, 2),
           },
         ],
       };
     }
+  );
 
-    throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${request.params.name}`);
-  });
-
-  // --- 2. Resources: List and Read Handlers ---
-  server.setRequestHandler(ListResourcesRequestSchema, async () => {
-    return {
-      resources: [
+  // 2. Resource: read-only contextual data exposed by URI
+  server.resource(
+    'architecture-adr-index',
+    'docs://adr/index',
+    {
+      mimeType: 'text/markdown',
+      description: 'Index of internal Architecture Decision Records.',
+    },
+    async (uri) => ({
+      contents: [
         {
-          uri: 'docs://system-architecture',
-          name: 'System Architecture Specification',
+          uri: uri.href,
           mimeType: 'text/markdown',
-          description: 'Living architecture decision records (ADR).',
+          text: KNOWLEDGE_BASE.map((d) => `## ${d.id}: ${d.title}\n${d.body}`).join('\n\n'),
         },
       ],
-    };
-  });
+    })
+  );
 
-  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-    if (request.params.uri === 'docs://system-architecture') {
-      return {
-        contents: [
-          {
-            uri: request.params.uri,
-            mimeType: 'text/markdown',
-            text: '# Core Architecture\n\nAll services communicate via gRPC with mTLS enabled.',
-          },
-        ],
-      };
-    }
-
-    throw new McpError(ErrorCode.InvalidRequest, `Resource not found: ${request.params.uri}`);
-  });
-
-  // --- 3. Prompts: List and Get Handlers ---
-  server.setRequestHandler(ListPromptsRequestSchema, async () => {
-    return {
-      prompts: [
+  // 3. Prompt: reusable workflow template
+  server.prompt(
+    'security-review',
+    'Review a pull request diff against internal security rules.',
+    {
+      diff: z.string().min(1).describe('Unified git diff text'),
+    },
+    ({ diff }) => ({
+      messages: [
         {
-          name: 'code-review',
-          description: 'Review a diff against production security guidelines.',
-          arguments: [
-            { name: 'diff', description: 'The git diff string', required: true },
-          ],
+          role: 'user',
+          content: {
+            type: 'text',
+            text: `Audit this diff for SQL injection, SSRF, auth bypasses, and secret leaks:\n\n${diff}`,
+          },
         },
       ],
-    };
-  });
-
-  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
-    if (request.params.name === 'code-review') {
-      const diff = request.params.arguments?.diff || '';
-      return {
-        messages: [
-          {
-            role: 'user',
-            content: {
-              type: 'text',
-              text: `Please review the following pull request diff for security vulnerabilities, edge-case leaks, and performance regressions:\n\n\`\`\`diff\n${diff}\n\`\`\``,
-            },
-          },
-        ],
-      };
-    }
-
-    throw new McpError(ErrorCode.InvalidRequest, `Prompt not found: ${request.params.name}`);
-  });
+    })
+  );
 
   return server;
 }
 ```
 
-### Transport Layer: Stdio vs. SSE
+---
 
-MCP supports multiple transports. We will implement both standard stdio (for local development, Claude Desktop, and CLI runners) and SSE (for HTTP-based streaming deployments on Google Cloud Run or AWS ECS).
+## 3. Dual Transports: Stdio & Streamable HTTP (`/mcp`)
 
-#### Stdio Transport (`stdioServer.ts`)
+Keep transport startup functions **pure exports** with zero top-level side effects so `src/index.ts` controls which transport boots cleanly.
 
-The stdio transport runs over `process.stdin` and `process.stdout` using JSON-RPC 2.0 frames. The official SDK abstracts all stream buffering and framing via `StdioServerTransport`:
+### Local Stdio Transport (`src/stdio.ts`)
 
 ```typescript
-// src/stdioServer.ts
+// src/stdio.ts
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { createMcpServer } from './server.js';
 
-export async function startStdioServer() {
+export async function startStdioServer(): Promise<void> {
   const server = createMcpServer();
   const transport = new StdioServerTransport();
-
   await server.connect(transport);
-  console.error('MCP Stdio Server running and ready for client connections.');
-}
-
-if (process.env.TRANSPORT !== 'sse') {
-  startStdioServer().catch((err) => {
-    console.error('Fatal stdio server error:', err);
-    process.exit(1);
-  });
+  console.error('[mcp] Stdio transport ready');
 }
 ```
 
-#### Server-Sent Events (SSE) Transport (`sseServer.ts`)
+### Remote Streamable HTTP Transport (`src/http.ts`)
 
-For remote deployments (e.g. Docker on Cloud Run), SSE provides persistent unidirectional streaming over HTTP while client commands POST back to an endpoint. The SDK provides `SSEServerTransport`:
+For stateless cloud deployments like **Google Cloud Run** (where requests can land on any container replica), run `StreamableHTTPServerTransport` in **stateless mode** (`sessionIdGenerator: undefined`) so you do not lose sessions on container scale-out or cold starts, and validate both `Authorization` and `Origin` headers:
 
 ```typescript
-// src/sseServer.ts
+// src/http.ts
 import express from 'express';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createMcpServer } from './server.js';
 
-const app = express();
-const PORT = process.env.PORT || 8080;
+export function startHttpServer(): void {
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
 
-// Maintain active transport sessions by session ID
-const transports: Record<string, SSEServerTransport> = {};
+  const port = Number(process.env.PORT ?? 8080);
+  const expectedToken = process.env.MCP_AUTH_TOKEN;
 
-// SSE connection endpoint
-app.get('/sse', async (req, res) => {
-  console.log('Client connected via SSE');
-  const transport = new SSEServerTransport('/messages', res);
-  const server = createMcpServer();
-
-  transports[transport.sessionId] = transport;
-
-  res.on('close', () => {
-    console.log(`SSE client closed connection: ${transport.sessionId}`);
-    delete transports[transport.sessionId];
+  app.get('/healthz', (_req, res) => {
+    res.status(200).json({ status: 'ok' });
   });
 
-  await server.connect(transport);
-});
+  app.post('/mcp', async (req, res) => {
+    // 1. Validate Bearer token in production
+    if (expectedToken) {
+      const auth = req.headers.authorization;
+      if (auth !== `Bearer ${expectedToken}`) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+    }
 
-// HTTP POST endpoint for client JSON-RPC messages
-app.post('/messages', async (req, res) => {
-  const sessionId = req.query.sessionId as string;
-  const transport = transports[sessionId];
+    // 2. Guard against browser DNS-rebinding attacks
+    const origin = req.headers.origin;
+    const allowedOrigin = process.env.ALLOWED_ORIGIN;
+    if (origin && allowedOrigin && origin !== allowedOrigin) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
 
-  if (!transport) {
-    res.status(400).send(`Active session ${sessionId} not found`);
-    return;
-  }
+    // Stateless per-request server + transport scales horizontally on Cloud Run
+    const server = createMcpServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+    });
 
-  await transport.handlePostMessage(req, res);
-});
+    res.on('close', () => {
+      void transport.close();
+      void server.close();
+    });
 
-// Health check endpoint for Cloud Run
-app.get('/healthz', (req, res) => {
-  res.status(200).send('OK');
-});
-
-export function startSseServer() {
-  app.listen(PORT, () => {
-    console.log(`MCP SSE Server listening on port ${PORT}`);
+    try {
+      await server.connect(transport);
+      await transport.handleRequest(req, res, req.body);
+    } catch (err) {
+      console.error('[mcp] Request handling error:', err);
+      if (!res.headersSent) {
+        res.status(500).json({
+          jsonrpc: '2.0',
+          error: { code: -32603, message: 'Internal server error' },
+          id: null,
+        });
+      }
+    }
   });
-}
 
-if (process.env.TRANSPORT === 'sse') {
-  startSseServer();
+  app.listen(port, '0.0.0.0', () => {
+    console.error(`[mcp] Streamable HTTP listening on http://0.0.0.0:${port}/mcp`);
+  });
 }
 ```
 
-### Main Server Entry Point
+### Entrypoint (`src/index.ts`)
 
-A single entry point to choose the server type based on environment variables.
+Under `"moduleResolution": "NodeNext"`, relative TypeScript imports must use the **`.js`** extension:
 
 ```typescript
 // src/index.ts
-import { startStdioServer } from './stdioServer';
-import { startSseServer } from './sseServer';
+import { startHttpServer } from './http.js';
+import { startStdioServer } from './stdio.js';
 
-const SERVER_TYPE = process.env.MCP_SERVER_TYPE || 'sse'; // Default to SSE
+const mode = process.env.MCP_TRANSPORT ?? 'stdio';
 
-if (SERVER_TYPE === 'stdio') {
-  startStdioServer();
-} else if (SERVER_TYPE === 'sse') {
-  startSseServer();
+if (mode === 'http') {
+  startHttpServer();
+} else if (mode === 'stdio') {
+  startStdioServer().catch((err) => {
+    console.error('[mcp] Fatal stdio error:', err);
+    process.exit(1);
+  });
 } else {
-  console.error(`Unknown MCP_SERVER_TYPE: ${SERVER_TYPE}. Must be 'stdio' or 'sse'.`);
+  console.error(`Invalid MCP_TRANSPORT="${mode}". Expected "stdio" or "http".`);
   process.exit(1);
 }
 ```
 
 ### Transport Comparison
 
-| Feature             | stdio                                | SSE (HTTP)                                   |
-| :------------------ | :----------------------------------- | :------------------------------------------- |
-| **Protocol**        | Custom length-prefixed binary/text | HTTP/1.1, text-based                         |
-| **Connection**      | Persistent (stdin/stdout)            | Persistent (single request/response stream)  |
-| **Streaming**       | Bidirectional (via separate pipes)   | Unidirectional (server to client)            |
-| **Overhead**        | Minimal                              | HTTP headers, event framing                  |
-| **Complexity**      | Low (SDK handles framing)            | Moderate (HTTP server, headers, event format)|
-| **Use Case**        | CLI tools, local agents, container-internal | Web clients, cloud functions, external services |
-| **Authentication**  | OS-level permissions                 | HTTP headers (Bearer tokens, API keys)       |
-| **Error Handling**  | Application-level messages           | HTTP status codes, application-level events  |
-| **Scalability**     | Single process                       | Horizontally scalable (load balancers)       |
+| Dimension | Stdio (`StdioServerTransport`) | Streamable HTTP (`/mcp`) |
+|---|---|---|
+| **Wire Format** | Newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` | JSON-RPC 2.0 over HTTP `POST` (with optional SSE upgrade) |
+| **Auth Model** | Local OS user permissions | Bearer tokens / OAuth 2.1 / mTLS + `Origin` check |
+| **Scaling** | Single local child process per client | Stateless horizontal scaling behind Cloud Run / ALB |
+| **Best Fit** | Claude Desktop, Claude Code local `.mcp.json`, CLI tools | Team-wide internal APIs, SaaS connectors, Cloud Run |
 
-## Containerization with Docker
+---
 
-Containerize the application for consistent deployment.
+## 4. Multi-Stage Docker Build & Cloud Run Verification
+
+A common Docker mistake is running `npm install --omit=dev` *before* `npm run build` - that skips `typescript`, so `tsc` fails immediately. Install full dependencies in the builder stage, compile `dist/`, and copy only production dependencies into the final slim image:
 
 ```dockerfile
 # Dockerfile
-# Use a slim Node.js image for smaller size
-FROM node:20-slim AS builder
-
+FROM node:22-slim AS builder
 WORKDIR /app
 
-# Copy package.json and package-lock.json first to leverage Docker cache
-COPY package*.json ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json* ./
+RUN npm ci
 
-# Copy source code
-COPY . .
-
-# Build TypeScript code
+COPY tsconfig.json ./
+COPY src ./src
 RUN npm run build
+RUN npm prune --omit=dev
 
-# --- Production Stage ---
-FROM node:20-slim
-
+FROM node:22-slim AS runner
 WORKDIR /app
+ENV NODE_ENV=production
+ENV MCP_TRANSPORT=http
+ENV PORT=8080
 
-# Copy only necessary files from the builder stage
-COPY --from=builder /app/package*.json ./
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
+USER node
+COPY --from=builder --chown=node:node /app/package.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/dist ./dist
 
-# Expose the port for the SSE server
 EXPOSE 8080
-
-# Set environment variable for SSE server type
-ENV MCP_SERVER_TYPE=sse
-
-# Command to run the SSE server
 CMD ["node", "dist/index.js"]
 ```
 
-Build the Docker image:
+Build, run, and verify with a **real JSON-RPC 2.0** `tools/call` request (note the required `Accept` header for Streamable HTTP):
 
 ```bash
 docker build -t mcp-server-ts .
+docker run --rm -p 8080:8080 -e MCP_AUTH_TOKEN=dev-secret mcp-server-ts
+
+# Verify tools/call over real JSON-RPC 2.0
+curl -sS -X POST http://localhost:8080/mcp \
+  -H "Authorization: Bearer dev-secret" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "tools/call",
+    "params": {
+      "name": "search_docs",
+      "arguments": { "query": "PgBouncer", "limit": 2 }
+    }
+  }'
 ```
 
-Run locally (SSE):
+For interactive schema and tool testing, launch the official MCP Inspector against your local stdio build:
 
 ```bash
-docker run -p 8080:8080 mcp-server-ts
+npx @modelcontextprotocol/inspector node dist/index.js
 ```
 
-Test with `curl`:
-
-```bash
-curl -X POST -H "Content-Type: application/json" \
-     -d '{
-           "tool_calls": [
-             { "call_id": "call-1", "name": "search", "input": { "query": "latest AI research" } }
-           ],
-           "resource_fetches": [
-             { "fetch_id": "fetch-1", "name": "documentation", "id": "mcp-overview" }
-           ],
-           "prompt_template_renders": [
-             { "render_id": "render-1", "name": "summary", "variables": { "document": "This is a very long document about the history of computing.", "length": "brief" } }
-           ]
-         }' \
-     http://localhost:8080/mcp/stream
-```
-
-Expected output (streamed events):
-
-```
-event: request_received
-data: {"request_id":"<uuid>"}
-
-event: response
-data: {"request_id":"<uuid>","tool_results":[{"call_id":"call-1","output":{"results":["Result 1 for \"latest AI research\"","Result 2 for \"latest AI research\""]}}],"resource_data":[{"fetch_id":"fetch-1","data":"The Model Context Protocol (MCP) standardizes AI model interaction with external systems."}],"prompt_template_outputs":[{"render_id":"render-1","output":"Here is a brief summary of the document: \"This is a very long document about the history of compu...\""}]}
-```
-
-## Deployment to Google Cloud Run
-
-Google Cloud Run is an ideal serverless platform for containerized applications, offering automatic scaling and pay-per-use billing.
-
-### Prerequisites
-
-*   Google Cloud Project configured.
-*   `gcloud` CLI installed and authenticated.
-*   Cloud Run API enabled.
-
-### Deployment Steps
-
-1.  **Build and Push Docker Image to Google Container Registry (GCR) or Artifact Registry:**
-
-    ```bash
-    # For GCR (older, but widely used)
-    docker tag mcp-server-ts gcr.io/<YOUR_PROJECT_ID>/mcp-server-ts:latest
-    docker push gcr.io/<YOUR_PROJECT_ID>/mcp-server-ts:latest
-
-    # For Artifact Registry (recommended)
-    # Enable Artifact Registry API: gcloud services enable artifactregistry.googleapis.com
-    # Create a repository: gcloud artifacts repositories create mcp-repo --repository-format=docker --location=us-central1 --description="MCP Docker repository"
-    docker tag mcp-server-ts us-central1-docker.pkg.dev/<YOUR_PROJECT_ID>/mcp-repo/mcp-server-ts:latest
-    docker push us-central1-docker.pkg.dev/<YOUR_PROJECT_ID>/mcp-repo/mcp-server-ts:latest
-    ```
-
-2.  **Deploy to Cloud Run:**
-
-    ```bash
-    gcloud run deploy mcp-server-ts \
-      --image gcr.io/<YOUR_PROJECT_ID>/mcp-server-ts:latest \
-      --platform managed \
-      --region us-central1 \
-      --allow-unauthenticated \
-      --port 8080 \
-      --min-instances 0 \
-      --max-instances 10 \
-      --memory 512Mi \
-      --cpu 1 \
-      --set-env-vars MCP_SERVER_TYPE=sse \
-      --project <YOUR_PROJECT_ID>
-    ```
-
-    *   `--allow-unauthenticated`: For public access. For production, consider `--no-allow-unauthenticated` and use IAM.
-    *   `--port 8080`: Matches the `EXPOSE` in `Dockerfile`. Cloud Run automatically routes traffic to this port.
-    *   `--set-env-vars MCP_SERVER_TYPE=sse`: Ensures the SSE server starts.
-
-3.  **IAM Authentication (Recommended for Production):**
-
-    If `--no-allow-unauthenticated` is used, clients must authenticate. For service-to-service communication within GCP, use service accounts.
-
-    *   **Client Service Account**: Create a service account for the client (e.g., an AI model service).
-    *   **Grant Invoker Role**: Grant the `roles/run.invoker` role to the client service account on your Cloud Run service.
-        ```bash
-        gcloud run services add-iam-policy-binding mcp-server-ts \
-          --member="serviceAccount:<CLIENT_SERVICE_ACCOUNT_EMAIL>" \
-          --role="roles/run.invoker" \
-          --region us-central1 \
-          --platform managed
-        ```
-    *   **Client-side Authentication**: When making requests from a GCP service, the `gcloud` client libraries or `curl` with `gcloud auth print-identity-token` can automatically handle authentication.
-
-        ```bash
-        # Example curl with authenticated token
-        SERVICE_URL=$(gcloud run services describe mcp-server-ts --platform managed --region us-central1 --format 'value(status.url)')
-        TOKEN=$(gcloud auth print-identity-token)
-
-        curl -X POST -H "Content-Type: application/json" \
-             -H "Authorization: Bearer ${TOKEN}" \
-             -d '{
-                   "tool_calls": [
-                     { "call_id": "call-1", "name": "search", "input": { "query": "cloud run deployment" } }
-                   ]
-                 }' \
-             "${SERVICE_URL}/mcp/stream"
-        ```
+---
 
 ## Production Gotchas & Troubleshooting
 
-1.  **`403 Forbidden` on Cloud Run**:
-    *   **Cause**: `--no-allow-unauthenticated` was used during deployment, but the client is not providing a valid `Authorization` header with a Cloud Run invoker token.
-    *   **Fix**:
-        *   Ensure the calling service account has `roles/run.invoker` on the Cloud Run service.
-        *   Verify the client is correctly generating and attaching an ID token (e.g., using `gcloud auth print-identity-token` or Google Auth Libraries).
-        *   If public access is intended, redeploy with `--allow-unauthenticated`.
+1. **Corrupted `stdio` streams from `console.log()`:** Even a third-party dependency logging `"Loaded dotenv"` to `stdout` breaks JSON-RPC parsing. Redirect all application logging to `stderr` (`console.error` / `pino(pino.destination(2))`).
+2. **Missing `Accept: application/json, text/event-stream` header in `curl`:** `StreamableHTTPServerTransport` strictly enforces the MCP spec's `Accept` header and returns HTTP `406 Not Acceptable` if you only pass `Content-Type: application/json`.
+3. **Stateful in-memory session maps on Cloud Run:** Storing `SSEServerTransport` or stateful sessions in a local `Map` breaks as soon as Cloud Run scales to 2+ containers. Use stateless Streamable HTTP (`sessionIdGenerator: undefined`) or back sessions with Redis / Cloudflare Durable Objects.
+4. **Returning unhandled exceptions as raw stack traces:** Catch upstream failures inside tool handlers and return `{ isError: true, content: [{ type: 'text', text: 'Search service unavailable' }] }` so the LLM can gracefully retry or explain the error without seeing internal hostnames.
 
-2.  **`500 Internal Server Error` / `Container instance crashed`**:
-    *   **Cause**: Application crash during startup or request processing. Common issues include incorrect `PORT` environment variable, unhandled exceptions, or out-of-memory errors.
-    *   **Fix**:
-        *   Check Cloud Run logs (`gcloud run services logs read mcp-server-ts --limit 100`). Look for `Error: listen EADDRINUSE` (port conflict, unlikely in Cloud Run), `UnhandledPromiseRejectionWarning`, or `Memory limit exceeded`.
-        *   Ensure your application listens on `process.env.PORT` (Cloud Run injects this). Our `sseServer.ts` correctly uses `process.env.PORT || 8080`.
-        *   Increase memory (`--memory`) or CPU (`--cpu`) if logs indicate resource exhaustion.
-        *   Add more robust `try...catch` blocks around asynchronous operations.
+---
 
-3.  **`400 Bad Request` from `/mcp/stream`**:
-    *   **Cause**: The incoming JSON payload does not conform to `MCPRequestSchema`. This often happens due to missing required fields or incorrect data types.
-    *   **Fix**:
-        *   Review the client's request body against `MCPRequestSchema` (and any custom schemas).
-        *   Add more detailed logging in the server's `catch` block for `MCPRequestSchema.parse` to output Zod validation errors.
-        *   Example:
-            ```typescript
-            import { ZodError } from 'zod';
-            // ... inside try/catch for MCPRequestSchema.parse
-            } catch (error: any) {
-              if (error instanceof ZodError) {
-                console.error("Zod validation error:", JSON.stringify(error.errors, null, 2));
-                // ... send detailed error response
-              } else {
-                console.error("Non-Zod error:", error);
-              }
-            }
-            ```
+## Frequently Asked Questions
 
-4.  **Slow Responses / Timeouts**:
-    *   **Cause**: Long-running tool executions, resource fetches, or prompt template renders. Cloud Run has a default request timeout (e.g., 5 minutes).
-    *   **Fix**:
-        *   Optimize handler logic.
-        *   Implement asynchronous patterns for very long tasks (e.g., offload to Cloud Tasks or Pub/Sub, and have the MCP server poll for results or receive webhooks).
-        *   Increase Cloud Run request timeout (`--timeout`).
-        *   Ensure external API calls have appropriate timeouts.
+<FAQ>
+  <Question>Why did `npm run build` fail inside my Dockerfile when I ran `npm install --omit=dev`?</Question>
+  <Answer>
+    `typescript` and `@types/*` belong in `devDependencies`. Installing with `--omit=dev` before running `tsc` removes the TypeScript compiler. Use a multi-stage Dockerfile: run `npm ci` and `npm run build` in the builder stage, then `npm prune --omit=dev` before copying `node_modules` and `dist` into the runtime image.
+  </Answer>
 
-5.  **SSE Connection Dropping Prematurely**:
-    *   **Cause**: Proxies (like Nginx or Cloud Load Balancers) might buffer responses, preventing immediate streaming. Cloud Run itself handles SSE well, but intermediate proxies might interfere.
-    *   **Fix**:
-        *   Ensure `X-Accel-Buffering: no` header is set (our `setSSEHeaders` function does this).
-        *   Verify no other proxy in front of Cloud Run is buffering.
-        *   Keep-alive mechanisms: While SSE is inherently keep-alive, if the server is idle for too long, some network components might close the connection. Consider sending periodic "heartbeat" comments (`: comment\n\n`) if the server might be idle for extended periods between actual data events.
+  <Question>Should I use `StreamableHTTPServerTransport` or `SSEServerTransport` for a new Cloud Run MCP server?</Question>
+  <Answer>
+    Use **`StreamableHTTPServerTransport`** (`/mcp`). It replaced legacy dual-endpoint SSE in the 2025-03-26 MCP specification and supports stateless horizontal scaling (`sessionIdGenerator: undefined`) cleanly on Cloud Run, AWS ECS, and Kubernetes.
+  </Answer>
 
+  <Question>Why do relative imports in `src/index.ts` end in `.js` even though the files are `.ts`?</Question>
+  <Answer>
+    When `tsconfig.json` uses `"module": "NodeNext"` and `"moduleResolution": "NodeNext"`, TypeScript does not rewrite import extensions during emit. Specifying `./http.js` lets TypeScript resolve `src/http.ts` at compile time while Node.js resolves `dist/http.js` cleanly at runtime.
+  </Answer>
+</FAQ>
+
+---
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "When designing an MCP server for high-throughput, low-latency AI model interactions, which transport layer choice, between stdio and SSE, presents a critical trade-off for real-world production environments, and why?",
+      "question": "A TypeScript MCP server works over HTTP, but crashes Claude Desktop immediately with a JSON parse error when run over `stdio`. What is the most common cause?",
       "options": [
-        "Stdio is always preferred for its simplicity and direct process communication, ensuring the lowest latency.",
-        "SSE is better for its ability to push real-time updates, which is crucial for interactive AI, despite potential overhead.",
-        "Stdio is ideal for scenarios where the MCP server is co-located and tightly coupled with the AI model process, minimizing network overhead.",
-        "SSE is superior for its built-in error handling and reconnection mechanisms, making it more robust for distributed systems.",
-        "Neither; WebSockets would be a universally better choice for both throughput and latency in all production scenarios."
-      ],
-      "correctAnswer": 2,
-      "explanation": "Supporting both stdio and SSE. Stdio (standard input/output) is highly efficient for co-located processes, as it avoids network overhead entirely, making it excellent for low-latency, high-throughput scenarios where the MCP server runs within the same execution environment as the AI model. SSE (Server-Sent Events) is designed for pushing real-time updates from the server to the client over HTTP, which is beneficial for interactive AI experiences requiring continuous streams of data. However, it introduces HTTP overhead and is generally not as low-latency as direct stdio communication for tightly coupled systems. The question specifically asks about a critical trade-off for high-throughput, low-latency interactions, and stdio directly addresses this by minimizing communication overhead when processes are co-located. While SSE is good for real-time updates, its HTTP-based nature adds latency compared to direct process communication. WebSockets are indeed powerful but are not one of the options presented as a core choice here's context for the transport layer, and even then, stdio can be lower latency for same-machine communication."
-    },
-    {
-      "question": "In a production Model Context Protocol (MCP) server handling diverse LLM clients and tools, what is the primary operational benefit of strict Zod schema validation for `MCPRequest` and `MCPResponse` payloads?",
-      "options": [
-        "It primarily serves as a development-time type-checking mechanism, with limited impact on runtime robustness.",
-        "It ensures that all incoming requests conform to expected structures, preventing malformed data from reaching core logic and causing runtime errors or security vulnerabilities.",
-        "It automatically transforms invalid data into a valid format, reducing the need for manual error handling.",
-        "It significantly reduces the overall latency of request processing by pre-compiling schemas.",
-        "It is mainly useful for generating documentation for the API, not for runtime enforcement."
+        "Zod schemas cannot be serialized over stdio.",
+        "Calling `console.log()` (or a library printing to `stdout`) writes non-JSON-RPC text into the `stdout` stream; logs must go strictly to `stderr` via `console.error()`.",
+        "`NodeNext` requires CommonJS `require()` for stdio.",
+        "Claude Desktop only supports Python MCP servers."
       ],
       "correctAnswer": 1,
-      "explanation": "Strict schema validation with Zod (or similar libraries) is crucial in production for several reasons. Its primary benefit is to act as a robust gatekeeper for incoming data. By validating `MCPRequest` objects against defined schemas, the server can immediately reject malformed or unexpected inputs. This prevents invalid data from propagating deeper into the application logic, which could lead to runtime errors, unexpected behavior, data corruption, or even security vulnerabilities (e.g., injection attacks if input types are not strictly enforced). It ensures that the core business logic only operates on data that adheres to the expected contract, making the system more resilient and predictable, especially when dealing with diverse and potentially untrusted inputs from various AI models or clients. While it does aid in development-time type checking and documentation, its most critical role in production is runtime data integrity and error prevention."
+      "explanation": "In MCP stdio transport, `stdout` is strictly reserved for JSON-RPC 2.0 protocol frames. Any `console.log()` output corrupts the stream - always log diagnostics to `stderr`."
+    },
+    {
+      "question": "Why should you pass `sessionIdGenerator: undefined` to `StreamableHTTPServerTransport` when deploying an MCP server to autoscaled Google Cloud Run without shared session storage?",
+      "options": [
+        "Cloud Run blocks HTTP `POST` requests if a session ID exists.",
+        "Stateless mode creates a fresh transport per HTTP request so load-balanced requests hitting different Cloud Run replicas never fail with missing in-memory session errors.",
+        "It disables Zod input validation for faster latency.",
+        "It automatically enables mTLS certificates."
+      ],
+      "correctAnswer": 1,
+      "explanation": "When multiple Cloud Run instances sit behind a load balancer without sticky sessions or shared storage, an in-memory session map fails whenever request 2 hits a different replica. Stateless Streamable HTTP avoids affinity issues completely."
     }
   ]
 } />
 
-
 ## You Might Also Like
 
-- [Building a Custom MCP Client: Connecting Any LLM to Multiple Model Context Protocol Servers](/en/blog/building-custom-mcp-client-runtime)
+- [Building Your First MCP Server from Scratch: The Complete Python & Claude Guide](/en/blog/mcp)
 - [Building Production MCP Servers on Cloudflare Workers, KV & Durable Objects](/en/blog/cloudflare-workers-mcp-server-production)
-- [Serverless Edge AI with Cloudflare Workers: D1, Vectorize & Streaming RAG Guide (2026)](/en/blog/cloudflare-workers-d1-vectorize-edge-ai)
-- [Understanding Retrieval-Augmented Generation (RAG)](/en/blog/understanding-rag)
-
-
-## Frequently Asked Questions
-
-### Q1: How do I add a new custom tool or resource to my MCP server?
-
-**A1**:
-1.  **Define Schema**: Create a Zod schema for the tool's input and output (or resource's ID and data) in `src/schemas.ts`. Extend `ToolDefinitionSchema` or `ResourceDefinitionSchema`.
-2.  **Implement Logic**: Write an asynchronous function in `src/handlers.ts` that takes the parsed input and returns the output.
-3.  **Register Executor**: Add your new function to the `toolExecutors` or `resourceFetchers` map in `src/handlers.ts`.
-4.  **Update Capabilities**: Add your `ToolDefinition` or `ResourceDefinition` to the `serverCapabilities` array in `src/handlers.ts` so clients can discover it.
-5.  **Rebuild and Deploy**: Rebuild your Docker image and redeploy to Cloud Run.
-
-### Q2: Can I use WebSockets instead of SSE for bidirectional streaming?
-
-**A2**: While MCP itself is transport-agnostic, the `@modelcontextprotocol/sdk` currently provides specific helpers for stdio and SSE. WebSockets would require a custom implementation of the transport layer. You would need to:
-1.  Set up a WebSocket server (e.g., using `ws` library with Express).
-2.  Implement message framing (e.g., JSON messages with `type` and `payload` fields) over the WebSocket.
-3.  Adapt `handleMCPRequest` to process incoming WebSocket messages and send responses back over the same connection.
-This is feasible but requires more manual work than the provided SSE/stdio examples.
-
-### Q3: How do I manage secrets (e.g., API keys for external tools) in a Cloud Run MCP server?
-
-**A3**:
-1.  **Cloud Secret Manager**: Store secrets in Google Cloud Secret Manager.
-2.  **Grant Access**: Grant the Cloud Run service account (`<YOUR_PROJECT_ID>@appspot.gserviceaccount.com` by default) the `Secret Manager Secret Accessor` role on the specific secrets.
-3.  **Mount as Environment Variables**: Configure Cloud Run to mount secrets as environment variables during deployment:
-    ```bash
-    gcloud run deploy mcp-server-ts ... \
-      --set-secrets=EXTERNAL_API_KEY=EXTERNAL_API_KEY:latest \
-      ...
-    ```
-    Your application can then access `process.env.EXTERNAL_API_KEY`.
-4.  **Direct Access (less common)**: Alternatively, your application can directly call the Secret Manager API using the Google Cloud client libraries, but environment variables are generally simpler for configuration.
-
-### Q4: What if my tool execution takes longer than the Cloud Run request timeout?
-
-**A4**: For long-running operations (e.g., complex ML model inference, large data processing), direct synchronous execution within the MCP request is not suitable. Consider these patterns:
-1.  **Asynchronous Task Queue**: The MCP server initiates a long-running task (e.g., by publishing a message to Google Cloud Pub/Sub or creating a Cloud Tasks entry). It then immediately returns an `MCPResponse` indicating the task has been accepted, possibly with a `task_id`.
-2.  **Polling**: The client can then periodically poll a separate endpoint on your MCP server (or another service) with the `task_id` to check for completion and retrieve results.
-3.  **Webhooks**: The long-running task, once complete, can send a webhook notification to a dedicated endpoint on your MCP server (or another service) to push results back to the client if the client maintains a persistent connection or has a way to receive asynchronous updates.
-This decouples the request-response cycle from the actual execution time.
-
-### Q5: How can I test my stdio server locally?
-
-**A5**: You can pipe JSON data to its `stdin`.
-
-1.  **Compile the server**: `npm run build`
-2.  **Prepare a request file**:
-    ```json
-    // request.json
-    {
-      "request_id": "test-stdio-1",
-      "tool_calls": [
-        { "call_id": "call-stdio-1", "name": "search", "input": { "query": "stdio transport" } }
-      ]
-    }
-    ```
-3.  **Test your server interactively with the official MCP Inspector**:
-    ```bash
-    # Launch the official visual MCP Inspector
-    npx @modelcontextprotocol/inspector node dist/stdioServer.js
-    ```
-    This opens a browser interface at `http://localhost:5173` where you can inspect capabilities, list tools, and execute test payloads with zero manual JSON formatting.
-
-    Alternatively, to test raw stdio manually with length-prefixed framing:
-    ```bash
-    # In another terminal:
-    # Get the length of the JSON string
-    # echo '{"request_id":"test-stdio-1","tool_calls":[{"call_id":"call-stdio-1","name":"search","input":{"query":"stdio transport"}}]}' | wc -c
-    # (Let's say it's 123 bytes)
-    # Then send:
-    echo -n -e '\x00\x00\x00\x7B{"request_id":"test-stdio-1","tool_calls":[{"call_id":"call-stdio-1","name":"search","input":{"query":"stdio transport"}}]}' | node dist/index.js
-    # Note: The \x00\x00\x00\x7B represents the 4-byte big-endian message length prefix (0x7B = 123 bytes).
-    ```
+- [Remote MCP Server with Streamable HTTP & OAuth 2.1 in Production](/en/blog/remote-mcp-server-streamable-http-production)
+- [Building Reliable AI Agents with MCP: The Complete Guide](/en/blog/building-reliable-ai-agents-with-mcp)

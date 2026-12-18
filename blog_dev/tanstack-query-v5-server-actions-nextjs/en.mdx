@@ -2,19 +2,21 @@
 title: 'TanStack Query v5 with Next.js 15: Optimistic Updates, Cache Sync & Server Actions'
 images: ['/static/images/tanstack-query-v5-server-actions-nextjs.webp']
 date: '2026-10-01'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-18'
 tags: ["nextjs", "react", "frontend", "performance"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Intermediate"
 programmingLanguage: "TypeScript"
-summary: 'Integrating TanStack Query v5 with Next.js 15 Server Actions: optimistic updates, query invalidation, and seamless cache synchronization.'
+summary: 'Production integration of TanStack Query v5 with Next.js 15+: SSR-safe getQueryClient, HydrationBoundary + dehydrate, v5 single-object API (isPending, gcTime), and authenticated Server Actions via useMutation.'
 ---
 
-This guide details the integration of TanStack Query v5 with Next.js 15 App Router and Server Actions, focusing on advanced patterns for optimistic UI, cache synchronization, and efficient data fetching. We will cover resilient optimistic updates with automatic rollback, server-side state dehydration/hydration, and robust infinite scrolling implementations.
+Pairing **TanStack Query v5** with **Next.js 15+ App Router** gives you the best of both worlds: instant server-rendered initial HTML via `HydrationBoundary`, plus client-side background refetching, deduplication, infinite scrolling, and resilient optimistic mutations.
 
-<AudioPlayer src="/static/audio/tanstack-query-v5-server-actions-nextjs.mp3" title="Listen to this article" />
+However, naive setups introduce two notorious production bugs: creating a module-level `QueryClient` singleton that **leaks private user cache across concurrent SSR requests**, and calling `'use server'` Server Actions inside `useQuery` reads (which forces sequential `POST` waterfalls). This guide shows the exact production architecture for Next.js 15+ and TanStack Query v5.
+
+<AudioPlayer src="/static/audio/tanstack-query-v5-server-actions-nextjs.mp3" title="Listen to this article" voice="Google Cloud en-US-Neural2-F" />
 
 <InteractiveToolCard tool="curl" />
 
@@ -33,552 +35,389 @@ This guide details the integration of TanStack Query v5 with Next.js 15 App Rout
   ]}
 />
 
-## Architectural Overview
+## Architectural Overview: Reads vs. Writes
 
-Next.js 15's App Router and Server Actions introduce a paradigm shift in data fetching and mutation. Server Actions enable direct server-side function calls from client components, simplifying data mutations. TanStack Query, conversely, manages client-side data fetching, caching, and synchronization. The challenge lies in orchestrating these two systems to provide a consistent, performant user experience, especially when dealing with mutations that affect shared data.
-
-The core principle is to leverage Server Actions for mutations and `revalidatePath`/`revalidateTag` for server-side cache invalidation, while using TanStack Query for client-side data management, including optimistic updates and local cache invalidation.
+Keep a crisp separation between reads and writes:
+- **Initial Server Reads:** Prefetch directly from your Data Access Layer (DAL) inside a Server Component (`queryClient.prefetchQuery`) and stream the dehydrated state via `<HydrationBoundary state={dehydrate(queryClient)}>`.
+- **Client Refetches & Infinite Scroll:** Fetch from parallelizable `GET` Route Handlers (`/api/posts`), never from `'use server'` Server Actions (which execute sequentially as `POST` requests).
+- **Mutations:** Invoke authenticated, Zod-validated `'use server'` Server Actions from TanStack Query's `useMutation({ mutationFn })`, apply optimistic updates in `onMutate`, roll back safely in `onError`, and synchronize both caches (`revalidateTag` on the server + `invalidateQueries` on the client).
 
 ```mermaid
-graph TD
-    A[Client Component] --> B{User Action: Mutate Data};
-    B --> C[TanStack Query `useMutation`];
-    C --> D[Optimistic Update (Client Cache)];
-    C --> E[Server Action Call];
-    E --> F[Server-side Logic (DB Update)];
-    F --> G[Next.js `revalidatePath`/`revalidateTag`];
-    G --> H[Next.js Data Cache Invalidated];
-    F --> I[Return Response];
-    I --> J[TanStack Query `onSuccess`/`onError`];
-    J --> K[Client Cache Invalidation/Refetch];
-    D -- Rollback on Error --> K;
-    H -- Subsequent Request --> L[Fresh Data from Server];
-    K -- Subsequent Client Render --> M[Updated UI];
+flowchart TD
+    RSC["Server Component (prefetchQuery + dehydrate)"] --> HB["HydrationBoundary (Zero Initial Spinner)"]
+    HB --> UI["Client Component (useQuery + useMutation)"]
+    UI -->|"Reads / Refetches"| GET["GET /api/posts Route Handler (Parallel)"]
+    UI -->|"Optimistic Write (onMutate)"| CACHE["TanStack Query Client Cache"]
+    UI -->|"Mutation (mutationFn)"| SA["Server Action ('use server' + DAL Auth + Zod)"]
+    SA --> DB["Database Write + revalidateTag('posts')"]
+    DB -->|"onError -> Rollback / onSettled -> invalidateQueries"| CACHE
 ```
 
-## Initial Setup and Dehydration
+## 1. SSR-Safe `QueryClient` Setup (Never Share Across Requests)
 
-To ensure a seamless user experience, especially on initial page loads, we dehydrate the TanStack Query cache on the server and rehydrate it on the client. This prevents a loading spinner on the first render for data that could have been fetched during SSR/SSG.
+In Next.js App Router, Client Components are still pre-rendered on the server during SSR. **Never create `const queryClient = new QueryClient()` at module top level inside `providers.tsx`**, or User A's prefetched queries can leak into User B's SSR pass.
 
-First, set up the `QueryClientProvider` and `HydrationBoundary`.
+Use the official `isServer` factory pattern with TanStack Query v5 options (`staleTime` and `gcTime`, which replaced v4's `cacheTime`):
 
-```tsx filename="app/providers.tsx"
-'use client';
+```tsx
+// app/get-query-client.ts
+import { isServer, QueryClient } from '@tanstack/react-query';
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { HydrationBoundary, dehydrate } from '@tanstack/react-query';
-import React from 'react';
-
-// Create a client
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      // Aggressively refetch on mount to ensure data freshness,
-      // especially after server-side revalidation.
-      staleTime: 5 * 1000, // 5 seconds
-      refetchOnWindowFocus: true,
-      refetchOnMount: true,
-      refetchOnReconnect: true,
+function makeQueryClient() {
+  return new QueryClient({
+    defaultOptions: {
+      queries: {
+        // Avoid immediate client refetch right after SSR hydration
+        staleTime: 60 * 1000, // 60 seconds
+        gcTime: 10 * 60 * 1000, // Retain inactive cache for 10 minutes (v5 name for cacheTime)
+      },
     },
-  },
-});
+  });
+}
 
-export function Providers({ children }: { children: React.ReactNode }) {
-  return (
-    <QueryClientProvider client={queryClient}>
-      <HydrationBoundary state={dehydrate(queryClient)}>
-        {children}
-      </HydrationBoundary>
-    </QueryClientProvider>
-  );
+let browserQueryClient: QueryClient | undefined;
+
+export function getQueryClient() {
+  if (isServer) {
+    // Server: ALWAYS create a fresh QueryClient per request
+    return makeQueryClient();
+  }
+  // Browser: reuse one singleton across renders and Suspense boundaries
+  if (!browserQueryClient) {
+    browserQueryClient = makeQueryClient();
+  }
+  return browserQueryClient;
 }
 ```
 
-Then, in your root layout or a specific page, prefetch data and dehydrate the state.
+```tsx
+// app/providers.tsx
+'use client';
 
-```tsx filename="app/layout.tsx"
-import { QueryClient, HydrationBoundary, dehydrate } from '@tanstack/react-query';
-import { Providers } from './providers';
-import { getPosts } from '@/lib/data'; // Example data fetching function
+import type { ReactNode } from 'react';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { getQueryClient } from './get-query-client';
 
-export default async function RootLayout({
-  children,
-}: {
-  children: React.ReactNode;
-}) {
-  const queryClient = new QueryClient();
+export function Providers({ children }: { children: ReactNode }) {
+  const queryClient = getQueryClient();
+  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+}
+```
 
-  // Prefetch data on the server
+### Server Prefetching with `HydrationBoundary` + `dehydrate`
+
+Inside your Server Component page, instantiate a fresh `QueryClient` (via `getQueryClient()`), prefetch directly from your server DAL, and wrap the client subtree in `<HydrationBoundary>`:
+
+```tsx
+// app/posts/page.tsx (Server Component)
+import { HydrationBoundary, dehydrate } from '@tanstack/react-query';
+import { getQueryClient } from '@/app/get-query-client';
+import { listPostsFromDb } from '@/lib/dal/posts';
+import { PostsBoard } from './PostsBoard';
+
+export default async function PostsPage() {
+  const queryClient = getQueryClient();
+
   await queryClient.prefetchQuery({
     queryKey: ['posts'],
-    queryFn: getPosts,
+    queryFn: () => listPostsFromDb(),
   });
 
   return (
-    <html lang="en">
-      <body>
-        <Providers>
-          <HydrationBoundary state={dehydrate(queryClient)}>
-            {children}
-          </HydrationBoundary>
-        </Providers>
-      </body>
-    </html>
+    <HydrationBoundary state={dehydrate(queryClient)}>
+      <PostsBoard />
+    </HydrationBoundary>
   );
 }
 ```
 
-Note the nested `HydrationBoundary`. The outer one in `layout.tsx` hydrates data prefetched during SSR for the initial page load. The inner one in `providers.tsx` is technically redundant for the initial load but ensures that any subsequent client-side navigation or component mounts within the `Providers` context can still leverage hydration if `dehydrate(queryClient)` were to be called again in a different context (e.g., a nested layout). For a typical setup, the outer `HydrationBoundary` is sufficient.
+## 2. Hardened Server Action + Optimistic `useMutation` (TanStack Query v5)
 
-## Optimistic Updates with Server Actions
+Every `'use server'` function is a public `POST` endpoint. Always verify the user session in your Data Access Layer (DAL) and validate inputs with Zod before writing to the database and calling `revalidateTag`:
 
-Optimistic updates provide immediate UI feedback, enhancing perceived performance. When a user performs an action (e.g., adding a post), the UI updates instantly, assuming the action will succeed. If the server action fails, the UI rolls back to its previous state.
-
-Consider a scenario where users can add new posts.
-
-```tsx filename="app/actions.ts"
+```ts
+// app/actions/post-actions.ts
 'use server';
 
-import { revalidatePath, revalidateTag } from 'next/cache';
-import { Post } from '@/lib/types'; // Assume Post type is defined
+import { revalidateTag } from 'next/cache';
+import { z } from 'zod';
+import { getVerifiedSession } from '@/lib/dal';
+import { db } from '@/lib/db';
 
-let posts: Post[] = [
-  { id: '1', title: 'Initial Post', content: 'This is the first post.' },
-];
-let nextId = 2;
+const createPostSchema = z.object({
+  title: z.string().trim().min(3).max(140),
+  content: z.string().trim().min(5).max(5000),
+});
 
-export async function addPostAction(title: string, content: string): Promise<Post> {
-  // Simulate network delay
-  await new Promise((resolve) => setTimeout(resolve, Math.random() * 1000 + 500));
-
-  // Simulate an error 20% of the time
-  if (Math.random() < 0.2) {
-    throw new Error('Failed to add post: Network error or server issue.');
-  }
-
-  const newPost: Post = { id: String(nextId++), title, content };
-  posts.unshift(newPost); // Add to the beginning for easier optimistic update
-  console.log('Server: Added post', newPost);
-
-  // Invalidate Next.js cache for the path where posts are displayed
-  revalidatePath('/posts');
-  revalidateTag('posts'); // Invalidate a specific tag if used
-
-  return newPost;
+export interface Post {
+  id: string;
+  title: string;
+  content: string;
 }
 
-export async function getPosts(): Promise<Post[]> {
-  // Simulate network delay
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  return posts;
+export async function createPostAction(input: {
+  title: string;
+  content: string;
+}): Promise<Post> {
+  const session = await getVerifiedSession();
+  if (!session) {
+    throw new Error('Unauthorized: please sign in.');
+  }
+
+  const parsed = createPostSchema.safeParse(input);
+  if (!parsed.success) {
+    throw new Error(parsed.error.issues[0]?.message ?? 'Invalid post payload.');
+  }
+
+  const created = await db.post.create({
+    data: {
+      title: parsed.data.title,
+      content: parsed.data.content,
+      authorId: session.userId,
+    },
+    select: { id: true, title: true, content: true },
+  });
+
+  revalidateTag('posts');
+  return created;
 }
 ```
 
-Now, the client component:
+Now wire the Client Component using TanStack Query v5's single-object hooks - notice `mutation.isPending` (v5 renamed mutation `isLoading` to `isPending`), `useQuery` reading from the `GET /api/posts` Route Handler, and safe rollback in `onError`:
 
-```tsx filename="app/posts/page.tsx"
+```tsx
+// app/posts/PostsBoard.tsx
 'use client';
 
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { addPostAction, getPosts } from '@/app/actions';
-import { Post } from '@/lib/types'; // Assume Post type is defined
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { createPostAction, type Post } from '@/app/actions/post-actions';
 
-export default function PostsPage() {
+async function fetchPosts(): Promise<Post[]> {
+  const res = await fetch('/api/posts');
+  if (!res.ok) throw new Error('Failed to fetch posts');
+  return res.json();
+}
+
+export function PostsBoard() {
   const queryClient = useQueryClient();
   const [title, setTitle] = useState('');
   const [content, setContent] = useState('');
 
-  const { data: posts, isLoading, isError, error } = useQuery<Post[]>({
+  const { data: posts, isPending, isError, error } = useQuery({
     queryKey: ['posts'],
-    queryFn: getPosts,
+    queryFn: fetchPosts,
   });
 
   const addPostMutation = useMutation({
-    mutationFn: async ({ title, content }: { title: string; content: string }) => {
-      return addPostAction(title, content);
-    },
-    onMutate: async (newPostData) => {
-      // Cancel any outgoing refetches (so they don't overwrite our optimistic update)
+    mutationFn: (payload: { title: string; content: string }) => createPostAction(payload),
+    onMutate: async (newPost) => {
+      // 1. Cancel in-flight refetches so they cannot clobber our optimistic entry
       await queryClient.cancelQueries({ queryKey: ['posts'] });
 
-      // Snapshot the previous value
+      // 2. Snapshot current cache for rollback
       const previousPosts = queryClient.getQueryData<Post[]>(['posts']);
 
-      // Optimistically update to the new value
-      queryClient.setQueryData<Post[]>(['posts'], (old) => {
-        const tempId = `optimistic-${Date.now()}`; // Temporary ID for optimistic item
-        const optimisticPost: Post = { ...newPostData, id: tempId };
-        return old ? [optimisticPost, ...old] : [optimisticPost];
-      });
+      // 3. Optimistically prepend the item
+      const optimisticPost: Post = { id: `temp-${Date.now()}`, ...newPost };
+      queryClient.setQueryData<Post[]>(['posts'], (old) =>
+        old ? [optimisticPost, ...old] : [optimisticPost]
+      );
 
-      // Return a context object with the snapshotted value
       return { previousPosts };
     },
-    onError: (err, newPostData, context) => {
-      // If the mutation fails, use the context for an immediate rollback
-      console.error('Optimistic update failed:', err);
-      queryClient.setQueryData(['posts'], context?.previousPosts);
-      // Optionally, show a toast notification
-      alert(`Failed to add post: ${err.message}`);
+    onError: (_err, _variables, context) => {
+      // 4. Roll back cleanly if the Server Action throws
+      if (context?.previousPosts !== undefined) {
+        queryClient.setQueryData(['posts'], context.previousPosts);
+      }
     },
-    onSettled: () => {
-      // Always refetch after error or success:
-      // This ensures our client-side cache is eventually consistent with the server.
-      // It also handles cases where the server-side revalidation might not immediately
-      // propagate to the client's data fetching mechanism (e.g., if the client
-      // is still using stale data from its own cache).
-      queryClient.invalidateQueries({ queryKey: ['posts'] });
-    },
-    onSuccess: (data) => {
-      // Optionally, if the server returns the full updated list or a specific ID,
-      // you could update the optimistic item with the real ID.
-      // For simplicity, `onSettled`'s `invalidateQueries` handles this.
-      console.log('Post added successfully:', data);
+    onSuccess: () => {
       setTitle('');
       setContent('');
     },
+    onSettled: () => {
+      // 5. Reconcile client cache with server truth after revalidateTag('posts')
+      queryClient.invalidateQueries({ queryKey: ['posts'] });
+    },
   });
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!title || !content) return;
+    if (!title.trim() || !content.trim()) return;
     addPostMutation.mutate({ title, content });
   };
 
-  if (isLoading) return <div>Loading posts...</div>;
-  if (isError) return <div>Error: {error?.message}</div>;
+  if (isPending) return <p>Loading posts...</p>;
+  if (isError) return <p className="text-red-600">Error: {error.message}</p>;
 
   return (
-    <div className="max-w-2xl mx-auto p-4">
-      <h1 className="text-2xl font-bold mb-4">Posts</h1>
-
-      <form onSubmit={handleSubmit} className="mb-8 p-4 border rounded-lg shadow-sm">
-        <h2 className="text-xl font-semibold mb-3">Add New Post</h2>
-        <div className="mb-3">
-          <label htmlFor="title" className="block text-sm font-medium text-gray-700">Title</label>
-          <input
-            type="text"
-            id="title"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            className="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm p-2"
-            disabled={addPostMutation.isPending}
-          />
-        </div>
-        <div className="mb-3">
-          <label htmlFor="content" className="block text-sm font-medium text-gray-700">Content</label>
-          <textarea
-            id="content"
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-            rows={3}
-            className="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 sm:text-sm p-2"
-            disabled={addPostMutation.isPending}
-          ></textarea>
-        </div>
+    <div className="max-w-2xl mx-auto p-4 space-y-6">
+      <form onSubmit={handleSubmit} className="space-y-3 border rounded-lg p-4">
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="Post title"
+          disabled={addPostMutation.isPending}
+          className="w-full border rounded p-2"
+        />
+        <textarea
+          value={content}
+          onChange={(e) => setContent(e.target.value)}
+          placeholder="Write something..."
+          rows={3}
+          disabled={addPostMutation.isPending}
+          className="w-full border rounded p-2"
+        />
         <button
           type="submit"
-          className="inline-flex justify-center py-2 px-4 border border-transparent shadow-sm text-sm font-medium rounded-md text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500"
           disabled={addPostMutation.isPending}
+          className="px-4 py-2 rounded bg-indigo-600 text-white disabled:opacity-50"
         >
-          {addPostMutation.isPending ? 'Adding...' : 'Add Post'}
+          {addPostMutation.isPending ? 'Publishing...' : 'Publish Post'}
         </button>
         {addPostMutation.isError && (
-          <p className="text-red-500 text-sm mt-2">Error: {addPostMutation.error?.message}</p>
+          <p className="text-red-600 text-sm">{addPostMutation.error.message}</p>
         )}
       </form>
 
-      <div className="space-y-4">
-        {posts?.map((post) => (
-          <div key={post.id} className="p-4 border rounded-lg shadow-sm bg-white">
-            <h3 className="text-lg font-semibold">{post.title}</h3>
+      <ul className="space-y-3">
+        {posts.map((post) => (
+          <li key={post.id} className="border rounded-lg p-4">
+            <h3 className="font-semibold">{post.title}</h3>
             <p className="text-gray-600">{post.content}</p>
-          </div>
+          </li>
         ))}
-      </div>
+      </ul>
     </div>
   );
 }
 ```
 
-### Key aspects of the optimistic update:
+## 3. Infinite Scrolling with `useInfiniteQuery` (v5 `initialPageParam`)
 
-1.  **`onMutate`**:
-    *   `queryClient.cancelQueries`: Prevents any ongoing background refetches from overwriting our optimistic update.
-    *   `queryClient.getQueryData`: Snapshots the current data before modification. This is crucial for rollback.
-    *   `queryClient.setQueryData`: Immediately updates the client-side cache with the new, optimistically added item. A temporary ID (`optimistic-${Date.now()}`) is used to distinguish it from server-confirmed items.
-    *   Returns `previousPosts` in a context object, which is passed to `onError`.
+In TanStack Query v5, `initialPageParam` is **required** on `useInfiniteQuery`. Fetch pages via a `GET` Route Handler (cursor-based pagination scales far better than offset slicing) and prefetch only the first page during SSR:
 
-2.  **`onError`**:
-    *   If the `addPostAction` fails, `onError` is called.
-    *   `queryClient.setQueryData` is used with `context.previousPosts` to revert the client-side cache to its state before the optimistic update.
-
-3.  **`onSettled`**:
-    *   This callback runs regardless of success or failure.
-    *   `queryClient.invalidateQueries({ queryKey: ['posts'] })`: Marks the `['posts']` query as stale. This triggers a background refetch, ensuring the client-side cache eventually reflects the true server state. This is critical for synchronizing with `revalidatePath`/`revalidateTag` on the server. Even if the server successfully revalidated its cache, the client needs to refetch to get the latest data.
-
-## Infinite Scrolling with `useInfiniteQuery`
-
-Implementing infinite scrolling requires careful handling of data aggregation and preventing hydration mismatches. `useInfiniteQuery` from TanStack Query is ideal for this.
-
-```tsx filename="app/actions.ts"
-// ... (previous actions)
-
-export async function getPaginatedPosts(pageParam: number, limit: number = 5): Promise<{ posts: Post[]; nextPage: number | undefined }> {
-  await new Promise((resolve) => setTimeout(resolve, 500)); // Simulate network delay
-
-  const startIndex = (pageParam - 1) * limit;
-  const endIndex = startIndex + limit;
-  const paginatedPosts = posts.slice(startIndex, endIndex);
-
-  const nextPage = endIndex < posts.length ? pageParam + 1 : undefined;
-
-  return { posts: paginatedPosts, nextPage };
-}
-```
-
-```tsx filename="app/infinite-posts/page.tsx"
+```tsx
 'use client';
 
 import { useInfiniteQuery } from '@tanstack/react-query';
-import { getPaginatedPosts } from '@/app/actions';
-import { Post } from '@/lib/types';
-import { useEffect, useRef } from 'react';
+import type { Post } from '@/app/actions/post-actions';
 
-export default function InfinitePostsPage() {
+interface PostsPageResponse {
+  items: Post[];
+  nextCursor: string | null;
+}
+
+export function InfinitePostsFeed() {
   const {
     data,
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
-    isLoading,
+    isPending,
     isError,
-    error,
-  } = useInfiniteQuery({
-    queryKey: ['infinitePosts'],
-    queryFn: ({ pageParam }) => getPaginatedPosts(pageParam as number),
-    initialPageParam: 1,
-    getNextPageParam: (lastPage) => lastPage.nextPage,
-    staleTime: 1000 * 60 * 5, // 5 minutes
-    gcTime: 1000 * 60 * 60, // 1 hour
+  } = useInfiniteQuery<PostsPageResponse>({
+    queryKey: ['posts', 'infinite'],
+    queryFn: async ({ pageParam }) => {
+      const cursor = pageParam ? `?cursor=${encodeURIComponent(String(pageParam))}` : '';
+      const res = await fetch(`/api/posts${cursor}`);
+      if (!res.ok) throw new Error('Failed to load page');
+      return res.json();
+    },
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor,
+    staleTime: 60 * 1000,
+    gcTime: 15 * 60 * 1000,
   });
 
-  const observerTarget = useRef<HTMLDivElement>(null);
+  if (isPending) return <p>Loading feed...</p>;
+  if (isError) return <p className="text-red-600">Could not load feed.</p>;
 
-  useEffect(() => {
-    if (!observerTarget.current) return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries[0].isIntersecting && hasNextPage && !isFetchingNextPage) {
-          fetchNextPage();
-        }
-      },
-      { threshold: 1 }
-    );
-
-    observer.observe(observerTarget.current);
-
-    return () => {
-      if (observerTarget.current) {
-        observer.unobserve(observerTarget.current);
-      }
-    };
-  }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
-
-  if (isLoading) return <div>Loading infinite posts...</div>;
-  if (isError) return <div>Error: {error?.message}</div>;
-
-  const allPosts = data?.pages.flatMap((page) => page.posts) || [];
+  const allPosts = data.pages.flatMap((page) => page.items);
 
   return (
-    <div className="max-w-2xl mx-auto p-4">
-      <h1 className="text-2xl font-bold mb-4">Infinite Posts</h1>
-      <div className="space-y-4">
-        {allPosts.map((post) => (
-          <div key={post.id} className="p-4 border rounded-lg shadow-sm bg-white">
-            <h3 className="text-lg font-semibold">{post.title}</h3>
-            <p className="text-gray-600">{post.content}</p>
-          </div>
-        ))}
-      </div>
-      <div ref={observerTarget} className="h-1 bg-transparent my-4" />
-      {isFetchingNextPage && <div className="text-center py-2">Loading more...</div>}
-      {!hasNextPage && allPosts.length > 0 && (
-        <div className="text-center py-2 text-gray-500">No more posts to load.</div>
+    <div className="space-y-4">
+      {allPosts.map((post) => (
+        <article key={post.id} className="border rounded p-4">
+          <h3 className="font-semibold">{post.title}</h3>
+          <p className="text-gray-600">{post.content}</p>
+        </article>
+      ))}
+      {hasNextPage && (
+        <button
+          onClick={() => fetchNextPage()}
+          disabled={isFetchingNextPage}
+          className="px-4 py-2 border rounded"
+        >
+          {isFetchingNextPage ? 'Loading more...' : 'Load more'}
+        </button>
       )}
     </div>
   );
 }
 ```
 
-### Hydration Mismatch Considerations for Infinite Scrolling
+## TanStack Query v4 -> v5 Quick Reference
 
-When using `useInfiniteQuery` with server-side rendering (SSR) or static site generation (SSG), a common pitfall is hydration mismatch. If you prefetch only the first page on the server, but the client-side `useInfiniteQuery` attempts to render more pages (e.g., due to a fast connection or pre-rendering logic), the server-rendered HTML will differ from the client-rendered HTML.
-
-**Strategy to avoid hydration mismatches:**
-
-1.  **Prefetch only the first page on the server.** This is the most common and safest approach. The client will then fetch subsequent pages.
-    ```tsx filename="app/infinite-posts/layout.tsx"
-    import { QueryClient, HydrationBoundary, dehydrate } from '@tanstack/react-query';
-    import { getPaginatedPosts } from '@/app/actions';
-    import { Providers } from '@/app/providers'; // Your existing providers
-
-    export default async function InfinitePostsLayout({
-      children,
-    }: {
-      children: React.ReactNode;
-    }) {
-      const queryClient = new QueryClient();
-
-      // Prefetch only the first page
-      await queryClient.prefetchInfiniteQuery({
-        queryKey: ['infinitePosts'],
-        queryFn: ({ pageParam }) => getPaginatedPosts(pageParam as number),
-        initialPageParam: 1,
-      });
-
-      return (
-        <Providers>
-          <HydrationBoundary state={dehydrate(queryClient)}>
-            {children}
-          </HydrationBoundary>
-        </Providers>
-      );
-    }
-    ```
-    This ensures the initial render is consistent. Subsequent pages are fetched client-side.
-
-2.  **Avoid prefetching multiple pages on the server unless absolutely necessary and you can guarantee consistent rendering.** If you prefetch multiple pages, ensure your client-side rendering logic for `useInfiniteQuery` can correctly reconstruct the same HTML structure based on the dehydrated state. This is complex and often leads to issues.
-
-## Cache Synchronization: `revalidatePath` vs. `revalidateTag`
-
-Next.js 15 offers two primary methods for invalidating its data cache:
-
-*   **`revalidatePath(path: string)`**: Invalidates the cache for a specific path. When the path is next requested, it will be re-rendered. Useful for pages that display data from a single source.
-*   **`revalidateTag(tag: string)`**: Invalidates the cache for all data fetched with a specific tag. This is more granular and powerful, allowing invalidation of data across multiple paths that share a common data source (e.g., all posts, all products).
-
-**When to use which:**
-
-| Feature          | `revalidatePath`                                  | `revalidateTag`                                    |
-| :--------------- | :------------------------------------------------ | :------------------------------------------------- |
-| **Granularity**  | Page-level                                        | Data-level (across pages)                          |
-| **Use Case**     | Update a specific page (e.g., `/blog/post-123`)   | Update all pages showing 'posts' or 'products'     |
-| **Setup**        | Automatic for `fetch` calls within a path         | Requires tagging `fetch` calls                     |
-| **Complexity**   | Simpler for isolated pages                        | More setup, but more flexible for shared data      |
-| **Impact**       | Re-renders the specified path on next request     | Re-renders all paths using the invalidated tag     |
-
-**Example with `revalidateTag`:**
-
-To use `revalidateTag`, you must tag your `fetch` requests. If you're using a custom data fetching layer (like our `getPosts` example), you'd typically wrap `fetch` or use a library that supports tagging. For Server Actions, `revalidateTag` works directly.
-
-```tsx filename="app/actions.ts"
-// ... (previous actions)
-
-// Example of how you might tag a fetch request if you were fetching directly
-// async function getPostsFromAPI(): Promise<Post[]> {
-//   const res = await fetch('https://api.example.com/posts', { next: { tags: ['posts'] } });
-//   if (!res.ok) throw new Error('Failed to fetch posts');
-//   return res.json();
-// }
-
-// Our current `getPosts` is a direct function call, so `revalidateTag`
-// in `addPostAction` directly invalidates the tag, assuming Next.js
-// tracks this for Server Actions. For `fetch` calls, explicit tagging is needed.
-// For simplicity in this example, `revalidateTag('posts')` is called,
-// implying that any data fetching mechanism that Next.js tracks under 'posts'
-// will be invalidated. In a real app, ensure your data fetching is tagged.
-```
-
-In our `addPostAction`, we use both `revalidatePath('/posts')` and `revalidateTag('posts')`. This provides a robust invalidation strategy:
-*   `revalidatePath('/posts')` ensures that the specific `/posts` page is re-rendered on the next request.
-*   `revalidateTag('posts')` would invalidate any other pages or components that might be fetching data tagged as 'posts'.
-
-On the client side, TanStack Query's `queryClient.invalidateQueries({ queryKey: ['posts'] })` ensures that the client's cache for `['posts']` is marked as stale, triggering a refetch. This refetch will then hit the Next.js server, which, due to `revalidatePath`/`revalidateTag`, will serve fresh data.
+| v4 Pattern (Legacy) | v5 Pattern (Current) | Notes |
+| :--- | :--- | :--- |
+| `useQuery(['posts'], fn, opts)` | `useQuery({ queryKey: ['posts'], queryFn: fn, ...opts })` | Single object signature required |
+| `mutation.isLoading` | `mutation.isPending` | Renamed for clarity (`isPending` = no data yet / running) |
+| `cacheTime: 300000` | `gcTime: 300000` | Reflects garbage collection of inactive entries |
+| `Hydrate` component | `HydrationBoundary` | Renamed for App Router streaming/hydration |
+| Optional `initialPageParam` | **Required `initialPageParam`** | Explicit cursor/page seed for `useInfiniteQuery` |
 
 ## Production Gotchas & Troubleshooting
 
-1.  **Stale Data After Server Action:**
-    *   **Symptom:** User performs an action, optimistic update works, but after the server action completes, the data reverts or doesn't update correctly.
-    *   **Cause:** Missing or incorrect `revalidatePath`/`revalidateTag` on the server, or missing `queryClient.invalidateQueries` on the client.
-    *   **Fix:** Ensure your Server Action explicitly calls `revalidatePath` for the affected page(s) and/or `revalidateTag` for relevant data tags. On the client, always call `queryClient.invalidateQueries` in `onSettled` or `onSuccess` of your `useMutation` to force a refetch.
-
-2.  **Hydration Mismatches (`Warning: Prop `className` did not match. Server: "..." Client: "..."`)**:
-    *   **Symptom:** Errors in the console related to `hydration` or `did not match`. Often occurs with infinite scrolling or dynamic content.
-    *   **Cause:** The HTML rendered on the server differs from what React renders on the client. This can happen if client-side effects (e.g., `useEffect` that modifies DOM, `Date.now()`, `Math.random()`) run before hydration, or if `useInfiniteQuery` prefetches different amounts of data on server vs. client.
-    *   **Fix:**
-        *   For infinite scrolling, only prefetch the *first* page on the server. Let the client fetch subsequent pages.
-        *   Ensure any client-only components that might cause mismatches are wrapped in `<ClientOnly>` or dynamically imported with `ssr: false`.
-        *   Avoid client-side specific logic (like `Date.now()`) in components rendered on the server.
-
-3.  **Over-fetching/Under-fetching on Initial Load:**
-    *   **Symptom:** Page loads with a spinner for data that should be available, or fetches too much data.
-    *   **Cause:** Incorrect `prefetchQuery` or `HydrationBoundary` setup.
-    *   **Fix:** Verify `queryClient.prefetchQuery` is called *before* `dehydrate(queryClient)`. Ensure `HydrationBoundary` wraps the components that consume the prefetched data. For infinite queries, only prefetch the first page.
-
-4.  **Optimistic Update Rollback Issues:**
-    *   **Symptom:** Optimistic update fails, but the UI doesn't revert, or reverts incorrectly.
-    *   **Cause:** Incorrect `onMutate` snapshotting or `onError` rollback logic.
-    *   **Fix:** Double-check that `onMutate` correctly captures `previousPosts` and that `onError` uses this snapshot to `setQueryData` back to the original state. Ensure `queryClient.cancelQueries` is called to prevent race conditions.
-
-5.  **Server Action Errors Not Propagating:**
-    *   **Symptom:** Server Action fails, but `useMutation`'s `onError` isn't triggered, or the error message is generic.
-    *   **Cause:** Server Action not explicitly throwing an `Error` object, or the error is caught and not re-thrown.
-    *   **Fix:** Ensure your Server Actions `throw new Error('...')` for failures. Next.js will then correctly propagate this error to the client-side `useMutation`'s `onError` callback.
-
+1. **Cross-user data leaks from a global `QueryClient`:** Never instantiate `new QueryClient()` at module scope on the server. Always use `isServer ? makeQueryClient() : browserSingleton`.
+2. **Immediate duplicate refetch right after SSR hydration:** Leaving `staleTime` at `0` causes the client to refetch immediately on mount even when `HydrationBoundary` just hydrated fresh server data. Set `staleTime` to at least 30–60 seconds.
+3. **Using `'use server'` actions inside `useQuery`:** Server Actions always issue `POST` requests and execute sequentially per session in Next.js, blocking concurrent reads and bypassing HTTP caches. Use `GET` Route Handlers for client reads and Server Actions for `useMutation` writes.
+4. **Forgetting `revalidateTag` on the server or `invalidateQueries` on the client:** You have two caches - Next.js's server cache and TanStack Query's client cache. Call `revalidateTag()` in the Server Action and `queryClient.invalidateQueries()` in `onSettled` so both stay synchronized.
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "In a Next.js 15 application using TanStack Query v5 and Server Actions, a user performs an action that triggers a data mutation. The application implements optimistic updates. Which of the following sequences best describes the flow of data and UI updates, ensuring resilience and data consistency?",
+      "question": "A Next.js 15 App Router team defines `const queryClient = new QueryClient()` at the top level of `app/providers.tsx` (`'use client'`). Why is this a critical security and correctness bug in production?",
       "options": [
-        "Client Component -> Server Action Call -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> TanStack Query `useMutation` -> Optimistic Update (Client Cache) -> Client Cache Invalidation/Refetch on success.",
-        "Client Component -> TanStack Query `useMutation` -> Optimistic Update (Client Cache) -> Server Action Call -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> TanStack Query `onSuccess`/`onError` (Client Cache Invalidation/Refetch or Rollback).",
-        "Client Component -> TanStack Query `useMutation` -> Server Action Call -> Optimistic Update (Client Cache) -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> Client Cache Invalidation/Refetch on success.",
-        "Client Component -> Optimistic Update (Client Cache) -> Server Action Call -> TanStack Query `useMutation` -> Server-side Logic (DB Update) -> Next.js `revalidatePath`/`revalidateTag` -> Client Cache Invalidation/Refetch on success."
+        "TanStack Query v5 disables `useMutation` when `QueryClient` is defined in a Client Component.",
+        "Client Components are still pre-rendered on the server during SSR; a module-level `QueryClient` singleton is shared across concurrent server requests and can leak User A's cached data into User B's HTML response.",
+        "Next.js refuses to compile `QueryClientProvider` without `cacheTime`.",
+        "It prevents `revalidateTag()` from running inside Server Actions."
       ],
       "correctAnswer": 1,
-      "explanation": "The correct sequence, as depicted in the architectural diagram, starts with the Client Component triggering a TanStack Query `useMutation`. This immediately performs an Optimistic Update on the client cache to provide instant UI feedback. Concurrently, the `useMutation` hook calls the Server Action, which handles the server-side logic, database update, and Next.js cache invalidation (`revalidatePath`/`revalidateTag`). Finally, based on the Server Action's response, TanStack Query's `onSuccess` or `onError` callbacks manage client cache invalidation/refetching or rollback of the optimistic update, ensuring data consistency."
+      "explanation": "In Next.js App Router, Client Components execute on the server during SSR. A module-level `QueryClient` persists in Node.js memory across requests, leaking private query data between users. Always create a new `QueryClient` per request when `isServer` is true and reuse a singleton only in the browser."
     },
     {
-      "question": "A Next.js 15 application uses TanStack Query v5 and Server Actions. To prevent a loading spinner on the initial page load for data managed by TanStack Query, what is the recommended approach?",
+      "question": "Why should you use a `GET` Route Handler (or direct server DAL in `prefetchQuery`) for TanStack Query `useQuery` reads, while reserving Next.js `'use server'` Server Actions for `useMutation` writes?",
       "options": [
-        "Implement client-side data fetching using `useEffect` and `useState` to fetch data immediately upon component mount.",
-        "Use `getServerSideProps` in a Page Router component to pre-fetch data and pass it as props to the client component.",
-        "Dehydrate the TanStack Query cache on the server and rehydrate it on the client.",
-        "Utilize Next.js 15's Partial Prerendering (PPR) to stream initial data while the client-side bundle loads."
+        "Server Actions cannot return JSON objects to TanStack Query.",
+        "Server Actions compile to `POST` endpoints that execute sequentially per client session and cannot leverage HTTP `GET` caching, causing client read waterfalls - whereas `GET` Route Handlers run in parallel and support `Cache-Control`.",
+        "`useMutation` only accepts `GET` requests in TanStack Query v5.",
+        "`HydrationBoundary` does not work with `GET` Route Handlers."
       ],
-      "correctAnswer": 2,
-      "explanation": "To ensure a seamless user experience, especially on initial page loads, we dehydrate the TanStack Query cache on the server and rehydrate it on the client. This prevents a loading spinner on the first render. While other options might fetch data, only server-side dehydration and client-side rehydration directly address the goal of pre-populating the TanStack Query cache to avoid initial loading states for data it manages."
+      "correctAnswer": 1,
+      "explanation": "Next.js queues `'use server'` Server Action calls sequentially per browser session and sends them as uncacheable `POST` requests. Using them for `useQuery` or `useInfiniteQuery` creates read waterfalls. Reserve Server Actions for mutations (`useMutation`) and use server DAL prefetching + `GET` Route Handlers for reads."
     }
   ]
 } />
 
-
 ## You Might Also Like
 
-- [React 19 Server Actions & Optimistic Updates (Zero Lag)](/en/blog/react-19-server-actions-optimistic-updates)
+- [Next.js 15 Server Actions vs Route Handlers: Deep Architectural Comparison](/en/blog/nextjs-15-server-actions-vs-route-handlers)
+- [Next.js 15 Cache Components & Server Actions: Complete Production Architecture Guide](/en/blog/nextjs-15-cache-components-server-actions-mastery)
+- [State Management in React 2026: Beyond Redux](/en/blog/react-state-2026)
 - [React 19 Actions in Practice: useActionState, useOptimistic & Server Action Resiliency](/en/blog/react-19-actions-useoptimistic-useactionstate)
-- [Handling Forms in Next.js 14: Server Actions vs Client Components](/en/blog/nextjs-forms-server-actions)
-- [Next.js 14: Debugging the Server-Client Boundary](/en/blog/nextjs-debugging-server-client-boundary)
-
 
 ## Frequently Asked Questions
 
-1.  **When should I use `revalidatePath` versus `revalidateTag`?**
-    Use `revalidatePath` when a mutation primarily affects the data displayed on a single, specific page. Use `revalidateTag` when a mutation affects data that might be displayed across multiple pages or components, allowing for more granular and efficient invalidation of shared data. For maximum robustness, you can use both if applicable, as shown in the example.
+### 1. Why did TanStack Query v5 rename `cacheTime` to `gcTime` and `isLoading` on mutations to `isPending`?
+`cacheTime` was often confused with `staleTime` - `gcTime` accurately describes how long inactive cached entries stay in memory before garbage collection. Similarly, `isPending` clearly signals an active mutation (or a query with no cached data yet) without conflicting with `isFetching`.
 
-2.  **How do I handle authentication and authorization with Server Actions and TanStack Query?**
-    Server Actions run on the server, so you can directly access server-side authentication contexts (e.g., from NextAuth.js, Clerk, or custom session management). Perform authorization checks *within* your Server Actions. If unauthorized, throw an error. TanStack Query's `useMutation` will catch this error in `onError`, allowing you to display appropriate UI feedback. For data fetching, `useQuery` can also call Server Actions, which can perform auth checks.
+### 2. How should I handle auth errors thrown from a Server Action in `useMutation`?
+Always verify the session inside your Server Action via your Data Access Layer (DAL) and throw an `Error` (or return a typed error result). TanStack Query's `onError` rolls back the optimistic snapshot via `context.previousPosts` and displays inline error feedback.
 
-3.  **Can I use TanStack Query for all data fetching, even for initial page loads on the server?**
-    Yes, absolutely. By using `queryClient.prefetchQuery` within your Next.js Server Components or `layout.tsx`/`page.tsx` files, and then dehydrating the state with `HydrationBoundary`, you can leverage TanStack Query's caching and data management for both server-side and client-side rendering, providing a unified data layer.
-
-4.  **What is the role of `staleTime` and `gcTime` in TanStack Query with Next.js?**
-    `staleTime` defines how long data is considered "fresh." While fresh, `useQuery` will not refetch on re-renders or component mounts. Once stale, it will refetch in the background. `gcTime` (garbage collection time) defines how long inactive queries remain in the cache before being garbage collected. In a Next.js app, `staleTime` helps reduce unnecessary network requests on client-side navigation, while `gcTime` manages memory usage. Adjust these based on your data's volatility and application's memory constraints.
-
-5.  **How do I manage complex form states with optimistic updates?**
-    For complex forms, consider using a form library like React Hook Form. When submitting, use `useMutation` as described. The form library manages the input state, and `useMutation` handles the submission, optimistic update, and error rollback. Clear the form fields in `onSuccess` of `useMutation`.
+### 3. Should I pass `dehydrate(queryClient)` into a second `<HydrationBoundary>` inside `providers.tsx`?
+No. Only place `<HydrationBoundary state={dehydrate(queryClient)}>` inside Server Components where you actually called `prefetchQuery` or `prefetchInfiniteQuery`. Dehydrating an empty client `queryClient` inside `providers.tsx` adds unnecessary overhead.

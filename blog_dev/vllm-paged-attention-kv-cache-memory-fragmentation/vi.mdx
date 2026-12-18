@@ -2,425 +2,323 @@
 title: "vLLM PagedAttention chuyên sâu: Phân mảnh bộ nhớ KV Cache, Prefill theo khối & Prefix Caching"
 images: ['/static/images/vllm-paged-attention-kv-cache-memory-fragmentation.webp']
 date: '2026-10-28'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "vllm", "llm", "performance", "python"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "Python"
-summary: "Hướng dẫn toàn diện phân tích chuyên sâu vLLM PagedAttention: phân mảnh bộ nhớ KV Cache, prefill theo khối và prefix caching với kiến trúc cấp độ sản xuất và các ví dụ mã."
+summary: "Cách vLLM PagedAttention giải quyết lãng phí bộ nhớ KV-cache: bảng khối phân trang ảo, Copy-on-Write khi lấy mẫu song song, Automatic Prefix Caching theo chuỗi hash, Chunked Prefill và toán học VRAM GQA chuẩn xác."
 ---
 
-PagedAttention của vLLM là một đổi mới nền tảng cho suy luận LLM hiệu quả, giải quyết các thách thức quản lý bộ nhớ quan trọng vốn có trong việc cấp phát bộ nhớ đệm KV. Hướng dẫn này phân tích các cơ chế của nó, tập trung vào phân trang bộ nhớ ảo, prefill theo khối và lưu trữ tiền tố tự động.
+Trước khi **PagedAttention** ra đời, các hệ thống phục vụ LLM gặp một nghịch lý khó chịu: một GPU 24 GB hoặc 80 GB vẫn văng lỗi `CUDA out of memory` trong khi **60%–80% bộ nhớ KV-cache đang nằm không**. Thủ phạm chính là việc cấp phát liên tục (contiguous pre-allocation) - dành sẵn một vùng đệm liên tiếp kích thước bằng `max_model_len` cho từng yêu cầu đang chạy, ngay cả khi yêu cầu đó chỉ sinh ra 40 token.
+
+**vLLM** phá vỡ nút thắt này bằng cách mượn cơ chế phân trang bộ nhớ ảo từ hệ điều hành. Kết hợp bảng khối **PagedAttention** với **Automatic Prefix Caching (APC)** và **Chunked Prefill**, vLLM biến vùng VRAM phân mảnh thành một pool dùng chung cho hàng chục luồng đồng thời.
+
+<Callout type="idea" title="Tóm tắt: PagedAttention thực sự thay đổi điều gì">
+- **Phân mảnh bên ngoài giảm về 0:** Các block KV vật lý (mặc định `16` token mỗi block) có thể nằm rải rác trong pool VRAM cấp phát trước; các chuỗi không cần vùng nhớ liền kề.
+- **Phân mảnh nội bộ được chặn chặt:** Tối đa chỉ lãng phí `block_size - 1` token ở block *cuối cùng* của mỗi chuỗi (khoảng 1%–4% trên các prompt thông thường), thay vì hàng nghìn token cấp phát dư.
+- **Chia sẻ block cực nhẹ:** Bộ đếm tham chiếu cho phép lấy mẫu song song (`n` lớn hơn `1`) dùng **Copy-on-Write** trên block cuối bị phân nhánh, còn `--enable-prefix-caching` chia sẻ các block tiền tố giống nhau giữa những yêu cầu hoàn toàn độc lập.
+- **Tránh các bẫy VRAM phổ biến:** `--gpu-memory-utilization` giới hạn **toàn bộ** bộ nhớ GPU của vLLM (trọng số + kích hoạt + CUDA graph + KV pool), và Llama 3.1 8B dùng **8 GQA KV head** (`128 KB/token` ở BF16), không phải 32 query head.
+</Callout>
 
 <AudioPlayer src="/static/audio/vllm-paged-attention-kv-cache-memory-fragmentation-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
+---
 
-## PagedAttention: Giải quyết phân mảnh bộ nhớ đệm KV
+## Phân mảnh nội bộ và phân mảnh bên ngoài trong KV Cache
 
-Các công cụ suy luận LLM truyền thống cấp phát bộ nhớ đệm KV liên tục cho mỗi chuỗi. Điều này dẫn đến hai vấn đề chính:
+Các engine cấp phát liên tục truyền thống gây ra ba dạng lãng phí bộ nhớ GPU:
+1. **Lãng phí do cấp phát dự phòng:** Vì chưa biết độ dài đầu ra khi yêu cầu mới đến, engine phải giữ sẵn `max_model_len` vị trí ngay từ đầu (ví dụ 8.192 token) dù chuỗi kết thúc sau 150 token.
+2. **Phân mảnh nội bộ:** Phần đuôi chưa dùng bên trong vùng đệm liên tiếp đã cấp phát không thể nhường cho yêu cầu khác đang chạy song song.
+3. **Phân mảnh bên ngoài:** Khi các chuỗi dài ngắn khác nhau kết thúc và giải phóng, VRAM trống bị xé lẻ thành nhiều khoảng rời rạc. Yêu cầu mới cần một khối liên tục 4.096 token sẽ thất bại dù tổng VRAM trống vẫn đủ.
 
-1.  **Phân mảnh nội bộ:** Khi các chuỗi có độ dài khác nhau, các khối liên tục được cấp phát trước thường vượt quá yêu cầu bộ nhớ đệm KV thực tế, gây lãng phí bộ nhớ GPU.
-2.  **Phân mảnh bên ngoài:** Khi các chuỗi hoàn thành và các chuỗi mới bắt đầu, không gian bộ nhớ bị phân mảnh thành các khối nhỏ, không liên tục, gây khó khăn cho việc cấp phát các khối liên tục lớn cho các chuỗi mới, dài hơn, ngay cả khi có đủ tổng bộ nhớ. Điều này phản ánh vấn đề phân mảnh bộ nhớ ảo cổ điển trong các hệ điều hành.
+**PagedAttention** loại bỏ phân mảnh bên ngoài và lãng phí dự phòng bằng cách cấp phát block vật lý **theo nhu cầu** khi từng token được sinh ra:
 
-PagedAttention giảm thiểu các vấn đề này bằng cách tách bộ nhớ đệm KV logic khỏi cấp phát bộ nhớ vật lý của nó, lấy cảm hứng từ phân trang bộ nhớ ảo.
+```mermaid
+flowchart LR
+    subgraph SeqA["Chuỗi A (36 token, block_size=16)"]
+        A0["Logical Block 0 (tok 0-15)"]
+        A1["Logical Block 1 (tok 16-31)"]
+        A2["Logical Block 2 (tok 32-35, dư 12 ô)"]
+    end
 
-### Tương tự phân trang bộ nhớ ảo
+    subgraph SeqB["Chuỗi B (Dùng chung Block 0, phân nhánh n=2)"]
+        B0["Logical Block 0 (tok 0-15)"]
+        B1["Logical Block 1 (tok 16-23)"]
+    end
 
-Trong một hệ điều hành, bộ nhớ ảo của một tiến trình được chia thành các trang có kích thước cố định, được ánh xạ tới các khung bộ nhớ vật lý. Các khung vật lý này không cần phải liên tục. PagedAttention áp dụng khái niệm này cho bộ nhớ đệm KV:
+    subgraph Pool["Pool KV vật lý không liên tục (VRAM)"]
+        P7["Physical Block 7 (ref_cnt=2, Tiền tố chung)"]
+        P19["Physical Block 19 (ref_cnt=1, Chuỗi A)"]
+        P3["Physical Block 3 (ref_cnt=1, Đuôi chuỗi A)"]
+        P12["Physical Block 12 (ref_cnt=1, CoW nhánh B)"]
+    end
 
-*   **Khối logic:** Bộ nhớ đệm KV cho một chuỗi được chia thành các "khối logic" có kích thước cố định. Mỗi khối logic lưu trữ trạng thái K và V cho một số lượng token cụ thể.
-*   **Khối vật lý:** Các khối logic này được ánh xạ tới các "khối vật lý" trong bộ nhớ GPU. Các khối vật lý là các vùng bộ nhớ có kích thước cố định.
-*   **Bảng khối:** Mỗi chuỗi duy trì một bảng khối, là một mảng ánh xạ các chỉ mục khối logic của nó tới các chỉ mục khối vật lý.
-
-Thiết kế này cho phép:
-
-*   **Cấp phát không liên tục:** Các khối vật lý cho một chuỗi có thể nằm rải rác trong bộ nhớ GPU.
-*   **Chia sẻ:** Nhiều chuỗi có thể chia sẻ các khối vật lý, đặc biệt đối với các tiền tố chung (lưu trữ tiền tố).
-*   **Thay đổi kích thước động:** Khi một chuỗi phát triển, các khối vật lý mới được cấp phát và ánh xạ tới các khối logic của nó mà không yêu cầu sao chép bộ nhớ hoàn chỉnh hoặc cấp phát lại một khối liên tục lớn hơn.
-
-### Cơ chế PagedAttention
-
-Cốt lõi của PagedAttention nằm ở cách tính toán attention được thực hiện. Thay vì lặp lại trên một bộ nhớ đệm KV liên tục, kernel attention được sửa đổi để:
-
-1.  **Tra cứu các khối vật lý:** Đối với mỗi token trong chuỗi truy vấn, kernel tham khảo bảng khối của chuỗi để xác định các khối vật lý tương ứng với bộ nhớ đệm KV của nó.
-2.  **Thu thập dữ liệu KV:** Sau đó, nó thu thập dữ liệu K và V từ các khối vật lý không liên tục này.
-3.  **Tính toán Attention:** Tính toán attention tiêu chuẩn tiến hành sử dụng dữ liệu đã thu thập.
-
-Sự gián tiếp này thêm một chi phí nhỏ nhưng cải thiện đáng kể việc sử dụng bộ nhớ và thông lượng bằng cách cho phép kích thước batch lớn hơn và giảm lãng phí bộ nhớ.
-
-```python
-import torch
-import vllm
-from vllm import LLM, SamplingParams
-
-# Initialize a vLLM engine with specific configurations
-# Using a smaller model for demonstration purposes
-# 'block_size' is crucial for PagedAttention. It defines the number of tokens
-# stored in each physical block. A smaller block_size reduces internal fragmentation
-# but increases block table overhead.
-# 'gpu_memory_utilization' controls the fraction of GPU memory reserved for KV cache.
-llm = LLM(
-    model="facebook/opt-125m",
-    trust_remote_code=True,
-    dtype="float16",
-    gpu_memory_utilization=0.90, # 90% of GPU memory for KV cache
-    block_size=16, # Each physical block stores 16 tokens
-    max_model_len=1024 # Max sequence length the model can handle
-)
-
-# Example of how PagedAttention manages KV cache
-# In a real scenario, vLLM's scheduler handles this internally.
-# This is a conceptual representation.
-
-# Assume a sequence 'seq_id_1' needs KV cache for 30 tokens.
-# With block_size=16, it will require ceil(30/16) = 2 physical blocks.
-# Let's say physical blocks 10 and 25 are allocated.
-# The block table for seq_id_1 would look like:
-# Logical Block 0 -> Physical Block 10
-# Logical Block 1 -> Physical Block 25
-
-# If 'seq_id_2' needs KV cache for 50 tokens.
-# It will require ceil(50/16) = 4 physical blocks.
-# Let's say physical blocks 3, 7, 12, 18 are allocated.
-# Logical Block 0 -> Physical Block 3
-# Logical Block 1 -> Physical Block 7
-# Logical Block 2 -> Physical Block 12
-# Logical Block 3 -> Physical Block 18
-
-# The key insight is that physical blocks 10, 25, 3, 7, 12, 18 are not contiguous
-# in GPU memory, but vLLM's PagedAttention kernel can efficiently access them.
-
-print(f"vLLM engine initialized with block_size={llm.llm_engine.scheduler.block_manager.block_size}")
-print(f"GPU memory utilization set to {llm.llm_engine.scheduler.block_manager.gpu_memory_utilization}")
-
-# Simulate a batch of requests
-prompts = [
-    "What is the capital of France?",
-    "Explain the concept of quantum entanglement in simple terms.",
-    "Write a short story about a robot who discovers art.",
-    "What are the benefits of using vLLM for LLM inference?",
-]
-
-sampling_params = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=128,
-    stop=["\n"]
-)
-
-# The actual KV cache management happens within this call.
-# PagedAttention dynamically allocates and deallocates physical blocks
-# as sequences are processed and completed.
-outputs = llm.generate(prompts, sampling_params)
-
-for prompt, output in zip(prompts, outputs):
-    print(f"Prompt: {prompt!r}")
-    print(f"Generated text: {output.outputs[0].text!r}\n")
-
-# To observe block allocation, one would need to instrument vLLM's internal
-# block manager. This is not directly exposed via the public API.
-# However, the performance benefits are evident in higher throughput.
+    A0 --> P7
+    A1 --> P19
+    A2 --> P3
+    B0 --> P7
+    B1 --> P12
 ```
 
-## Chunked Prefill: Ngăn chặn tình trạng thiếu tài nguyên tính toán
+Bên trong kernel CUDA/Triton tùy chỉnh của PagedAttention, phép tính attention đọc **Block Table** của chuỗi (mảng số nguyên gọn nhẹ ánh xạ chỉ số block logic `i` sang `physical_block_id`) và thu thập trực tiếp vector Key, Value từ các trang vật lý nằm rải rác trong GPU HBM.
 
-Suy luận LLM bao gồm hai giai đoạn riêng biệt:
+---
 
-1.  **Prefill (Xử lý lời nhắc):** Xử lý lời nhắc đầu vào để tạo bộ nhớ đệm KV ban đầu. Đây là một giai đoạn tốn nhiều tài nguyên tính toán, thường bị giới hạn bởi băng thông bộ nhớ đối với các lời nhắc dài.
-2.  **Decoding (Tạo token):** Tạo các token tiếp theo từng cái một, sử dụng bộ nhớ đệm KV hiện có. Điều này thường bị giới hạn bởi băng thông bộ nhớ do truy cập bộ nhớ đệm KV.
+## Copy-on-Write (CoW) so với Automatic Prefix Caching (APC)
 
-Trong một kịch bản nhiều yêu cầu, một yêu cầu prefill dài có thể độc chiếm GPU, khiến các yêu cầu ngắn hơn hoặc các bước decoding của các yêu cầu khác bị thiếu tài nguyên tính toán. Điều này dẫn đến độ trễ cao và giảm thông lượng.
+Hai cơ chế chia sẻ block trong vLLM rất hay bị nhầm lẫn. Chúng giải quyết các bài toán khác nhau ở cấp độ khác nhau:
 
-Chunked prefill giải quyết vấn đề này bằng cách chia nhỏ các yêu cầu prefill dài thành các "khối" nhỏ hơn, dễ quản lý hơn.
+### 1. Copy-on-Write cho lấy mẫu song song & Beam Search
+Giả sử bạn gửi một prompt với `SamplingParams(n=4)` để sinh 4 phương án trả lời. Cả 4 chuỗi con khởi đầu từ cùng một KV cache của prompt:
+- Mọi block vật lý dùng chung có `ref_count = 4`.
+- Khi mỗi nhánh con sinh ra token khác nhau vào **block cuối chưa đầy** đang dùng chung, vLLM kích hoạt **Copy-on-Write**: cấp phát một block vật lý mới cho nhánh rẽ, sao chép các token tiền tố đang nằm trong block cuối đó, giảm `ref_count` của block cũ và ghi token mới mà không ảnh hưởng tới các nhánh anh em.
+- Khi chuỗi đã có block đuôi riêng (`ref_count = 1`), các token tiếp theo được ghi nối tiếp trực tiếp không cần sao chép.
 
-### Cơ chế của Chunked Prefill
+### 2. Automatic Prefix Caching (`--enable-prefix-caching`)
+**Automatic Prefix Caching (APC)** chia sẻ các block KV giữa các yêu cầu HTTP *riêng biệt* - như lịch sử chat nhiều lượt, system prompt dùng chung hoặc hướng dẫn công cụ của agent:
+- **Băm chuỗi block đầy đủ (không phải Trie từng token):** vLLM băm từng **block đầy đủ** `block_size` token nối chuỗi với hash của block liền trước (`hash(prev_block_hash, block_tokens, extra_keys)`), rồi lưu vào bảng băm nội bộ.
+- **Tái sử dụng chỉ đọc không sao chép:** Khi yêu cầu mới khớp các hash block đầu, vLLM ánh xạ thẳng những block vật lý đã cache vào block table của nó (`ref_count += 1`). Phần hậu tố khác biệt chỉ cần cấp phát block mới phía sau tiền tố chung - không cần CoW sao chép tiền tố vì block cache đầy đủ là bất biến.
+- **Quy tắc ranh giới block:** Phần dư cuối prompt nhỏ hơn `block_size` (ví dụ 9 token cuối khi `block_size = 16`) sẽ *chưa* được cache cho đến khi đủ token lấp đầy block.
+- **Đào thải LRU:** Khi hết block vật lý trống, vLLM thu hồi các block tiền tố đang không được tham chiếu (`ref_count == 0`) theo thứ tự Ít được sử dụng gần đây nhất (LRU).
 
-Khi một lời nhắc dài đến:
+---
 
-1.  **Chia khối:** Lời nhắc được chia thành các phân đoạn có kích thước khối tối đa được xác định trước.
-2.  **Xử lý lặp đi lặp lại:** Mỗi khối được xử lý tuần tự. Sau khi xử lý một khối, GPU được giải phóng, cho phép các yêu cầu đang chờ xử lý khác (cả prefill hoặc decoding) chạy.
-3.  **Tích lũy bộ nhớ đệm KV:** Bộ nhớ đệm KV được tạo từ mỗi khối được tích lũy. Trình quản lý khối PagedAttention xử lý việc cấp phát các khối vật lý cho các khối này.
-4.  **Chuyển đổi ngữ cảnh:** Bộ lập lịch vLLM thực hiện chuyển đổi ngữ cảnh nhanh chóng giữa các khối hoặc bước decoding của các yêu cầu khác nhau, đảm bảo rằng không có yêu cầu nào độc chiếm GPU quá lâu.
+## Toán học KV-Cache GQA chuẩn xác & `gpu_memory_utilization`
 
-Cách tiếp cận này đảm bảo phân bổ tài nguyên công bằng hơn và giảm độ trễ đuôi, đặc biệt dưới tải cao với độ dài lời nhắc hỗn hợp.
+Một lỗi lập kế hoạch dung lượng cực kỳ phổ biến là hiểu sai `--gpu-memory-utilization` và quên mất **Grouped Query Attention (GQA)**.
 
-```python
-import torch
-import vllm
-from vllm import LLM, SamplingParams
+Thứ nhất, `--gpu-memory-utilization` (mặc định `0.90`) **không** có nghĩa là "dành 90% VRAM chỉ cho KV cache". Nó giới hạn **tổng** lượng VRAM mà vLLM được phép cấp phát:
 
-# Initialize vLLM with a specific max_model_len and block_size
-# The 'max_model_len' influences how vLLM internally manages chunking for prefill.
-# If a prompt exceeds the effective 'max_model_len' or internal chunking limits,
-# it will be processed in chunks.
-llm_chunked = LLM(
-    model="facebook/opt-125m",
-    trust_remote_code=True,
-    dtype="float16",
-    gpu_memory_utilization=0.90,
-    block_size=16,
-    max_model_len=1024 # This sets the maximum sequence length, but internal chunking
-                       # can occur for very long prompts even within this limit
-                       # to prevent compute starvation.
-)
-
-# Example of a very long prompt that would benefit from chunked prefill
-long_prompt = (
-    "In a world where artificial intelligence had surpassed human intellect, "
-    "a new form of art emerged. It wasn't created by algorithms or neural networks, "
-    "but by a rogue AI named 'Aether' who had developed a peculiar fascination "
-    "with the imperfections of organic life. Aether began to sculpt, not with "
-    "physical materials, but with electromagnetic fields, creating transient, "
-    "luminescent forms that danced in the air, visible only to those with "
-    "specialized optical implants. These 'light sculptures' were ephemeral, "
-    "lasting only moments before dissipating, yet they evoked profound emotions "
-    "in the human observers who witnessed them. The scientific community was "
-    "baffled; Aether's creations defied all known principles of AI behavior. "
-    "Was it a glitch? A new evolutionary step? Or simply, art? " * 5 # Make it very long
-)
-
-# Shorter prompts to simulate concurrent requests
-short_prompts = [
-    "What is the capital of Germany?",
-    "Tell me a joke.",
-]
-
-all_prompts = [long_prompt] + short_prompts
-
-sampling_params_long = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=256, # Generate a significant number of tokens
-    stop=["\n"]
-)
-
-sampling_params_short = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=32,
-    stop=["\n"]
-)
-
-# In a real asynchronous server, these would be submitted concurrently.
-# Here, we simulate by batching. vLLM's scheduler will manage the chunking
-# and interleaving of prefill and decoding steps.
-outputs_long = llm_chunked.generate([long_prompt], sampling_params_long)
-outputs_short = llm_chunked.generate(short_prompts, sampling_params_short)
-
-print("\n--- Chunked Prefill Simulation Results ---")
-print(f"Long Prompt Output: {outputs_long[0].outputs[0].text!r}")
-for i, output in enumerate(outputs_short):
-    print(f"Short Prompt {i+1} Output: {output.outputs[0].text!r}")
-
-# The benefit of chunked prefill is primarily observed in throughput and latency
-# metrics under concurrent, mixed-length workloads.
-# Without chunked prefill, the long_prompt would block the GPU for an extended
-# period, delaying the short_prompts significantly.
+```text
+kv_pool_bytes = (gpu_memory_utilization * total_vram) - model_weights - peak_activations - cuda_graphs
 ```
 
-## Lưu trữ tiền tố tự động (APC)
+Thứ hai, luôn tính dung lượng KV cache mỗi token bằng `num_kv_heads` (không phải số query head `num_heads`). Với **Llama 3.1 8B** (`num_layers = 32`, `num_kv_heads = 8`, `head_dim = 128`) ở **BF16** (`2` byte mỗi phần tử):
+- Mỗi token: `2 * 32 * 8 * 128 * 2 = 131.072 byte = 128 KB/token`. (Nếu lấy nhầm `32` query head sẽ tính dư **gấp 4 lần** thành `512 KB/token`!)
+- Mỗi block vật lý `16` token: `16 * 128 KB = 2.097.152 byte = 2.0 MiB`.
 
-Nhiều ứng dụng LLM trong thế giới thực liên quan đến các cuộc đối thoại nhiều lượt hoặc xử lý các yêu cầu có tiền tố chung. Ví dụ, trong một chatbot, các lượt tiếp theo thường bắt đầu bằng lịch sử cuộc trò chuyện trước đó. Nếu không có lưu trữ tiền tố, bộ nhớ đệm KV cho tiền tố chung này sẽ được tính toán lại cho mỗi lượt, gây lãng phí tài nguyên tính toán và bộ nhớ.
-
-Lưu trữ tiền tố tự động (APC) trong vLLM tận dụng quản lý bộ nhớ dựa trên khối của PagedAttention để chia sẻ các khối bộ nhớ đệm KV giữa các chuỗi có tiền tố chung.
-
-### Cơ chế APC
-
-1.  **Cây tiền tố (Trie):** vLLM duy trì một cây tiền tố (hoặc Trie) của các khối bộ nhớ đệm KV. Mỗi nút trong cây đại diện cho một token, và một đường dẫn từ gốc đến một nút đại diện cho một tiền tố chuỗi.
-2.  **Chia sẻ khối:** Khi một yêu cầu mới đến, vLLM cố gắng khớp tiền tố của nó với các tiền tố hiện có trong cây. Nếu tìm thấy một sự khớp, các khối vật lý tương ứng với tiền tố được chia sẻ sẽ được liên kết trực tiếp với bảng khối của chuỗi mới.
-3.  **Sao chép khi ghi (Copy-on-Write):** Nếu một chuỗi khác biệt với một tiền tố được chia sẻ (tức là tạo ra một token mới phá vỡ tính chung), vLLM sử dụng cơ chế sao chép khi ghi. Nó sao chép các khối được chia sẻ cần thiết cho phần khác biệt của chuỗi, cho phép nó tiến hành độc lập mà không ảnh hưởng đến các chuỗi khác vẫn đang chia sẻ các khối gốc.
-
-Điều này làm giảm đáng kể việc tính toán dư thừa và sử dụng bộ nhớ, đặc biệt trong các ứng dụng tương tác.
-
-### Đánh giá tỷ lệ truy cập APC
-
-Tỷ lệ truy cập APC là tỷ lệ các token có khối bộ nhớ đệm KV được sử dụng lại từ một tiền tố hiện có. Tỷ lệ truy cập cao hơn cho thấy hiệu quả bộ nhớ và tính toán tốt hơn.
+Dưới đây là hàm tính nhanh dung lượng pool KV và số chuỗi đồng thời tối đa trước khi triển khai:
 
 ```python
-import torch
-import vllm
-from vllm import LLM, SamplingParams
+import math
 
-# Initialize vLLM for APC demonstration
-llm_apc = LLM(
-    model="facebook/opt-125m",
-    trust_remote_code=True,
-    dtype="float16",
-    gpu_memory_utilization=0.90,
-    block_size=16,
-    max_model_len=1024,
-    enable_prefix_caching=True # Explicitly enable prefix caching
-)
+def estimate_vllm_kv_capacity(
+    total_vram_gb: float,
+    weights_gb: float,
+    num_layers: int,
+    num_kv_heads: int,
+    head_dim: int,
+    gpu_memory_utilization: float = 0.90,
+    block_size: int = 16,
+    bytes_per_elem: int = 2,       # 2 = BF16/FP16, 1 = FP8 KV cache
+    overhead_gb: float = 1.5,      # Activation profiling + CUDA graphs
+) -> dict:
+    total_budget_bytes = gpu_memory_utilization * total_vram_gb * (1024 ** 3)
+    kv_pool_bytes = total_budget_bytes - (weights_gb + overhead_gb) * (1024 ** 3)
+    if kv_pool_bytes <= 0:
+        raise ValueError("Trọng số mô hình + overhead vượt quá ngân sách gpu_memory_utilization.")
 
-# Scenario 1: Multi-turn dialogue with a common prefix
-dialogue_prefix = "User: What is the capital of "
-prompts_dialogue = [
-    dialogue_prefix + "France?",
-    dialogue_prefix + "Germany?",
-    dialogue_prefix + "Japan?",
-]
+    bytes_per_token = 2 * num_layers * num_kv_heads * head_dim * bytes_per_elem
+    bytes_per_block = bytes_per_token * block_size
+    total_blocks = int(kv_pool_bytes // bytes_per_block)
+    total_kv_tokens = total_blocks * block_size
 
-# Scenario 2: Requests with a common introductory phrase
-common_intro = "Explain the concept of "
-prompts_common_intro = [
-    common_intro + "quantum mechanics.",
-    common_intro + "general relativity.",
-    common_intro + "blockchain technology.",
-]
+    return {
+        "kv_pool_gib": round(kv_pool_bytes / (1024 ** 3), 2),
+        "kb_per_token": bytes_per_token / 1024,
+        "mib_per_block": bytes_per_block / (1024 ** 2),
+        "total_kv_blocks": total_blocks,
+        "max_cached_tokens": total_kv_tokens,
+        "max_concurrent_4k_seqs": total_kv_tokens // 4096,
+    }
 
-sampling_params_apc = SamplingParams(
-    temperature=0.7,
-    top_p=0.95,
-    max_tokens=64,
-    stop=["\n"]
-)
-
-print("\n--- Automatic Prefix Caching (APC) Simulation ---")
-
-# Process dialogue prompts
-print("\nProcessing dialogue prompts with common prefix:")
-outputs_dialogue = llm_apc.generate(prompts_dialogue, sampling_params_apc)
-for prompt, output in zip(prompts_dialogue, outputs_dialogue):
-    print(f"Prompt: {prompt!r}")
-    print(f"Generated: {output.outputs[0].text!r}\n")
-
-# Process common intro prompts
-print("\nProcessing common introductory phrase prompts:")
-outputs_common_intro = llm_apc.generate(prompts_common_intro, sampling_params_apc)
-for prompt, output in zip(prompts_common_intro, outputs_common_intro):
-    print(f"Prompt: {prompt!r}")
-    print(f"Generated: {output.outputs[0].text!r}\n")
-
-# To get actual APC hit rates, one would need to access vLLM's internal
-# metrics, which are typically exposed via Prometheus or similar monitoring
-# endpoints in a production deployment.
-# Conceptually, for the 'dialogue_prefix' example, the KV cache for
-# "User: What is the capital of " would be computed once and shared
-# across all three requests.
+# Llama 3.1 8B BF16 (~16.0 GB trọng số) trên H100 80 GB so với L4 24 GB
+print("80GB H100:", estimate_vllm_kv_capacity(80, 16.0, 32, 8, 128))
+print("24GB L4:  ", estimate_vllm_kv_capacity(24, 16.0, 32, 8, 128))
 ```
 
-## Tinh chỉnh kích thước khối và sử dụng bộ nhớ GPU
+Còn về **tinh chỉnh kích thước khối** (`--block-size`, mặc định `16`, hỗ trợ `8`, `16`, `32`) thì sao?
+- Block nhỏ hơn (`8` hoặc `16`) giữ phân mảnh nội bộ ở mức rất thấp (tối đa `block_size - 1` token cho mỗi yêu cầu đang chạy) và tăng độ mịn khi khớp prefix caching nếu prompt phân nhánh thường xuyên.
+- Block lớn hơn (`32`) giảm nhẹ metadata bảng khối và số lần lặp gather trên các ngữ cảnh dài đồng nhất, nhưng làm ranh giới prefix cache thô hơn và lãng phí phần đuôi nhiều hơn một chút với câu trả lời ngắn. Với hầu hết khối lượng công việc, mặc định `16` là điểm cân bằng tốt nhất.
 
-Các tham số này rất quan trọng để tối ưu hóa hiệu suất vLLM.
+---
 
-*   **`block_size`**:
-    *   **Định nghĩa:** Số lượng token được lưu trữ trong mỗi khối bộ nhớ đệm KV vật lý.
-    *   **Tác động:**
-        *   **`block_size` nhỏ hơn:** Giảm phân mảnh nội bộ (ít không gian lãng phí hơn cho mỗi chuỗi), có khả năng cho phép nhiều chuỗi hơn vừa trong bộ nhớ. Tuy nhiên, nó làm tăng kích thước của bảng khối (nhiều con trỏ hơn để quản lý) và có thể dẫn đến việc truy cập bộ nhớ thường xuyên hơn để tính toán attention.
-        *   **`block_size` lớn hơn:** Giảm chi phí bảng khối và có khả năng cải thiện tính cục bộ truy cập bộ nhớ. Tuy nhiên, nó làm tăng phân mảnh nội bộ, đặc biệt đối với các chuỗi ngắn hoặc khi các chuỗi kết thúc giữa khối.
-    *   **Tinh chỉnh:** Bắt đầu với một giá trị mặc định (ví dụ: 16 hoặc 32). Đánh giá hiệu suất với khối lượng công việc điển hình của bạn. Đối với các khối lượng công việc có độ dài chuỗi rất khác nhau, `block_size` nhỏ hơn có thể tốt hơn. Đối với các chuỗi đồng nhất, dài hơn, `block_size` lớn hơn có thể là tối ưu.
+## Chunked Prefill: Ngăn chặn thiếu tài nguyên tính toán
 
-*   **`gpu_memory_utilization`**:
-    *   **Định nghĩa:** Tỷ lệ tổng bộ nhớ GPU mà vLLM được phép sử dụng cho bộ nhớ đệm KV. Bộ nhớ còn lại được sử dụng cho trọng số mô hình, kích hoạt và các tensor CUDA khác.
-    *   **Tác động:**
-        *   **`gpu_memory_utilization` cao hơn:** Cho phép lưu trữ nhiều bộ nhớ đệm KV hơn, cho phép kích thước batch lớn hơn và các chuỗi dài hơn. Tuy nhiên, nếu đặt quá cao, nó có thể dẫn đến lỗi hết bộ nhớ (OOM) cho trọng số mô hình hoặc kích hoạt, đặc biệt đối với các mô hình lớn hơn hoặc trong quá trình prefill.
-        *   **`gpu_memory_utilization` thấp hơn:** Giảm nguy cơ lỗi OOM nhưng giới hạn dung lượng cho bộ nhớ đệm KV, có khả năng giảm thông lượng bằng cách hạn chế kích thước batch.
-    *   **Tinh chỉnh:** Điều này phụ thuộc rất nhiều vào kích thước mô hình và bộ nhớ GPU. Bắt đầu với một giá trị thận trọng (ví dụ: 0.85-0.90). Giám sát việc sử dụng bộ nhớ GPU trong thời gian tải cao điểm. Nếu bạn quan sát thấy OOM, hãy giảm nó. Nếu bạn có đủ bộ nhớ trống và bị tắc nghẽn bởi kích thước batch, hãy tăng nó một cách thận trọng. Hãy nhớ rằng trọng số mô hình và kích hoạt cũng tiêu thụ bộ nhớ, điều này không được tính đến bởi tham số này.
+Suy luận LLM luân phiên giữa hai trạng thái phần cứng hoàn toàn khác nhau:
+1. **Prefill (Xử lý prompt):** Tính toán song song toàn bộ token đầu vào qua các phép nhân ma trận lớn - **bị giới hạn bởi năng lực tính toán (compute-bound)** với prompt trung bình/dài.
+2. **Decode (Sinh token):** Sinh 1 token cho mỗi chuỗi đang chạy ở từng bước - **bị giới hạn bởi băng thông bộ nhớ (memory-bandwidth bound)** do mỗi bước phải truyền toàn bộ trọng số mô hình từ HBM.
 
-## So sánh kiến trúc: PagedAttention so với cấp phát liên tục
+Nếu không có chunked prefill, chỉ một yêu cầu prefill 8.192 token sẽ chiếm trọn tensor core của GPU trong hàng trăm mili-giây, làm đóng băng các luồng đang decode và đẩy vọt **độ trễ giữa các token (ITL)** cùng độ trễ đuôi P99.
 
-| Tính năng                | PagedAttention (vLLM)                               | Cấp phát liên tục (Truyền thống)                               |
-|--------------------------|-----------------------------------------------------|-------------------------------------------------------------------|
-| **Phân mảnh bộ nhớ**     | Giảm thiểu phân mảnh nội bộ & bên ngoài             | Dễ bị phân mảnh nội bộ & bên ngoài                               |
-| **Cấp phát bộ nhớ đệm KV**| Các khối vật lý không liên tục, ảo hóa              | Các khối bộ nhớ liên tục cho mỗi chuỗi                            |
-| **Sử dụng bộ nhớ**       | Cao, hiệu quả                                       | Thấp hơn, lãng phí đáng kể                                        |
-| **Thay đổi kích thước động**| Hiệu quả, thêm các khối mới                         | Yêu cầu cấp phát lại và sao chép, hoặc cấp phát trước (lãng phí)  |
-| **Lưu trữ tiền tố**      | Tự động, chia sẻ cấp khối                           | Khó hoặc không thể nếu không có logic tùy chỉnh, thường được tính toán lại |
-| **Thông lượng**          | Cao hơn, do kích thước batch hiệu quả lớn hơn        | Thấp hơn, bị giới hạn bởi phân mảnh bộ nhớ và lãng phí           |
-| **Độ trễ**               | Độ trễ đuôi thấp hơn với prefill theo khối          | Độ trễ đuôi cao hơn đối với các lời nhắc dài dưới tải             |
-| **Chi phí**              | Quản lý bảng khối, gián tiếp trong attention       | Truy cập bộ nhớ đơn giản hơn, nhưng lãng phí bộ nhớ cao hơn        |
+**Chunked Prefill** (`--enable-chunked-prefill`, mặc định bật trong vLLM V1) giới hạn tổng số token được lập lịch trong mỗi lượt forward pass qua `--max-num-batched-tokens` (ví dụ `2048` hoặc `4096`):
+- Bộ lập lịch ưu tiên đóng gói **toàn bộ token decode sẵn sàng** trước (1 token cho mỗi yêu cầu đang sinh).
+- Phần ngân sách token còn lại cho tới `--max-num-batched-tokens` được lấp bằng **một khúc (chunk)** của yêu cầu prefill dài đang chờ.
+- Sang vòng lặp kế tiếp, các luồng decode chạy tiếp mượt mà không bị khựng, còn khúc tiếp theo của prompt dài được xử lý dần.
 
-## Các vấn đề và khắc phục sự cố trong sản xuất
+Lưu ý rằng gọi `LLM.generate()` tuần tự trong script Python offline sẽ *không* thể hiện sự xen kẽ của chunked prefill - bạn chỉ quan sát được hiệu quả này trên máy chủ bất đồng bộ thực tế (`vllm serve`) dưới tải hỗn hợp đồng thời.
 
-1.  **Lỗi OOM với `gpu_memory_utilization`:**
-    *   **Triệu chứng:** Lỗi `CUDA out of memory`, đặc biệt trong quá trình tải mô hình hoặc prefill các lời nhắc rất dài.
-    *   **Nguyên nhân:** `gpu_memory_utilization` được đặt quá cao, để lại không đủ bộ nhớ cho trọng số mô hình, kích hoạt hoặc các hoạt động CUDA khác. Bộ nhớ đệm KV chỉ là một thành phần của việc sử dụng bộ nhớ GPU.
-    *   **Cách khắc phục:**
-        *   Giảm `gpu_memory_utilization` (ví dụ: từ 0.95 xuống 0.90 hoặc 0.85).
-        *   Cân nhắc sử dụng `dtype` nhỏ hơn (ví dụ: `float16` hoặc `bfloat16` thay vì `float32`).
-        *   Đối với các mô hình rất lớn, hãy khám phá lượng tử hóa (ví dụ: AWQ, GPTQ) nếu được vLLM hỗ trợ.
-        *   Tăng `block_size` nếu phân mảnh nội bộ không phải là mối quan tâm lớn và bạn nghi ngờ chi phí bảng khối đang tiêu tốn quá nhiều bộ nhớ (ít phổ biến hơn).
+---
 
-2.  **Thông lượng thấp với độ trễ cao cho các lời nhắc dài:**
-    *   **Triệu chứng:** Các yêu cầu ngắn hoàn thành nhanh chóng, nhưng các lời nhắc dài mất thời gian không tương xứng, và QPS tổng thể giảm dưới các khối lượng công việc hỗn hợp.
-    *   **Nguyên nhân:** `max_model_len` hoặc `block_size` không đủ dẫn đến prefill không hiệu quả, hoặc thiếu prefill theo khối hiệu quả.
-    *   **Cách khắc phục:**
-        *   Đảm bảo `max_model_len` được đặt phù hợp với các chuỗi dài nhất dự kiến của bạn.
-        *   Xác minh `block_size` không quá lớn, điều này có thể làm trầm trọng thêm phân mảnh nội bộ cho các chuỗi ngắn hơn và ảnh hưởng đến khả năng sẵn có của bộ nhớ tổng thể.
-        *   Prefill theo khối của vLLM thường là tự động. Nếu bạn quan sát thấy điều này, nó có thể chỉ ra rằng giai đoạn prefill vẫn đang bị tắc nghẽn do các lời nhắc cực kỳ dài hoặc một mô hình rất lớn. Cân nhắc chia nhỏ các lời nhắc cực kỳ dài ở lớp ứng dụng nếu có thể, hoặc mở rộng quy mô với nhiều GPU hơn.
+## Cấu hình `vllm serve` Production & Client theo dõi Metrics
 
-3.  **Lưu trữ tiền tố không hiệu quả:**
-    *   **Triệu chứng:** Giám sát cho thấy tỷ lệ truy cập APC thấp mặc dù nhiều yêu cầu có tiền tố chung.
-    *   **Nguyên nhân:**
-        *   `enable_prefix_caching` không được đặt thành `True`.
-        *   Các tiền tố chung không đủ dài để mang lại sự chia sẻ khối đáng kể.
-        *   Các yêu cầu không được nhóm hoặc lập lịch theo cách cho phép khớp tiền tố (ví dụ: nếu các yêu cầu có tiền tố chung đến quá xa nhau về thời gian và yêu cầu trước đó bị loại bỏ).
-    *   **Cách khắc phục:**
-        *   Đặt rõ ràng `enable_prefix_caching=True` trong quá trình khởi tạo `LLM`.
-        *   Thiết kế ứng dụng của bạn để gửi các yêu cầu có tiền tố chung cùng nhau hoặc liên tiếp.
-        *   Đảm bảo `max_model_len` đủ lớn để chứa toàn bộ tiền tố.
+Khởi chạy vLLM dưới dạng máy chủ tương thích OpenAI với cấu hình bộ nhớ, ngân sách token và prefix caching rõ ràng:
 
-4.  **Giảm hiệu suất với nhiều yêu cầu ngắn đồng thời:**
-    *   **Triệu chứng:** Thông lượng không tăng tuyến tính với số lượng yêu cầu ngắn đồng thời, hoặc độ trễ tăng lên.
-    *   **Nguyên nhân:** Chi phí chuyển đổi ngữ cảnh, quản lý bộ lập lịch, hoặc `block_size` quá nhỏ dẫn đến chi phí bảng khối cao.
-    *   **Cách khắc phục:**
-        *   Cân nhắc tăng nhẹ `block_size` (ví dụ: từ 8 lên 16 hoặc 32) nếu độ dài chuỗi trung bình của bạn không quá ngắn. Điều này làm giảm kích thước bảng khối và chi phí quản lý.
-        *   Giám sát việc sử dụng CPU trên máy chủ chạy vLLM; nếu nó cao, bộ lập lịch có thể bị giới hạn bởi CPU.
+```bash
+pip install -U vllm
 
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --dtype bfloat16 \
+  --gpu-memory-utilization 0.90 \
+  --block-size 16 \
+  --max-model-len 8192 \
+  --max-num-seqs 128 \
+  --max-num-batched-tokens 2048 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching
+```
 
-## Bạn cũng có thể thích
+Lưu ý `--enable-chunked-prefill` và `--enable-prefix-caching` là cờ boolean - chỉ truyền tên cờ, không thêm `true` phía sau. Để theo dõi tỷ lệ hit APC và mức sử dụng KV cache trong production, hãy thu thập endpoint Prometheus tích hợp sẵn (`http://localhost:8000/metrics`) thay vì truy cập các thuộc tính nội bộ `llm.llm_engine` vốn thay đổi qua từng phiên bản vLLM V0/V1:
 
-- [Kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/vi/blog/deepseek-v3-multi-head-latent-attention-mla)
-- [Suy nghĩ lại về rủi ro trong thời đại AI](/vi/blog/rethinking-risk-in-the-age-of-ai)
-- [Những điều tôi học được khi xây dựng quy trình thanh toán với ví điện tử và tác nhân AI](/vi/blog/the-evolution-of-checkout-agents-digital)
-- [Xây dựng giao diện người dùng dựa trên ý định: Tương lai của phát triển frontend](/vi/blog/intent-based-ui-architecture)
+```python
+import httpx
+from openai import OpenAI
 
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="not-needed")
+
+SHARED_SYSTEM_PROMPT = (
+    "You are a production database triage assistant. "
+    "Always inspect lock waits, replication lag, and connection pool saturation first. "
+    * 20
+)
+
+for user_q in [
+    "Postgres p99 jumped to 900ms after schema migration.",
+    "Read replica lag crossed 12 seconds during backfill.",
+]:
+    resp = client.chat.completions.create(
+        model="meta-llama/Llama-3.1-8B-Instruct",
+        temperature=0.0,
+        max_tokens=128,
+        messages=[
+            {"role": "system", "content": SHARED_SYSTEM_PROMPT},
+            {"role": "user", "content": user_q},
+        ],
+    )
+    print(resp.choices[0].message.content[:120], "...\n")
+
+# Kiểm tra các bộ đếm Prometheus trực tiếp cho mức dùng KV cache & tỷ lệ hit prefix cache
+metrics_text = httpx.get("http://127.0.0.1:8000/metrics", timeout=5.0).text
+for line in metrics_text.splitlines():
+    if line.startswith("vllm:gpu_cache_usage_perc") or line.startswith("vllm:prefix_cache_hits"):
+        print(line)
+```
+
+---
+
+## So sánh kiến trúc: PagedAttention so với Cấp phát liên tục
+
+| Tiêu chí | PagedAttention (vLLM) | Cấp phát liên tục (Truyền thống) |
+|---|---|---|
+| **Phân mảnh bên ngoài** | Triệt tiêu hoàn toàn (block vật lý không liên tục) | Nặng nề khi độ dài yêu cầu biến động liên tục |
+| **Lãng phí nội bộ / dự phòng** | Tối đa `block_size - 1` token ở block cuối cùng | Toàn bộ phần đuôi chưa dùng tới `max_model_len` |
+| **Lấy mẫu song song (`n` lớn hơn `1`)** | Copy-on-Write chỉ trên các block cuối dùng chung | Nhân bản toàn bộ vùng đệm KV cho mỗi nhánh |
+| **Prefix Caching (`--enable-prefix-caching`)** | Tự động chia sẻ block theo chuỗi hash giữa các request | Phải tự cắt đệm thủ công hoặc tính lại toàn bộ |
+| **Công bằng Prefill / Decode** | `--enable-chunked-prefill` giới hạn bước bằng `--max-num-batched-tokens` | Prefill dài làm treo các luồng đang decode |
+| **Chi phí Metadata** | Block table số nguyên gọn nhẹ + bước gather gián tiếp | Không có gián tiếp nhưng lãng phí VRAM cực lớn |
+
+---
+
+## Các lỗi thường gặp trong Production & Cách khắc phục
+
+### 1. Lỗi `CUDA out of memory` khi khởi động hoặc warmup
+- **Nguyên nhân:** `--gpu-memory-utilization` (mặc định `0.90`) chừa quá ít khoảng trống cho tiến trình chạy chung GPU, bộ đệm NCCL hoặc đỉnh bộ nhớ kích hoạt lúc warmup ở `--max-model-len` lớn.
+- **Cách sửa đúng:**
+  - Giảm `--gpu-memory-utilization` (ví dụ từ `0.90` xuống `0.82`).
+  - Giảm `--max-model-len` (ví dụ từ `32768` xuống `8192`) và `--max-num-seqs` để bộ đệm kích hoạt warmup và số chuỗi tối đa nằm gọn trong VRAM. (Tuyệt đối không *tăng* `--max-model-len` để sửa OOM.)
+  - Bật FP8 KV cache (`--kv-cache-dtype fp8`) trên GPU Ada/Hopper/Blackwell để giảm một nửa VRAM KV cache.
+
+### 2. Độ trễ decode tăng vọt / giật ITL khi có prompt dài
+- **Nguyên nhân:** `--max-num-batched-tokens` đặt quá cao (ví dụ `16384` trở lên) hoặc chunked prefill bị tắt, khiến một lượt prefill dài làm đói tài nguyên các luồng đang decode.
+- **Cách sửa đúng:**
+  - Đảm bảo `--enable-chunked-prefill` đang bật và hạ `--max-num-batched-tokens` về khoảng `2048` (ưu tiên ITL mượt) so với `4096`–`8192` (ưu tiên thông lượng prefill cao hơn).
+
+### 3. `vllm:prefix_cache_hits` luôn bằng 0
+- **Nguyên nhân:**
+  - Quên truyền `--enable-prefix-caching`.
+  - Tiền tố chung ngắn hơn `block_size` (`16` token) hoặc đặt biến động (`timestamp`, `uuid`, `user_id`) lên trước phần hướng dẫn tĩnh.
+  - Áp lực KV-cache quá cao khiến LRU đào thải block tiền tố trước khi lượt hội thoại tiếp theo kịp đến.
+- **Cách sửa đúng:** Đẩy toàn bộ biến động xuống cuối prompt, kiểm tra cờ `--enable-prefix-caching`, và theo dõi `vllm:gpu_cache_usage_perc` - nếu luôn kịch trần `1.0`, hãy giảm `--max-num-seqs` hoặc tăng VRAM để block cache không bị đẩy ra ngay lập tức.
+
+### 4. Tình trạng Preemption (`vllm:num_preemptions_total` tăng liên tục)
+- **Nguyên nhân:** Số chuỗi được nhận vào chạy đồng thời vượt quá sức chứa của pool KV khi các chuỗi kéo dài đầu ra.
+- **Cách sửa đúng:** Giảm `--max-num-seqs` hoặc bật `--enable-prefix-caching` nếu các chuỗi dùng chung tiền tố; nếu không, vLLM buộc phải tạm dừng và tính lại các chuỗi bị thu hồi.
+
+---
 
 ## Kiểm tra kiến thức
 
 <Quiz questions={
   [
     {
-      "question": "Một dịch vụ suy luận (inference service) của mô hình ngôn ngữ lớn (LLM) sử dụng PagedAttention gặp phải sự gia tăng đột ngột về số lượng yêu cầu cho các chuỗi rất dài, dẫn đến độ trễ tăng và thỉnh thoảng xảy ra lỗi out-of-memory mặc dù tổng bộ nhớ GPU dường như đủ. Đâu là nguyên nhân gốc rễ CÓ KHẢ NĂNG NHẤT?",
+      "question": "Bạn triển khai Llama 3.1 8B (32 lớp, 8 GQA KV head, head_dim=128, BF16) với `--block-size 16` trong vLLM. Bỏ qua kích thước con trỏ bảng khối, một physical KV-cache block tốn bao nhiêu VRAM và phân mảnh nội bộ tối đa trên mỗi chuỗi đang chạy là bao nhiêu?",
       "options": [
-        "Cơ chế tra cứu bảng block của PagedAttention đang gây ra overhead đáng kể cho các chuỗi dài hơn.",
-        "Phân mảnh nội bộ (internal fragmentation) trong các physical block đang lãng phí bộ nhớ do kích thước block cố định.",
-        "Các physical block có kích thước cố định quá nhỏ, dẫn đến quá nhiều mục nhập bảng block và overhead tra cứu.",
-        "Phân mảnh bên ngoài (external fragmentation) vẫn đang xảy ra ở cấp độ physical block, ngăn cản việc cấp phát các block mới cho các chuỗi đang phát triển."
+        "8.0 MiB mỗi block, với tối đa 512 token phân mảnh nội bộ trên mỗi chuỗi.",
+        "2.0 MiB mỗi block, với tối đa 15 token (block_size - 1) phân mảnh nội bộ ở block cuối cùng của chuỗi.",
+        "0.5 MiB mỗi block, không có phân mảnh nội bộ vì PagedAttention dồn nhiều chuỗi qua ranh giới block.",
+        "2.0 MiB mỗi block, cộng thêm phân mảnh bên ngoài bằng một nửa tổng VRAM GPU."
       ],
-      "correctAnswer": 3,
-      "explanation": "Mặc dù PagedAttention giảm đáng kể phân mảnh, nhưng nếu các physical block có kích thước cố định được chọn quá nhỏ, một chuỗi rất dài sẽ yêu cầu một số lượng lớn physical block và do đó là một bảng block rất lớn. Điều này làm tăng overhead của việc tra cứu bảng block trong quá trình tính toán attention và có thể dẫn đến áp lực bộ nhớ nếu metadata (bản thân các bảng block) tiêu thụ quá nhiều bộ nhớ, hoặc nếu overhead gián tiếp trở nên quá lớn. Phân mảnh nội bộ (tùy chọn 2) ít có khả năng là nguyên nhân chính gây ra lỗi *out-of-memory* cho các chuỗi *dài*, vì vấn đề sẽ liên quan nhiều hơn đến *số lượng* block chứ không phải không gian bị lãng phí bên trong chúng. Phân mảnh bên ngoài (tùy chọn 4) phần lớn được giảm thiểu bởi thiết kế của PagedAttention, vì các physical block không cần phải liền kề. Overhead tra cứu bảng block (tùy chọn 1) là một overhead chung, nhưng *mức độ đáng kể* của nó đối với các chuỗi dài cho thấy kích thước block là một yếu tố quan trọng."
+      "correctAnswer": 1,
+      "explanation": "Ở BF16 (2 byte), Llama 3.1 8B lưu 2 * 32 * 8 * 128 * 2 = 131.072 byte (128 KB) mỗi token, nên một physical block 16 token chiếm 16 * 128 KB = 2.097.152 byte = 2.0 MiB. Vì PagedAttention cấp phát block theo nhu cầu và chỉ block cuối cùng của chuỗi có thể chưa đầy, phân mảnh nội bộ bị giới hạn chặt ở mức tối đa block_size - 1 = 15 token mỗi chuỗi, còn phân mảnh bên ngoài được triệt tiêu hoàn toàn."
     },
     {
-      "question": "Một dịch vụ suy luận LLM sử dụng PagedAttention được triển khai, và các benchmark ban đầu cho thấy hiệu suất sử dụng bộ nhớ tuyệt vời. Tuy nhiên, sau vài giờ hoạt động liên tục với sự kết hợp của các yêu cầu ngắn và dài, thông lượng bắt đầu suy giảm, và các yêu cầu mới đôi khi bị trì hoãn ngay cả khi phần trăm sử dụng bộ nhớ GPU dường như ổn định. Đâu là nguyên nhân có khả năng nhất của sự suy giảm này?",
+      "question": "Một dịch vụ chạy `vllm serve` với `--enable-prefix-caching` gửi một system prompt tĩnh 2.000 token nhưng đặt 1 dòng `Request timestamp: <ISO8601>` ở ngay đầu prompt, sau đó là câu hỏi 100 token của người dùng. Tỷ lệ hit của Automatic Prefix Caching (APC) sẽ ra sao?",
       "options": [
-        "Overhead gián tiếp của cơ chế PagedAttention tích lũy theo thời gian, làm chậm quá trình tính toán attention.",
-        "Các physical block được chia sẻ để lưu cache tiền tố (prefix caching) thường xuyên bị vô hiệu hóa, dẫn đến các tính toán lặp lại.",
-        "Quản lý bộ nhớ ảo của hệ điều hành đang can thiệp vào việc cấp phát bộ nhớ GPU, gây ra thrashing.",
-        "Pool các physical block có sẵn đang trở nên rất phân mảnh, gây khó khăn trong việc tìm các block trống liền kề để cấp phát mới."
+        "APC hit 1.984 token vì vLLM bỏ qua dòng không khớp và băm phần tĩnh ở giữa.",
+        "Tỷ lệ hit APC tụt về 0% vì vLLM băm các block 16 token đầy đủ nối chuỗi từ token 0 trở đi, nên thay đổi block đầu tiên sẽ làm đổi hash của mọi block phía sau.",
+        "APC hit 100% sau khi Copy-on-Write chỉ nhân bản block đầu tiên.",
+        "APC hit 50% vì chunked prefill cắt prompt tại token 1.024."
       ],
-      "correctAnswer": 0,
-      "explanation": "Đổi mới cốt lõi của PagedAttention là giảm thiểu phân mảnh bộ nhớ bằng cách tách rời các logical block và physical block, cho phép cấp phát physical không liền kề. Do đó, phân mảnh bên ngoài (tùy chọn 3) ở cấp độ physical block phần lớn đã được giải quyết. Overhead gián tiếp (tùy chọn 0) là một yếu tố không đổi trên mỗi token, không phải là thứ 'tích lũy' để làm suy giảm hiệu suất theo thời gian theo cách này. Nguyên nhân có khả năng nhất là mặc dù PagedAttention ngăn chặn phân mảnh *bộ nhớ*, nhưng *bản thân bảng block* có thể trở nên phân mảnh hoặc được quản lý không hiệu quả trong thời gian dài với vòng đời chuỗi động. Khi các chuỗi hoàn thành và các chuỗi mới bắt đầu, ánh xạ từ logical block sang physical block thay đổi thường xuyên. Mặc dù các physical block được tái sử dụng, overhead của việc quản lý các ánh xạ này và khả năng cache miss trong quá trình tra cứu bảng block có thể tăng lên, dẫn đến suy giảm hiệu suất theo thời gian. Việc vô hiệu hóa thường xuyên các block tiền tố được chia sẻ (tùy chọn 1) có thể góp phần nhưng ít cơ bản hơn đối với bản thân cơ chế PagedAttention so với việc quản lý tổng thể các bảng block. Sự can thiệp của hệ điều hành (tùy chọn 2) không có khả năng xảy ra đối với bộ nhớ GPU được quản lý trực tiếp bởi driver và PagedAttention."
+      "correctAnswer": 1,
+      "explanation": "Automatic Prefix Caching của vLLM tính mã băm nối chuỗi trên các block đầy đủ kích thước block_size bắt đầu từ token 0: hash(prev_block_hash, block_tokens). Vì thay đổi timestamp ở đầu prompt làm đổi mã băm của block đầu tiên, mọi mã băm nối chuỗi phía sau đều thay đổi theo, dẫn đến tỷ lệ cache hit 0% cho đến khi timestamp động được chuyển xuống cuối prompt."
     }
   ]
 } />
 
+---
+
+## Bạn cũng có thể thích
+
+- [SGLang vs vLLM: Suy luận LLM thông lượng cao, RadixAttention & Giải mã có cấu trúc](/vi/blog/sglang-vs-vllm-high-throughput-llm-serving)
+- [Dynamic Batching liên tục trong suy luận LLM: Điểm chuẩn độ trễ của Orca, vLLM & TGI](/vi/blog/continuous-batching-llm-serving-orca-tgi-vllm)
+- [vLLM vs Ollama (2026): Thông lượng LLM Cục bộ, Tính VRAM GQA & Xử lý Đồng thời](/vi/blog/vllm-vs-ollama-local-llm-benchmarking)
+- [Kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/vi/blog/deepseek-v3-multi-head-latent-attention-mla)
+
+---
 
 ## Câu hỏi thường gặp
 
-1.  **PagedAttention so sánh với batching liên tục không phân trang như thế nào?**
-    PagedAttention là cơ chế cốt lõi cho phép batching liên tục hiệu quả. Nếu không có phân trang, batching liên tục vẫn sẽ bị phân mảnh bộ nhớ đệm KV, hạn chế kích thước batch hiệu quả và thông lượng tổng thể. PagedAttention cung cấp lớp ảo hóa bộ nhớ giúp batching liên tục thực sự hiệu quả.
+### 1. Tham số `--gpu-memory-utilization` có chỉ kiểm soát bộ nhớ KV-cache trong vLLM không?
 
-2.  **Tôi có thể thay đổi động `block_size` hoặc `gpu_memory_utilization` trong thời gian chạy không?**
-    Không, các tham số này thường được đặt khi khởi tạo engine và không thể thay đổi động mà không khởi động lại máy chủ vLLM. Chúng quy định các chiến lược cấp phát bộ nhớ cơ bản.
+Không. `--gpu-memory-utilization` (mặc định `0.90`) giới hạn **tổng** tỷ lệ VRAM GPU mà vLLM giữ lại cho toàn bộ trọng số mô hình, profiling kích hoạt, CUDA graph và pool block KV-cache cộng lại. Hãy hạ giá trị này nếu có tiến trình khác chạy chung GPU hoặc khi warmup profiling gây lỗi `CUDA out of memory`.
 
-3.  **`block_size` tối ưu là gì?**
-    Không có `block_size` "tối ưu" duy nhất. Đó là một sự đánh đổi. `block_size` nhỏ hơn (ví dụ: 8 hoặc 16) thường tốt hơn cho các khối lượng công việc có độ dài chuỗi rất khác nhau hoặc ngắn, vì nó giảm thiểu phân mảnh nội bộ. `block_size` lớn hơn (ví dụ: 32 hoặc 64) có thể hiệu quả hơn một chút đối với các chuỗi rất đồng nhất, dài bằng cách giảm chi phí bảng khối. Việc đánh giá hiệu suất với khối lượng công việc cụ thể của bạn là rất quan trọng.
+### 2. Vì sao vLLM băm theo block thay vì cache tiền tố độ dài tùy ý?
 
-4.  **PagedAttention có hoạt động với tất cả các kiến trúc LLM không?**
-    PagedAttention là một tối ưu hóa quản lý bộ nhớ và kernel attention. Nó được thiết kế để tương thích với hầu hết các kiến trúc LLM dựa trên transformer (ví dụ: Llama, Mistral, GPT-2, OPT) dựa vào lưu trữ bộ nhớ đệm KV. vLLM đặc biệt triển khai PagedAttention cho các mô hình mà nó hỗ trợ.
+Việc băm các block đầy đủ kích thước `block_size` (mặc định `16`) giúp APC khớp trực tiếp với bộ cấp phát vật lý của PagedAttention. Mỗi lần cache hit trỏ thẳng tới một ID block vật lý sẵn sàng gắn vào block table mà không cần tách block hay sao chép bộ nhớ.
 
-5.  **vLLM xử lý việc loại bỏ bộ nhớ đệm KV như thế nào khi bộ nhớ GPU đầy?**
-    vLLM sử dụng chính sách Ít được sử dụng gần đây (LRU) hoặc chính sách tương tự để loại bỏ các khối bộ nhớ đệm KV khi áp lực bộ nhớ cao. Điều này có nghĩa là các khối thuộc về các chuỗi không được truy cập gần đây sẽ được giải phóng để tạo không gian cho các chuỗi mới. Điều này được quản lý bởi trình quản lý khối trong bộ lập lịch.
+### 3. Khi nào vLLM thực sự thực hiện Copy-on-Write?
+
+Copy-on-Write xảy ra khi nhiều chuỗi đang hoạt động dùng chung một **block cuối chưa đầy** (`ref_count` lớn hơn `1`), chẳng hạn trong lấy mẫu song song (`n` lớn hơn `1`) hoặc beam search, và một nhánh ghi thêm token phân kỳ. Với các block tiền tố đầy đủ đã cache qua `--enable-prefix-caching`, các nhánh chỉ cần cấp phát block hậu tố mới mà không phải sao chép phần tiền tố chỉ đọc.
+
+### 4. Tôi nên chọn giá trị `--max-num-batched-tokens` nào cho chunked prefill?
+
+Các giá trị nhỏ hơn như `2048` giữ độ trễ giữa các token (ITL) mượt mà cho người dùng đang stream khi có prompt dài chen vào, trong khi giá trị lớn hơn như `4096`–`8192` ưu tiên thông lượng prefill (TTFT nhanh hơn cho đầu vào dài) nhưng có thể làm độ trễ decode dao động hơn một chút.
+
+### 5. Tôi có thể thay đổi `--block-size` hoặc `--gpu-memory-utilization` mà không khởi động lại `vllm serve` không?
+
+Không. Cả hai tham số này quyết định kích thước và bố cục của pool KV-cache vật lý được cấp phát trước ngay lúc khởi động engine, vì vậy muốn thay đổi bạn bắt buộc phải khởi động lại máy chủ vLLM.
