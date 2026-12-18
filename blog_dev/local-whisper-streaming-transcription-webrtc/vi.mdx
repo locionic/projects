@@ -2,558 +2,434 @@
 title: "AI giọng nói thời gian thực: Chuyển đổi giọng nói Whisper trực tiếp bằng WebRTC & WebSockets trong Rust"
 images: ['/static/images/local-whisper-streaming-transcription-webrtc.webp']
 date: '2026-10-02'
-lastUpdated: '2026-10-02'
+lastUpdated: '2026-12-18'
 tags: ["ai", "audio", "rust", "webrtc", "systems"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
-programmingLanguage: "TypeScript"
-summary: "Hướng dẫn toàn diện về AI giọng nói thời gian thực: chuyển đổi giọng nói Whisper trực tiếp bằng WebRTC & WebSockets trong Rust với kiến trúc cấp độ sản xuất và các ví dụ mã."
+programmingLanguage: "Rust"
+summary: "Xây dựng pipeline chuyển giọng nói thành văn bản Whisper thời gian thực bằng Rust, Axum WebSockets, AudioWorklet 16kHz PCM16, Silero VAD, spawn_blocking whisper-rs và cửa sổ trượt."
 ---
 
-Hướng dẫn này trình bày chi tiết việc xây dựng một đường ống chuyển đổi giọng nói thành văn bản theo thời gian thực dưới 200ms. Chúng ta sẽ đề cập đến việc thu nhận âm thanh từ client qua WebRTC và WebSockets, phân đoạn âm thanh, suy luận Whisper bằng cách sử dụng các ràng buộc C của Rust, Silero VAD và truyền phát các token chuyển đổi giọng nói thành văn bản một phần.
+Whisper là mô hình encoder-decoder huấn luyện trên cửa sổ âm thanh 30 giây—không phải mô hình streaming CTC hay transducer tự nhiên. Đó là lý do nhiều hướng dẫn giọng nói mắc một mâu thuẫn kinh điển: chờ tới 2 giây im lặng mới gọi `whisper.cpp`, nhưng vẫn tuyên bố "độ trễ dưới 300ms". Chờ 2.000 ms im lặng chắc chắn tạo ra độ trễ nhiều giây!
+
+Để đạt **cập nhật văn bản từng phần dưới 300–500ms** ngay trên GPU cục bộ hoặc Apple Silicon, bạn cần phối hợp chuẩn xác bốn thành phần:
+
+1. **Thu âm `AudioWorklet` không hú loa** gửi khung 16 kHz mono PCM16 (giảm một nửa băng thông so với Float32) mà không tách (detach) bộ đệm nội bộ của Web Audio.
+2. **Chọn đúng tầng truyền tải:** **WebSocket** cho nhận diện giọng nói trình duyệt đơn giản, hoặc **WebRTC (Opus/UDP)** cho voice agent hai chiều trên mạng di động dễ mất gói.
+3. **Suy luận cửa sổ trượt + Silero VAD** bằng Rust (`axum` + `whisper-rs`), phát các kết quả *partial* mỗi ~400 ms khi đang nói và chốt *final* sau ~500 ms im lặng.
+4. **Cô lập tác vụ nặng vào `tokio::task::spawn_blocking`** để `whisper.cpp` không làm nghẽn các luồng mạng bất đồng bộ của Tokio.
 
 <AudioPlayer src="/static/audio/local-whisper-streaming-transcription-webrtc-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
+---
 
-### Tổng quan kiến trúc
-
-Hệ thống bao gồm giao diện WebRTC/WebSocket phía client và backend dựa trên Rust. Client thu âm thanh, mã hóa và truyền đến máy chủ. Máy chủ giải mã, xử lý và chuyển đổi âm thanh bằng mô hình Whisper đã được lượng tử hóa, tận dụng các đặc tính hiệu suất của Rust và các ràng buộc C cho `whisper.cpp`. Phát hiện hoạt động giọng nói (VAD) được tích hợp để tối ưu hóa suy luận.
+## 1. Kiến trúc: Cửa sổ trượt + Silero VAD
 
 ```mermaid
-graph TD
-    A[Client Browser] -->|WebRTC/WebSocket (Audio Stream)| B(Rust Backend)
-    B -->|Audio Chunking (16kHz PCM)| C{Audio Buffer}
-    C -->|VAD (Silero)| D{Voice Activity Detected?}
-    D -- No --> C
-    D -- Yes --> E(Whisper Inference - whisper.cpp)
-    E -->|Partial/Final Tokens| F[WebSocket (Transcription Stream)]
-    F --> A
+flowchart LR
+    Mic["Micro trình duyệt<br/>(AudioWorklet 16kHz PCM16)"] -->|"Khung WS nhị phân<br/>(hoặc WebRTC Opus -> PCM)"| Axum["Rust Axum Server<br/>(Tokio Async I/O)"]
+    Axum -->|"Khung 32ms (512 mẫu)"| VAD["Silero VAD<br/>(voice_activity_detector)"]
+    VAD -->|"Đang nói (mỗi 400ms)"| Pool["spawn_blocking()<br/>whisper-rs (CUDA / Metal)"]
+    VAD -->|"Im lặng > 500ms"| Final["Chốt Final + Reset đệm"]
+    Pool -->|"JSON {type: partial, text}"| Axum
+    Final -->|"JSON {type: final, text}"| Axum
+    Axum -->|"Phụ đề độ trễ thấp"| Mic
 ```
 
-### Thu nhận và truyền âm thanh phía client
+### WebSockets so với WebRTC khi truyền âm thanh
 
-Việc thu nhận âm thanh phía client được xử lý thông qua `MediaDevices.getUserMedia()` và API `MediaRecorder` của WebRTC, hoặc trực tiếp qua `AudioContext` để kiểm soát xử lý chi tiết hơn. Đối với truyền phát thời gian thực, độ trễ thấp, WebSockets được ưu tiên để gửi các bộ đệm âm thanh thô. WebRTC cung cấp khả năng ngang hàng và xử lý phương tiện tích hợp, nhưng đối với dịch vụ chuyển đổi giọng nói thành văn bản tập trung vào máy chủ, kết nối WebSocket cho dữ liệu âm thanh thường đơn giản hơn để quản lý và mở rộng.
+| Tiêu chí | WebSocket (PCM16 / Opus qua TCP) | WebRTC (Opus qua UDP / SRTP) |
+|---|---|---|
+| **Mạng di động / Wi-Fi mất gói** | Bị chặn đầu hàng TCP (head-of-line blocking) | Bỏ qua gói trễ mượt mà; có sẵn jitter buffer & khử vọng |
+| **Độ phức tạp thiết lập** | Rất gọn (`axum::extract::ws`) | Cao hơn (ICE/STUN/TURN, SDP, `webrtc-rs` / LiveKit) |
+| **Phù hợp nhất** | Nhập liệu giọng nói LAN/desktop, pipeline nội bộ | Trợ lý thoại song công (full-duplex) & người dùng di động |
 
-Chúng ta sẽ sử dụng `AudioContext` để thu dữ liệu PCM thô, lấy mẫu lại ở 16kHz và gửi qua WebSocket.
+---
+
+## 2. Thu âm trên trình duyệt: `AudioWorklet` không hú loa (16 kHz PCM16)
+
+Hai lỗi Web Audio rất phổ biến cần tránh:
+- Nối thẳng nguồn micro ra `audioContext.destination` sẽ phát giọng nói ra loa gây hú rít ngay lập tức—hãy đi qua một `GainNode` có `gain.value = 0`.
+- Gọi `postMessage(channelData.buffer, [channelData.buffer])` làm tách bộ nhớ do trình duyệt quản lý. Hãy sao chép và chuyển đổi sang `Int16Array` (PCM16) mới trước khi gửi.
+
+```javascript
+// public/pcm-worklet.js
+class Pcm16WorkletProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this._chunkSize = 512; // 32ms @ 16kHz (đúng kích thước khung của Silero VAD)
+    this._buffer = new Int16Array(this._chunkSize);
+    this._offset = 0;
+  }
+
+  process(inputs) {
+    const input = inputs[0];
+    if (!input || input.length === 0) return true;
+
+    const channel = input[0];
+    for (let i = 0; i < channel.length; i++) {
+      const clamped = Math.max(-1, Math.min(1, channel[i]));
+      this._buffer[this._offset++] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
+
+      if (this._offset === this._chunkSize) {
+        const payload = this._buffer.slice();
+        this.port.postMessage(payload.buffer, [payload.buffer]);
+        this._offset = 0;
+      }
+    }
+    return true;
+  }
+}
+
+registerProcessor('pcm16-worklet', Pcm16WorkletProcessor);
+```
 
 ```typescript
 // client/src/audioStreamer.ts
 export class AudioStreamer {
-  private audioContext: AudioContext | null = null;
-  private mediaStream: MediaStream | null = null;
-  private audioInput: MediaStreamAudioSourceNode | null = null;
-  private processor: AudioWorkletNode | ScriptProcessorNode | null = null;
+  private ctx: AudioContext | null = null;
+  private stream: MediaStream | null = null;
   private ws: WebSocket | null = null;
-  private readonly sampleRate = 16000; // Target sample rate for Whisper
-  private readonly bufferSize = 4096; // Audio buffer size for processing
 
-  constructor(private websocketUrl: string) {}
+  constructor(
+    private wsUrl: string,
+    private onTranscript: (msg: { type: 'partial' | 'final'; text: string }) => void
+  ) {}
 
-  public async start(): Promise<void> {
-    if (this.audioContext) {
-      console.warn("AudioStreamer already started.");
-      return;
-    }
+  async start(): Promise<void> {
+    this.ws = new WebSocket(this.wsUrl);
+    this.ws.binaryType = 'arraybuffer';
+    this.ws.onmessage = (ev) => this.onTranscript(JSON.parse(ev.data));
 
-    this.audioContext = new (window.AudioContext || (window as any).webkitAudioContext)({
-      sampleRate: this.sampleRate,
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        sampleRate: 16000,
+        echoCancellation: true,
+        noiseSuppression: true,
+      },
     });
 
-    try {
-      this.mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      this.audioInput = this.audioContext.createMediaStreamSource(this.mediaStream);
+    this.ctx = new AudioContext({ sampleRate: 16000 });
+    await this.ctx.audioWorklet.addModule('/pcm-worklet.js');
 
-      // Use AudioWorklet for better performance and off-main-thread processing
-      // Fallback to ScriptProcessorNode if AudioWorklet is not available
-      if (this.audioContext.audioWorklet) {
-        await this.audioContext.audioWorklet.addModule('/audio-processor.js');
-        this.processor = new AudioWorkletNode(this.audioContext, 'audio-processor');
-      } else {
-        console.warn("AudioWorklet not supported, falling back to ScriptProcessorNode.");
-        this.processor = this.audioContext.createScriptProcessor(this.bufferSize, 1, 1);
-        (this.processor as ScriptProcessorNode).onaudioprocess = this.handleAudioProcess.bind(this);
+    const source = this.ctx.createMediaStreamSource(this.stream);
+    const worklet = new AudioWorkletNode(this.ctx, 'pcm16-worklet');
+
+    // Giữ đồ thị âm thanh chạy nhưng tắt loa ra để tránh hú micro
+    const silentGain = this.ctx.createGain();
+    silentGain.gain.value = 0;
+
+    source.connect(worklet);
+    worklet.connect(silentGain);
+    silentGain.connect(this.ctx.destination);
+
+    worklet.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(event.data);
       }
-
-      this.audioInput.connect(this.processor);
-      this.processor.connect(this.audioContext.destination); // Connect to destination to keep it alive
-
-      this.ws = new WebSocket(this.websocketUrl);
-      this.ws.binaryType = 'arraybuffer';
-
-      this.ws.onopen = () => console.log('WebSocket connected.');
-      this.ws.onclose = () => console.log('WebSocket disconnected.');
-      this.ws.onerror = (error) => console.error('WebSocket error:', error);
-
-      if (this.processor instanceof AudioWorkletNode) {
-        this.processor.port.onmessage = (event) => {
-          if (this.ws?.readyState === WebSocket.OPEN) {
-            this.ws.send(event.data); // Send raw PCM float32 data
-          }
-        };
-      }
-
-    } catch (error) {
-      console.error('Error starting audio stream:', error);
-      this.stop();
-      throw error;
-    }
+    };
   }
 
-  private handleAudioProcess(event: AudioProcessingEvent): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      const inputBuffer = event.inputBuffer.getChannelData(0);
-      this.ws.send(inputBuffer.buffer); // Send raw PCM float32 data
-    }
-  }
-
-  public stop(): void {
-    if (this.processor) {
-      this.processor.disconnect();
-      this.processor = null;
-    }
-    if (this.audioInput) {
-      this.audioInput.disconnect();
-      this.audioInput = null;
-    }
-    if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach(track => track.stop());
-      this.mediaStream = null;
-    }
-    if (this.audioContext) {
-      this.audioContext.close();
-      this.audioContext = null;
-    }
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
-    console.log('AudioStreamer stopped.');
+  stop(): void {
+    this.stream?.getTracks().forEach((t) => t.stop());
+    this.ctx?.close();
+    this.ws?.close();
   }
 }
-
-// client/public/audio-processor.js (AudioWorklet module)
-// This file needs to be served by your web server
-class AudioProcessor extends AudioWorkletProcessor {
-  process(inputs, outputs, parameters) {
-    const input = inputs[0];
-    if (input.length > 0) {
-      const channelData = input[0]; // Get the first channel (mono)
-      this.port.postMessage(channelData.buffer, [channelData.buffer]); // Transfer ownership
-    }
-    return true; // Keep the processor alive
-  }
-}
-registerProcessor('audio-processor', AudioProcessor);
 ```
 
-### Backend Rust: WebSockets, xử lý âm thanh và suy luận
+---
 
-Backend Rust sẽ sử dụng `tokio` cho các hoạt động bất đồng bộ, `warp` hoặc `axum` cho máy chủ WebSocket và `hound` để mã hóa WAV (nếu cần để gỡ lỗi/lưu trữ). Đối với Whisper, chúng ta sẽ sử dụng `whisper-rs` (ràng buộc Rust cho `whisper.cpp`) và `silero-vad` cho VAD.
+## 3. Backend Rust: Axum WebSockets + Silero VAD + `whisper-rs`
 
-#### Các phụ thuộc
+### `Cargo.toml`
+
+Dùng đúng phiên bản crate hiện hành và cờ tăng tốc GPU (`cuda` cho NVIDIA hoặc `metal` cho macOS—`whisper-rs` không có feature `"full"`):
 
 ```toml
-# Cargo.toml
+[package]
+name = "realtime-whisper-server"
+version = "0.1.0"
+edition = "2021"
+
 [dependencies]
+axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
-warp = "0.3" # Or axum = { version = "0.6", features = ["ws"] }
 futures-util = "0.3"
-bytes = "1"
-log = "0.4"
-env_logger = "0.10"
-# For whisper.cpp bindings
-whisper-rs = { version = "0.1.1", features = ["full"] } # Ensure whisper.cpp is built with GGML_CUDA=1 if using GPU
-# For VAD
-silero-vad = "0.1.0" # Or a custom VAD implementation
-# For audio processing
-symphonia = { version = "0.5", features = ["all"] } # For potential audio decoding/resampling if not 16kHz PCM
-# For serialization/deserialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+whisper-rs = { version = "0.13", features = ["cuda"] }
+voice_activity_detector = "0.2"
 ```
 
-#### Cấu trúc Backend
-
-Logic cốt lõi bao gồm:
-1.  **Máy chủ WebSocket**: Chấp nhận kết nối client và xử lý các khung âm thanh đến.
-2.  **Quản lý bộ đệm âm thanh**: Tích lũy các khung âm thanh đến vào một bộ đệm lớn hơn phù hợp cho VAD và Whisper.
-3.  **VAD**: Phát hiện các phân đoạn giọng nói để kích hoạt suy luận Whisper.
-4.  **Suy luận Whisper**: Chuyển đổi giọng nói đã phát hiện.
-5.  **Truyền phát kết quả**: Gửi kết quả chuyển đổi giọng nói một phần và cuối cùng trở lại client.
+### Triển khai Server (`src/main.rs`)
 
 ```rust
 // src/main.rs
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::IntoResponse,
+    routing::get,
+    Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
-use futures_util::{StreamExt, SinkExt};
-use warp::ws::{Message, WebSocket};
-use warp::Filter;
-use std::sync::{Arc, Mutex};
-use std::collections::VecDeque;
-use std::time::{Instant, Duration};
-
-// --- Whisper and VAD related imports ---
+use voice_activity_detector::VoiceActivityDetector;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
-use silero_vad::{Vad, VadNode};
 
-const SAMPLE_RATE: u32 = 16000;
-const WHISPER_MODEL_PATH: &str = "path/to/ggml-medium.en.bin"; // Path to your quantized Whisper model
-const VAD_MODEL_PATH: &str = "path/to/silero_vad.onnx"; // Path to your Silero VAD ONNX model
+const SAMPLE_RATE: i64 = 16_000;
+const VAD_CHUNK_SAMPLES: usize = 512; // 32ms @ 16kHz
+const MAX_UTTERANCE_SAMPLES: usize = 16_000 * 15;
+const PARTIAL_INTERVAL: Duration = Duration::from_millis(400);
+const SILENCE_FINALIZE: Duration = Duration::from_millis(500);
 
-// Audio buffer for a single client
-struct ClientAudioBuffer {
-    buffer: VecDeque<f32>,
-    last_audio_activity: Instant,
-    is_speaking: bool,
+#[derive(Clone)]
+struct AppState {
+    whisper: Arc<WhisperContext>,
 }
 
-impl ClientAudioBuffer {
-    fn new() -> Self {
-        ClientAudioBuffer {
-            buffer: VecDeque::new(),
-            last_audio_activity: Instant::now(),
-            is_speaking: false,
-        }
-    }
-
-    fn push_audio(&mut self, audio_data: &[f32]) {
-        self.buffer.extend(audio_data);
-        self.last_audio_activity = Instant::now();
-    }
-
-    fn get_audio_chunk(&mut self, duration_ms: u64) -> Option<Vec<f32>> {
-        let samples_needed = (SAMPLE_RATE as f32 * duration_ms as f32 / 1000.0) as usize;
-        if self.buffer.len() >= samples_needed {
-            let chunk: Vec<f32> = self.buffer.drain(0..samples_needed).collect();
-            Some(chunk)
-        } else {
-            None
-        }
-    }
-
-    fn clear_buffer(&mut self) {
-        self.buffer.clear();
-    }
+#[derive(Serialize)]
+struct TranscriptEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: String,
 }
 
 #[tokio::main]
 async fn main() {
-    env_logger::init();
+    tracing_subscriber::fmt::init();
 
-    // Load Whisper model once
-    let whisper_context = Arc::new(
-        WhisperContext::new_with_params(
-            WHISPER_MODEL_PATH,
-            WhisperContextParameters::default(),
-        )
-        .expect("Failed to load Whisper model"),
-    );
-    log::info!("Whisper model loaded: {}", WHISPER_MODEL_PATH);
+    let model_path = std::env::var("WHISPER_MODEL_PATH")
+        .unwrap_or_else(|_| "models/ggml-distil-small.en.bin".to_string());
 
-    // Load VAD model once
-    let vad_model = Arc::new(
-        Vad::builder()
-            .set_model_path(VAD_MODEL_PATH)
-            .set_sample_rate(SAMPLE_RATE)
-            .build()
-            .expect("Failed to load Silero VAD model"),
-    );
-    log::info!("Silero VAD model loaded: {}", VAD_MODEL_PATH);
+    let ctx = WhisperContext::new_with_params(&model_path, WhisperContextParameters::default())
+        .expect("Failed to load GGML Whisper model");
 
+    let state = AppState {
+        whisper: Arc::new(ctx),
+    };
 
-    let whisper_context_filter = warp::any().map(move || Arc::clone(&whisper_context));
-    let vad_model_filter = warp::any().map(move || Arc::clone(&vad_model));
+    let app = Router::new()
+        .route("/ws/transcribe", get(ws_handler))
+        .with_state(state);
 
-    let ws_route = warp::path("ws")
-        .and(warp::ws())
-        .and(whisper_context_filter)
-        .and(vad_model_filter)
-        .map(|ws: warp::ws::Ws, whisper_ctx: Arc<WhisperContext>, vad_model: Arc<Vad>| {
-            ws.on_upgrade(move |websocket| handle_websocket(websocket, whisper_ctx, vad_model))
-        });
-
-    let routes = ws_route.with(warp::log("websocket_server"));
-
-    log::info!("Server started on 127.0.0.1:8080");
-    warp::serve(routes).run(([127, 0, 0, 1], 8080)).await;
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
+        .await
+        .expect("Failed to bind port 8080");
+    tracing::info!("Listening on ws://0.0.0.0:8080/ws/transcribe");
+    axum::serve(listener, app).await.unwrap();
 }
 
-async fn handle_websocket(
-    websocket: WebSocket,
-    whisper_ctx: Arc<WhisperContext>,
-    vad_model: Arc<Vad>,
-) {
-    let (mut client_ws_tx, mut client_ws_rx) = websocket.split();
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, state.whisper))
+}
 
-    let (audio_tx, audio_rx) = mpsc::channel::<Vec<f32>>(100); // Channel for raw audio chunks
-    let (transcription_tx, mut transcription_rx) = mpsc::channel::<String>(10); // Channel for transcription results
+async fn handle_socket(socket: WebSocket, whisper: Arc<WhisperContext>) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (out_tx, mut out_rx) = mpsc::channel::<TranscriptEvent>(32);
 
-    // Spawn a task to send transcription results back to the client
-    tokio::spawn(async move {
-        while let Some(transcription) = transcription_rx.recv().await {
-            if let Err(e) = client_ws_tx.send(Message::text(transcription)).await {
-                log::error!("Failed to send transcription to client: {}", e);
-                break;
+    let writer = tokio::spawn(async move {
+        while let Some(ev) = out_rx.recv().await {
+            if let Ok(json) = serde_json::to_string(&ev) {
+                if ws_tx.send(Message::Text(json.into())).await.is_err() {
+                    break;
+                }
             }
         }
-        log::info!("Transcription sender task terminated.");
     });
 
-    // Spawn a task to process audio and run VAD/Whisper
-    let whisper_ctx_clone = Arc::clone(&whisper_ctx);
-    let vad_model_clone = Arc::clone(&vad_model);
-    tokio::spawn(async move {
-        let mut client_audio_buffer = ClientAudioBuffer::new();
-        let mut vad_node = VadNode::new(vad_model_clone, SAMPLE_RATE, 512); // VAD processing frame size
+    let mut vad = VoiceActivityDetector::builder()
+        .sample_rate(SAMPLE_RATE)
+        .chunk_size(VAD_CHUNK_SAMPLES)
+        .build()
+        .expect("Failed to initialize Silero VAD");
 
-        let mut current_speech_buffer: Vec<f32> = Vec::new();
-        let mut last_vad_activity = Instant::now();
-        let vad_timeout = Duration::from_secs(2); // How long to wait after speech ends before transcribing
+    let mut pcm_i16_queue: Vec<i16> = Vec::with_capacity(4096);
+    let mut utterance_f32: Vec<f32> = Vec::with_capacity(SAMPLE_RATE as usize * 10);
+    let mut speaking = false;
+    let mut last_voice_at = Instant::now();
+    let mut last_partial_at = Instant::now();
 
-        let mut whisper_session = whisper_ctx_clone.create_state().expect("Failed to create Whisper state");
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        let Message::Binary(bytes) = msg else { continue };
 
-        while let Some(audio_chunk) = audio_rx.recv().await {
-            client_audio_buffer.push_audio(&audio_chunk);
+        for pair in bytes.chunks_exact(2) {
+            pcm_i16_queue.push(i16::from_le_bytes([pair[0], pair[1]]));
+        }
 
-            // Process audio in smaller VAD-friendly chunks
-            while let Some(vad_chunk) = client_audio_buffer.get_audio_chunk(30) { // 30ms chunks for VAD
-                let speech_prob = vad_node.process(&vad_chunk).expect("VAD processing failed");
+        while pcm_i16_queue.len() >= VAD_CHUNK_SAMPLES {
+            let chunk: Vec<i16> = pcm_i16_queue.drain(..VAD_CHUNK_SAMPLES).collect();
+            let speech_prob = vad.predict(chunk.iter().copied());
 
-                if speech_prob > 0.5 { // Threshold for speech detection
-                    current_speech_buffer.extend(vad_chunk);
-                    last_vad_activity = Instant::now();
-                    client_audio_buffer.is_speaking = true;
-                } else {
-                    // If not speaking, but we were recently, check for timeout
-                    if client_audio_buffer.is_speaking && last_vad_activity.elapsed() > vad_timeout {
-                        // Speech has ended, transcribe the accumulated buffer
-                        if !current_speech_buffer.is_empty() {
-                            log::info!("Speech ended, transcribing {} samples.", current_speech_buffer.len());
-                            let transcription = run_whisper_inference(
-                                &whisper_ctx_clone,
-                                &mut whisper_session,
-                                &current_speech_buffer,
-                            );
-                            if let Err(e) = transcription_tx.send(transcription).await {
-                                log::error!("Failed to send final transcription: {}", e);
-                            }
-                            current_speech_buffer.clear();
+            if speech_prob > 0.5 {
+                speaking = true;
+                last_voice_at = Instant::now();
+                utterance_f32.extend(chunk.iter().map(|&s| s as f32 / 32768.0));
+
+                if utterance_f32.len() >= 8_000 && last_partial_at.elapsed() >= PARTIAL_INTERVAL {
+                    last_partial_at = Instant::now();
+                    let audio_copy = utterance_f32.clone();
+                    let ctx_clone = Arc::clone(&whisper);
+                    if let Ok(text) = tokio::task::spawn_blocking(move || {
+                        transcribe_blocking(&ctx_clone, &audio_copy)
+                    })
+                    .await
+                    {
+                        if !text.is_empty() {
+                            let _ = out_tx.try_send(TranscriptEvent { kind: "partial", text });
                         }
-                        client_audio_buffer.is_speaking = false;
-                    } else if client_audio_buffer.is_speaking {
-                        // Still within timeout, keep accumulating non-speech for context
-                        current_speech_buffer.extend(vad_chunk);
                     }
                 }
+            } else if speaking {
+                utterance_f32.extend(chunk.iter().map(|&s| s as f32 / 32768.0));
             }
 
-            // Periodically transcribe partial results if speaking
-            if client_audio_buffer.is_speaking && current_speech_buffer.len() > (SAMPLE_RATE as usize * 1) { // Transcribe every 1 second of speech
-                let partial_transcription = run_whisper_inference(
-                    &whisper_ctx_clone,
-                    &mut whisper_session,
-                    &current_speech_buffer,
-                );
-                if let Err(e) = transcription_tx.send(format!("[partial] {}", partial_transcription)).await {
-                    log::error!("Failed to send partial transcription: {}", e);
-                }
-            }
-        }
-        // Handle any remaining speech in buffer when audio stream ends
-        if !current_speech_buffer.is_empty() {
-            log::info!("Stream ended, transcribing remaining {} samples.", current_speech_buffer.len());
-            let transcription = run_whisper_inference(
-                &whisper_ctx_clone,
-                &mut whisper_session,
-                &current_speech_buffer,
-            );
-            if let Err(e) = transcription_tx.send(transcription).await {
-                log::error!("Failed to send final transcription on stream end: {}", e);
-            }
-        }
-        log::info!("Audio processor task terminated.");
-    });
+            let should_finalize = speaking
+                && (last_voice_at.elapsed() >= SILENCE_FINALIZE
+                    || utterance_f32.len() >= MAX_UTTERANCE_SAMPLES);
 
-    // Receive audio data from client
-    while let Some(result) = client_ws_rx.next().await {
-        match result {
-            Ok(msg) => {
-                if msg.is_binary() {
-                    let audio_bytes = msg.as_bytes();
-                    // Assuming client sends f32 raw PCM
-                    let audio_data: Vec<f32> = audio_bytes
-                        .chunks_exact(4)
-                        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-                        .collect();
-
-                    if let Err(e) = audio_tx.send(audio_data).await {
-                        log::error!("Failed to send audio chunk to processor: {}", e);
-                        break;
+            if should_finalize {
+                speaking = false;
+                let audio_final = std::mem::take(&mut utterance_f32);
+                let ctx_clone = Arc::clone(&whisper);
+                if let Ok(text) = tokio::task::spawn_blocking(move || {
+                    transcribe_blocking(&ctx_clone, &audio_final)
+                })
+                .await
+                {
+                    if !text.is_empty() {
+                        let _ = out_tx.send(TranscriptEvent { kind: "final", text }).await;
                     }
-                } else if msg.is_text() {
-                    log::debug!("Received text message from client: {}", msg.to_str().unwrap_or_default());
-                    // Handle control messages if any
                 }
-            }
-            Err(e) => {
-                log::error!("WebSocket receive error: {}", e);
-                break;
             }
         }
     }
-    log::info!("Client WebSocket disconnected.");
+
+    drop(out_tx);
+    let _ = writer.await;
 }
 
-fn run_whisper_inference(
-    ctx: &WhisperContext,
-    state: &mut whisper_rs::WhisperState,
-    audio_data: &[f32],
-) -> String {
+fn transcribe_blocking(ctx: &WhisperContext, audio: &[f32]) -> String {
+    let mut state = match ctx.create_state() {
+        Ok(s) => s,
+        Err(_) => return String::new(),
+    };
+
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-    params.set_print_progress(false);
+    params.set_n_threads(4);
+    params.set_language(Some("en"));
+    params.set_single_segment(true);
+    params.set_no_context(true);
+    params.set_suppress_blank(true);
     params.set_print_special(false);
+    params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
-    params.set_language(Some("en"));
-    params.set_n_threads(4); // Adjust based on CPU cores
 
-    // Run the inference
-    state.full(params, audio_data).expect("Failed to run Whisper inference");
-
-    // Iterate over the segments and collect the text
-    let mut result = String::new();
-    let num_segments = state.full_n_segments().expect("Failed to get number of segments");
-    for i in 0..num_segments {
-        let text = state.full_get_segment_text(i).expect("Failed to get segment text");
-        result.push_str(&text);
+    if state.full(params, audio).is_err() {
+        return String::new();
     }
-    result.trim().to_string()
+
+    let mut out = String::new();
+    for i in 0..state.full_n_segments() {
+        if let Some(seg) = state.get_segment(i) {
+            if let Ok(text) = seg.to_str_lossy() {
+                out.push_str(&text);
+            }
+        }
+    }
+    out.trim().to_string()
 }
 ```
 
-### Các cân nhắc và đánh đổi về hiệu suất
+---
 
-| Tính năng/Chỉ số | Kênh dữ liệu WebRTC | WebSocket (PCM thô) | `whisper.cpp` (Đã lượng tử hóa) | Silero VAD |
-|---|---|---|---|---|
-| **Độ trễ** | Thấp (P2P) | Thấp (Client-Server) | Trung bình (phụ thuộc vào kích thước mô hình/CPU/GPU) | Rất thấp |
-| **Thông lượng** | Cao | Cao | N/A (thời gian suy luận) | N/A (thời gian suy luận) |
-| **Độ phức tạp** | Cao (ICE, SDP, NAT) | Trung bình (Server-Client) | Trung bình (ràng buộc C, quản lý mô hình) | Thấp (thời gian chạy ONNX) |
-| **Chất lượng âm thanh** | Đã thương lượng (Opus) | Thô (có thể cấu hình) | Đầu vào: 16kHz PCM | Đầu vào: 16kHz PCM |
-| **Sử dụng CPU** | Thấp (mã hóa phía client) | Thấp (mã hóa phía client) | Cao (suy luận CPU/GPU) | Thấp |
-| **Chi phí mạng** | Cao hơn (giao thức) | Thấp hơn (dữ liệu thô) | N/A | N/A |
-| **Khả năng mở rộng** | Khó hơn (P2P) | Dễ hơn (cân bằng tải) | Mở rộng theo chiều dọc (GPU) | Mở rộng theo chiều ngang (nhiều phiên bản hơn) |
-| **Triển khai** | Phức tạp | Đơn giản hơn | Yêu cầu tệp mô hình | Yêu cầu mô hình ONNX |
+## 4. Chọn mô hình Whisper phù hợp cho độ trễ thời gian thực
 
-**Phân tích độ trễ:**
-*   **Thu nhận & Mã hóa âm thanh phía client**: ~10-30ms (bộ đệm trình duyệt, xử lý `AudioContext`).
-*   **Độ trễ mạng (Client đến Server)**: ~10-100ms (phụ thuộc vào điều kiện mạng).
-*   **Đệm âm thanh máy chủ**: ~30-100ms (để tích lũy đủ âm thanh cho VAD/Whisper).
-*   **Xử lý VAD**: ~5-10ms mỗi đoạn.
-*   **Suy luận Whisper**: ~50-500ms (phụ thuộc vào kích thước mô hình, phần cứng, độ dài đoạn âm thanh). Đối với dưới 200ms, đây là đường dẫn quan trọng. Sử dụng `ggml-tiny.en` hoặc `ggml-base.en` trên CPU hoặc GPU có khả năng là điều cần thiết.
-*   **Độ trễ mạng (Server đến Client)**: ~10-100ms.
-*   **Kết xuất client**: ~10ms.
+| Mô hình (GGML / Quantized) | VRAM / RAM | Thời gian xử lý 5s trên RTX 4090 / Apple M3 | Phù hợp nhất |
+|---|---|---|---|
+| `ggml-distil-small.en.bin` | ~400 MB | 35–80 ms | Voice agent tiếng Anh siêu thấp độ trễ |
+| `ggml-large-v3-turbo-q5_0.bin` | ~600 MB | 80–160 ms | Cân bằng tốt nhất cho đa ngôn ngữ (bao gồm tiếng Việt, Nhật) |
+| `ggml-medium.en-q5_0.bin` | ~540 MB | 110–220 ms | Ghi âm đọc chính tả tiếng Anh chính xác cao |
+| `ggml-large-v3.bin` (FP16) | ~3.1 GB | 250–600 ms | Xử lý lô ngoại tuyến |
 
-Để đạt được độ trễ đầu cuối dưới 200ms, cần phân đoạn mạnh mẽ, VAD nhanh và suy luận Whisper được tối ưu hóa cao (ví dụ: `ggml-tiny.en` trên CPU hoặc GPU mạnh mẽ).
+---
 
-### Các vấn đề và khắc phục sự cố trong sản xuất
+## Những lỗi vận hành cần tránh
 
-1.  **Lỗi tải mô hình Whisper**:
-    *   **Triệu chứng**: `Failed to load Whisper model` hoặc `whisper_init_from_file: failed to open`
-    *   **Nguyên nhân**: Đường dẫn không chính xác đến tệp mô hình `ggml-*.bin`, quyền truy cập tệp hoặc mô hình bị hỏng.
-    *   **Khắc phục**: Kiểm tra lại `WHISPER_MODEL_PATH`. Đảm bảo tiến trình Rust có quyền đọc. Tải lại mô hình nếu bị hỏng. Đảm bảo `whisper-rs` được xây dựng với phiên bản `whisper.cpp` tương thích.
-2.  **Lỗi tải mô hình VAD**:
-    *   **Triệu chứng**: `Failed to load Silero VAD model`
-    *   **Nguyên nhân**: Đường dẫn không chính xác đến `silero_vad.onnx`, thiếu các phụ thuộc thời gian chạy ONNX hoặc phiên bản mô hình ONNX không tương thích.
-    *   **Khắc phục**: Xác minh `VAD_MODEL_PATH`. Đảm bảo `onnxruntime` được cài đặt và liên kết chính xác nếu `silero-vad` dựa vào nó (nó thường đi kèm một phiên bản tối thiểu).
-3.  **Lấy mẫu lại âm thanh/Không khớp định dạng**:
-    *   **Triệu chứng**: Chuyển đổi giọng nói bị méo, không có chuyển đổi giọng nói hoặc lỗi `whisper_full: invalid audio length`.
-    *   **Nguyên nhân**: Client gửi âm thanh ở tốc độ lấy mẫu hoặc định dạng khác (ví dụ: 48kHz, int16) so với mong đợi (16kHz, f32).
-    *   **Khắc phục**: Đảm bảo `AudioContext` của client được cấu hình cho 16kHz. Xác minh chuyển đổi `f32` trên máy chủ. Nếu client gửi `int16`, hãy chuyển đổi sang `f32` trên máy chủ.
-        ```rust
-        // Example: converting i16 to f32
-        fn convert_i16_to_f32(audio_data_i16: &[i16]) -> Vec<f32> {
-            audio_data_i16.iter().map(|&s| s as f32 / 32768.0).collect()
-        }
-        ```
-4.  **Độ trễ cao / Chuyển đổi giọng nói chậm**:
-    *   **Triệu chứng**: Chuyển đổi giọng nói xuất hiện bị trễ đáng kể.
-    *   **Nguyên nhân**: Các đoạn âm thanh lớn được gửi đến Whisper, CPU/GPU chậm, mô hình Whisper lớn (`ggml-large`), không đủ luồng cho Whisper hoặc VAD không kích hoạt suy luận đủ nhanh.
-    *   **Khắc phục**:
-        *   Sử dụng các mô hình Whisper nhỏ hơn (`ggml-tiny.en`, `ggml-base.en`).
-        *   Tăng `params.set_n_threads()` cho Whisper (lên đến số lõi vật lý).
-        *   Tối ưu hóa các tham số VAD (`vad_timeout`, kích thước `get_audio_chunk`) để kích hoạt suy luận nhanh hơn.
-        *   Đảm bảo `whisper.cpp` được biên dịch với hỗ trợ GPU (ví dụ: `GGML_CUDA=1`) nếu có GPU và `whisper-rs` được cấu hình để sử dụng nó.
-5.  **Mất kết nối WebSocket**:
-    *   **Triệu chứng**: Nhật ký client hoặc máy chủ hiển thị các sự kiện đóng WebSocket thường xuyên.
-    *   **Nguyên nhân**: Mạng không ổn định, máy chủ quá tải, lỗi không được xử lý trong trình xử lý WebSocket hoặc `AudioContext` phía client bị thu gom rác nếu không được kết nối với `destination`.
-    *   **Khắc phục**: Triển khai logic kết nối lại phía client. Đảm bảo xử lý lỗi phía máy chủ mạnh mẽ. Giữ `AudioContext` được kết nối với `destination` hoặc `GainNode` được kết nối với `destination` để ngăn nó bị loại bỏ. Triển khai nhịp tim WebSocket (ping/pong) để phát hiện các kết nối chết.
-6.  **Rò rỉ bộ nhớ**:
-    *   **Triệu chứng**: Mức sử dụng bộ nhớ máy chủ tăng đều đặn theo thời gian.
-    *   **Nguyên nhân**: Bộ đệm âm thanh không được xóa, `WhisperState` của Whisper không được quản lý đúng cách hoặc `VecDeque` tăng vô hạn.
-    *   **Khắc phục**: Đảm bảo `ClientAudioBuffer.clear_buffer()` được gọi khi thích hợp. `whisper-rs` `WhisperState` nên được sử dụng lại cho mỗi phiên. Giám sát kích thước `VecDeque` và triển khai giới hạn nếu cần.
+1. **Gọi `state.full()` trực tiếp trong `async fn`:** Làm treo luồng Tokio 100–500 ms khiến mọi kết nối WebSocket khác rớt ping/pong. Luôn dùng `tokio::task::spawn_blocking` (hoặc worker pool có semaphore).
+2. **Ảo giác `"Thank you."` / `"[BLANK_AUDIO]"` khi im lặng:** Lọc chặt bằng Silero VAD kèm bộ đệm vòng 150–250 ms trước khi nói để không cắt mất âm đầu.
+3. **Nhấp nháy chữ ở kết quả `partial`:** Áp dụng quy tắc **LocalAgreement-2** (chỉ khóa từ trùng khớp qua 2 lượt chạy liên tiếp) trước khi hiển thị cố định trên UI.
+4. **Lệch tần số lấy mẫu trên trình duyệt:** Kiểm tra `ctx.sampleRate` và thực hiện resample về 16 kHz nếu phần cứng ép chạy ở 48 kHz.
 
-### Các câu hỏi thường gặp
+---
 
-1.  **Tại sao sử dụng WebSockets thay vì WebRTC để truyền phát âm thanh?**
-    Mặc dù WebRTC cung cấp khả năng ngang hàng và xử lý phương tiện tích hợp, nhưng đối với dịch vụ chuyển đổi giọng nói thành văn bản tập trung vào máy chủ, WebSockets thường đơn giản hóa kiến trúc. Tín hiệu của WebRTC, đàm phán ICE và xuyên NAT làm tăng đáng kể độ phức tạp. WebSockets cung cấp một kênh song công hoàn toàn, độ trễ thấp phù hợp để gửi các bộ đệm âm thanh thô trực tiếp đến một máy chủ trung tâm để xử lý, điều này dễ dàng mở rộng theo chiều ngang hơn.
+## Câu hỏi thường gặp
 
-2.  **Làm cách nào để đạt được độ trễ đầu cuối dưới 200ms?**
-    Điều này rất khó khăn. Các chiến lược chính bao gồm:
-    *   **Phía client**: Thu và gửi các đoạn âm thanh nhỏ (ví dụ: 30-50ms) ngay lập tức.
-    *   **Mạng**: Giảm thiểu độ trễ mạng (ví dụ: triển khai máy chủ gần người dùng về mặt địa lý).
-    *   **Phía máy chủ**:
-        *   Sử dụng mô hình Whisper được tối ưu hóa cao, đã được lượng tử hóa (ví dụ: `ggml-tiny.en` hoặc `ggml-base.en`).
-        *   Tận dụng tăng tốc GPU cho suy luận Whisper nếu có.
-        *   Sử dụng VAD mạnh mẽ để chỉ chuyển đổi giọng nói các phân đoạn giọng nói, giảm thiểu các cuộc gọi Whisper.
-        *   Xử lý âm thanh trong các đoạn nhỏ, có kích thước cố định cho VAD và sau đó tích lũy cho Whisper.
-        *   Tận dụng hiệu suất của Rust và các ràng buộc C của `whisper.cpp` để giảm thiểu chi phí.
-        *   Truyền phát kết quả một phần ngay khi chúng có sẵn.
+<FAQ>
+  <Question>Vì sao bắt buộc phải chạy suy luận `whisper-rs` bên trong `tokio::task::spawn_blocking`?</Question>
+  <Answer>
+    `whisper.cpp` thực thi tính toán đồng bộ kéo dài hàng chục đến hàng trăm mili giây. Gọi trực tiếp trên luồng Tokio async sẽ làm tắc toàn bộ tác vụ WebSocket khác trên cùng luồng.
+  </Answer>
 
-3.  **Tôi có thể sử dụng mô hình Whisper lớn hơn để có độ chính xác tốt hơn không?**
-    Có, nhưng phải trả giá bằng độ trễ tăng lên. Các mô hình lớn hơn như `ggml-medium.en` hoặc `ggml-large.en` cung cấp độ chính xác cao hơn nhưng yêu cầu tài nguyên tính toán và thời gian suy luận nhiều hơn đáng kể. Đối với các ứng dụng thời gian thực với yêu cầu độ trễ nghiêm ngặt, một mô hình nhỏ hơn thường là một sự thỏa hiệp cần thiết. Cân nhắc sử dụng một mô hình nhỏ hơn cho kết quả một phần theo thời gian thực và một mô hình lớn hơn cho chuyển đổi giọng nói cuối cùng, đã được xử lý hậu kỳ nếu độ chính xác là tối quan trọng.
+  <Question>Tại sao không được nối thẳng `AudioWorkletNode` ra `audioContext.destination`?</Question>
+  <Answer>
+    Nối thẳng micro ra loa tạo vòng hồi tiếp âm thanh gây hú ngay lập tức. Hãy nối qua một `GainNode` có `gain.value = 0` để giữ đồ thị âm thanh hoạt động êm ái.
+  </Answer>
 
-4.  **VAD cải thiện đường ống chuyển đổi giọng nói thành văn bản như thế nào?**
-    Phát hiện hoạt động giọng nói (VAD) rất quan trọng đối với hiệu suất thời gian thực và hiệu quả tài nguyên. Nó xác định các phân đoạn giọng nói trong luồng âm thanh, cho phép mô hình Whisper chỉ xử lý âm thanh liên quan. Điều này làm giảm số lượng cuộc gọi suy luận Whisper, tiết kiệm chu kỳ CPU/GPU và ngăn chặn việc chuyển đổi giọng nói im lặng hoặc tiếng ồn xung quanh, dẫn đến kết quả nhanh hơn và rõ ràng hơn. Nó cũng giúp phân đoạn lời nói liên tục thành các câu nói có ý nghĩa.
+  <Question>Khi nào nên dùng WebRTC thay cho WebSockets cho Whisper thời gian thực?</Question>
+  <Answer>
+    Dùng WebSockets cho ghi âm trình duyệt đơn giản trên mạng ổn định. Dùng WebRTC (Opus trên UDP qua LiveKit hoặc `webrtc-rs`) cho ứng dụng di động hoặc voice agent song công để tránh nghẽn đầu hàng TCP khi mất gói.
+  </Answer>
+</FAQ>
 
-5.  **Điều gì sẽ xảy ra nếu âm thanh client của tôi không phải là 16kHz PCM?**
-    Mô hình Whisper mong đợi âm thanh `f32` PCM đơn âm 16kHz. Nếu client của bạn gửi âm thanh ở định dạng khác (ví dụ: 48kHz, âm thanh nổi, `int16`), bạn phải lấy mẫu lại và chuyển đổi nó ở phía client hoặc máy chủ. Thực hiện điều này ở phía client (sử dụng thuộc tính `sampleRate` của `AudioContext`) sẽ giảm tải công việc cho máy chủ. Nếu được thực hiện trên máy chủ, các thư viện như `symphonia` hoặc `rubato` có thể xử lý việc lấy mẫu lại và chuyển đổi định dạng một cách hiệu quả.
-
-## Bạn cũng có thể thích
-
-- [Biên dịch chương trình C bằng Make: Những điều tôi ước mình đã biết](/vi/blog/compiling-c-programs-with-make-a-step-by)
-- [Các quy tắc bất thành văn của chương trình Terminal](/vi/blog/unwritten-rules-of-terminal-programs)
-- [Tại sao pipe đôi khi bị \"kẹt\": buffering](/vi/blog/why-pipes-sometimes-get-stuck-buffering)
-- [SSH và SCP: Hai công cụ mọi nhà phát triển thực sự nên hiểu rõ](/vi/blog/ssh-scp)
-
+---
 
 ## Kiểm tra kiến thức
 
 <Quiz questions={
   [
     {
-      "question": "Trong một hệ thống chuyển đổi giọng nói thành văn bản theo thời gian thực như mô tả, sự đánh đổi kiến trúc chính khi quyết định giữa WebRTC và WebSockets để truyền âm thanh từ client đến server là gì?",
+      "question": "Máy chủ Rust Axum WebSocket gọi trực tiếp `whisper_state.full(params, &audio)` bên trong `handle_socket`. Khi 4 người nói cùng lúc, các client WebSocket nhàn rỗi khác bị rớt kết nối. Nguyên nhân gốc rễ là gì?",
       "options": [
-        "WebRTC cung cấp khả năng tương thích trình duyệt tốt hơn trên các thiết bị cũ, trong khi WebSockets cung cấp bảo mật vượt trội.",
-        "WebSockets cung cấp khả năng peer-to-peer tích hợp, trong khi WebRTC phù hợp hơn cho giao tiếp tập trung vào server.",
-        "WebRTC đơn giản hóa việc xử lý media và cung cấp kết nối peer-to-peer trực tiếp, nhưng WebSockets thường đơn giản hơn để quản lý và mở rộng cho các luồng dữ liệu tập trung vào server.",
-        "WebSockets vốn hỗ trợ độ trễ thấp hơn cho truyền phát âm thanh, trong khi WebRTC gây ra sự chậm trễ đáng kể trong việc đệm."
-      ],
-      "correctAnswer": 2,
-      "explanation": "WebRTC cung cấp khả năng peer-to-peer và xử lý media tích hợp, nhưng đối với một dịch vụ chuyển đổi giọng nói thành văn bản tập trung vào server, kết nối WebSocket cho dữ liệu âm thanh thường đơn giản hơn để quản lý và mở rộng. Điều này làm nổi bật sự đánh đổi: điểm mạnh của WebRTC nằm ở peer-to-peer và xử lý media phong phú, trong khi WebSockets thường được ưu tiên cho các luồng dữ liệu tập trung vào server đơn giản, có thể mở rộng, ngay cả đối với âm thanh thời gian thực."
-    },
-    {
-      "question": "Việc thu âm thanh phía client sử dụng `AudioContext` để lấy mẫu lại âm thanh thành 16kHz trước khi gửi qua WebSocket. Lý do kỹ thuật quan trọng nhất cho bước lấy mẫu lại cụ thể này trong một pipeline chuyển đổi giọng nói Whisper thời gian thực là gì?",
-      "options": [
-        "Để giảm tổng băng thông tiêu thụ, vì các tệp âm thanh 16kHz nhỏ hơn đáng kể so với các tốc độ lấy mẫu cao hơn.",
-        "Để đảm bảo khả năng tương thích với tốc độ lấy mẫu đầu vào dự kiến của mô hình Whisper, tối ưu hóa độ chính xác và hiệu quả suy luận.",
-        "Để cải thiện chất lượng âm thanh cho việc chuyển đổi giọng nói, vì 16kHz là tốc độ lấy mẫu tối ưu cho nhận dạng giọng nói của con người.",
-        "Để đơn giản hóa logic xử lý âm thanh phía server bằng cách chuẩn hóa định dạng đầu vào, bất kể khả năng thiết bị âm thanh gốc của client."
+        "Axum chỉ hỗ trợ tối đa 4 kết nối WebSocket.",
+        "Lời gọi `whisper.cpp` đồng bộ làm chặn các luồng worker bất đồng bộ của Tokio, khiến I/O mạng và khung ping/pong của client khác bị bỏ đói.",
+        "Silero VAD tự đóng socket sau 512 mẫu.",
+        "Âm thanh PCM16 không truyền được qua khung nhị phân của Axum."
       ],
       "correctAnswer": 1,
-      "explanation": "Chúng ta sẽ sử dụng `AudioContext` để thu dữ liệu PCM thô, lấy mẫu lại thành 16kHz và gửi qua WebSocket và trong mã, `private readonly sampleRate = 16000; // Target sample rate for Whisper`. Điều này chỉ ra rằng việc lấy mẫu lại thành 16kHz là rất quan trọng vì đây là tốc độ lấy mẫu cụ thể mà mô hình Whisper (hoặc `whisper.cpp` trong trường hợp này) được tối ưu hóa, đảm bảo suy luận chính xác và hiệu quả. Mặc dù nó cũng có thể giảm băng thông và đơn giản hóa quá trình xử lý của server, động lực chính là khả năng tương thích và hiệu suất với mô hình AI."
+      "explanation": "Các lời gọi FFI nặng CPU/GPU như `whisper_rs::WhisperState::full()` phải được đẩy sang `tokio::task::spawn_blocking` để luồng executor của Tokio luôn rảnh phục vụ I/O mạng."
+    },
+    {
+      "question": "Vì sao `AudioWorkletProcessor` trên trình duyệt sẽ lỗi hoặc hỏng âm thanh nếu gọi trực tiếp `this.port.postMessage(channelData.buffer, [channelData.buffer])`?",
+      "options": [
+        "WebSockets chỉ nhận chuỗi văn bản UTF-8.",
+        "Chuyển quyền sở hữu `channelData.buffer` làm tách (detach) bộ nhớ `ArrayBuffer` mà engine Web Audio đang tái sử dụng; phải sao chép/chuyển đổi sang buffer mới trước khi gửi.",
+        "`AudioWorkletProcessor` chỉ chạy ở 48 kHz.",
+        "`JSON.stringify` không mã hóa được số Float32."
+      ],
+      "correctAnswer": 1,
+      "explanation": "Mảng đầu vào trong `process()` thuộc sở hữu của luồng âm thanh trình duyệt. Sao chép sang `Int16Array` (PCM16) vừa tránh lỗi detach bộ đệm vừa giảm một nửa băng thông mạng."
     }
   ]
 } />
 
+## Bạn cũng có thể thích
+
+- [Xây dựng Microservice thông lượng cao với Rust và Axum: Hướng dẫn Production đầy đủ](/vi/blog/rust-axum-production-microservices)
+- [Xây dựng tác nhân AI tự trị trong Rust](/vi/blog/rust-autonomous-ai-agents)
+- [Dynamic Batching liên tục trong suy luận LLM: Điểm chuẩn độ trễ của Orca, vLLM & TGI](/vi/blog/continuous-batching-llm-serving-orca-tgi-vllm)
+- [vLLM vs Ollama: Thông lượng LLM cục bộ & Điểm chuẩn GPU](/vi/blog/vllm-vs-ollama-local-llm-benchmarking)
