@@ -1,7 +1,8 @@
 ---
-title: "PythonFastAPIを高並行処理向けに最適化する"
+title: "Python FastAPIを高並行処理向けに最適化する (2026)"
 date: '2026-07-31'
-summary: "Uvicorn、Gunicornワーカー、asyncパターン、データベースコネクションプーリングを網羅し、高並行処理環境におけるFastAPIアプリケーションのパフォーマンスを最大化するための詳細な解説。"
+lastUpdated: '2026-12-18'
+summary: "本番FastAPIの高並行チューニング: Uvicorn/Gunicornワーカー設計、async def・def・ProcessPoolExecutorの使い分け、lifespanでのhttpx共有、asyncpgプール計算。"
 tags: ["python", "backend", "performance"]
 draft: false
 featured: true
@@ -9,11 +10,9 @@ category: Tech
 images: ['/static/images/optimizing-fastapi-high-concurrency.webp']
 ---
 
-FastAPIは、PythonのWeb開発エコシステムに旋風を巻き起こしました。優れた開発者体験、自動的なSwagger UI生成、Pydanticによる堅牢なデータ検証により、現代のPython APIの選択肢としてますます選ばれるフレームワークとなっています。しかし、その最も称賛される機能は、おそらくその速度でしょう。ベンチマークでは、FastAPIは利用可能な最速のPythonフレームワークの1つとして頻繁に位置づけられ、特定のシナリオではNodeJSやGoに匹敵します。
+FastAPIは合成「Hello World」ベンチマークでは圧倒的に高速ですが、実トラフィック300同時接続あたりで急に詰まる原因は毎回ほぼ同じ4つです。`async def` 内でブロッキングI/Oを呼ぶ、リクエストごとに `httpx.AsyncClient()` を作り直す、8コアVMでUvicornを1プロセスしか立てない、あるいは `pool_size=20` を複数ワーカーに掛けてPostgreSQLの `max_connections` を枯渇させるケースです。
 
-しかし、デフォルトのパフォーマンスは誤解を招く可能性があります。「Hello World」の単純なベンチマークは驚くほど高速に実行されますが、数千の同時ユーザー、大量のデータベースクエリ、外部API呼び出しといった高並行性ワークロードを扱う実際のアプリケーションでは、慎重な設定とアーキテクチャ上の事前検討が必要です。素朴なFastAPIアプリケーションを高並行性環境にデプロイすると、すぐにそのプレッシャーに耐えられなくなるかもしれません。
-
-この詳細なガイドでは、高並行性環境向けにPython FastAPIを最適化するための重要な戦略を探ります。プロセス管理、Pythonのイベントループのニュアンス、データベース接続プーリング、高度なシリアル化技術について説明し、バックエンドが適切にスケールするようにします。
+この記事では本番FastAPIの同時処理性能を引き出す実務チェックリストを整理します。
 
 <AudioPlayer src="/static/audio/optimizing-fastapi-high-concurrency-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -25,221 +24,142 @@ FastAPIは、PythonのWeb開発エコシステムに旋風を巻き起こしま�
   articles={[
     { title: "FastAPIとLitestar（2026年版）：パフォーマンスとベンチマーク", href: "/ja/blog/fastapi-vs-litestar-comparison" },
     { title: "FastAPIとCelery (2026): BackgroundTasks vs 分散キュー", href: "/ja/blog/fastapi-vs-celery-background-tasks" },
-    { title: "PythonFastAPIを高並行処理向けに最適化する", href: "/ja/blog/optimizing-fastapi-high-concurrency" },
+    { title: "Python FastAPIを高並行処理向けに最適化する (2026)", href: "/ja/blog/optimizing-fastapi-high-concurrency" },
     { title: "PythonAsyncio徹底解説:2026年のコルーチン、タスク、イベントループ", href: "/ja/blog/python-asyncio-deep-dive" }
   ]}
 />
 
 ---
 
-## 1. 基本: ASGIとUvicorn
+## 1. プロセス構成: コンテナ環境 vs マルチコアVM
 
-FastAPIを最適化する方法を理解するには、まずそれがどのように実行されるかを理解する必要があります。DjangoやFlaskのような従来のPython Webフレームワークは、本質的に同期的なWSGI（Web Server Gateway Interface）に基づいて構築されていました。一方、FastAPIはASGI（Asynchronous Server Gateway Interface）に基づいて構築されています。
+単一のUvicornプロセスは1つのCPUコア上で1つの `asyncio` イベントループ（Linuxでは `uvloop` + `httptools`）を実行します。
 
-ASGIはリクエストの非同期処理を可能にします。つまり、単一のサーバープロセスが、遅いI/O操作（ネットワークリクエストやデータベース読み取りなど）の完了を待つことなく、複数のリクエストを同時に処理できます。
-
-FastAPIに推奨される標準のASGIサーバーは**Uvicorn**です。Uvicornは`uvloop`（Cythonで書かれた標準のasyncioイベントループのドロップイン代替）と`httptools`の上に構築されています。この組み合わせがUvicornにその生の速度を与えています。
-
-通常、開発中にFastAPIアプリを実行するには、次のようにします。
+- **Kubernetes / Cloud Run:** **1コンテナにつき1 Uvicornワーカー**（`uvicorn main:app --host 0.0.0.0 --port 8000`）で動かし、HPAやCloud Runでレプリカ数を水平スケールさせます。
+- **専用マルチコアVM:** `uvicorn main:app --workers 4` または保守されている **`uvicorn-worker`** パッケージを使ったGunicorn構成を使います（従来の `uvicorn.workers.UvicornWorker` は非推奨で `uvicorn_worker.UvicornWorker` へ移行済みです）。
 
 ```bash
-uvicorn main:app --reload
+pip install "uvicorn[standard]" gunicorn uvicorn-worker
+
+# 4 vCPU VMの初期値: 1コアあたり1ワーカーから負荷試験で調整
+gunicorn main:app -w 4 -k uvicorn_worker.UvicornWorker --bind 0.0.0.0:8000
 ```
 
-Uvicornは非常に高速ですが、本番環境でこのように実行すると、大きなボトルネックが生じます。それは、**単一のUvicornプロセスはシングルスレッドである**ということです。PythonのGlobal Interpreter Lock（GIL）のため、単一のUvicornプロセスは単一のCPUコアしか利用できません。16コアまたは32コアを搭載した最新のサーバーでは、単一のUvicornインスタンスを実行すると、サーバーの計算能力の大部分が完全にアイドル状態になります。
+## 2. 3つの実行経路: `async def` / `def` / CPUオフロード
 
-## 2. コアをまたぐスケーリング: GunicornとUvicornワーカー
+| 処理内容 | 正しい定義 | 理由 |
+| :--- | :--- | :--- |
+| 純粋な非同期I/O（`asyncpg`, `httpx.AsyncClient`, `redis.asyncio`） | `async def` | イベントループ上でスレッド切替なしに処理 |
+| ブロッキング **I/O**（`requests`, 同期 `psycopg2`, `boto3`） | `def`（同期） | AnyIOのスレッドプール（既定40スレッド）へ逃がしイベントループを止めない |
+| 重い **CPU処理**（PDF生成、画像変換、ML推論） | `ProcessPoolExecutor` または Celery/ARQ | `def` に置いてもGIL競合を起こし40スレッドを食いつぶす |
 
-マルチコアマシンの全能力を活用するには、複数のUvicornインスタンスを同時に生成および管理できるプロセスマネージャーが必要です。これにより、並行性（複数の操作を同時に管理すること）を補完する真の並列処理（複数の操作を同時に実行すること）が可能になります。
+`async def` 内で `time.sleep()` や `requests.get()` を呼ぶと、そのワーカーの全リクエストが完全に停止します。
 
-Python Webアプリケーションの業界標準プロセスマネージャーは**Gunicorn**です。Gunicornは歴史的にWSGIサーバーですが、Uvicornをワーカークラスとして使用するように設定でき、ASGIアプリケーションにプロセス管理をもたらします。
+## 3. `lifespan` で `httpx.AsyncClient` を共有する
 
-高並行性向けにFastAPIをデプロイするには、GunicornをUvicornワーカーとともに実行する必要があります。
-
-```bash
-gunicorn -w 4 -k uvicorn.workers.UvicornWorker main:app
-```
-
-### ワーカー数の決定
-いくつのワーカーを設定すべきでしょうか？WSGIアプリケーションに対するGunicornの古典的な推奨事項は`(2 * number_of_cpu_cores) + 1`です。しかし、ASGIアプリケーションは非同期であり、I/Oを待つ間にスレッドをブロックしないため、それほど多くのワーカーは必要ないかもしれません。
-
-FastAPIの適切な出発点は、**CPUコアあたり1つのワーカー**であり、さらに1つか2つ追加するかもしれません。たとえば、8コアのマシンでは、`-w 8`から始めるかもしれません。正確な数は、特定のワークロード（CPUバウンドかI/Oバウンドか）に大きく依存します。アプリケーションが重い計算タスクを実行する場合、コンテキストスイッチングのオーバーヘッドを防ぐために、ワーカー数を減らす方が良いかもしれません。インフラストラクチャに最適な点を見つけるために、常にロードテストを行ってください。
-
-## 3. Async/Awaitのジレンマ: `async def` vs `def`
-
-これはおそらく、このガイドで最も重要なセクションです。FastAPIが`async def`と標準の`def`をどのように処理するかを誤解することは、本番環境での壊滅的なパフォーマンス障害の最も一般的な原因です。
-
-`async def`を使用してルートを定義すると、FastAPIはそれをメインの非同期イベントループで直接実行します。これは、非ブロッキング操作（非同期データベースクエリや非同期HTTPリクエスト（例: `httpx`を使用）など）に最適です。
+ルート内で毎回 `async with httpx.AsyncClient()` を作るとリクエストごとにTCP/TLSハンドシェイクが走ります。`lifespan` で1インスタンスだけ作って共有してください。
 
 ```python
-# GOOD: Using an async HTTP client inside async def
-@app.get("/data")
-async def get_data():
-    async with httpx.AsyncClient() as client:
-        response = await client.get("https://api.example.com")
-        return response.json()
+from contextlib import asynccontextmanager
+import httpx
+from fastapi import FastAPI, Request
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    limits = httpx.Limits(max_connections=100, max_keepalive_connections=20)
+    app.state.http = httpx.AsyncClient(timeout=5.0, limits=limits)
+    yield
+    await app.state.http.aclose()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.get("/upstream")
+async def fetch_upstream(request: Request):
+    res = await request.app.state.http.get("https://api.example.com/items")
+    res.raise_for_status()
+    return res.json()
 ```
 
-しかし、**同期的なブロッキング操作**を`async def`ルート内に配置すると、イベントループ全体がブロックされます。その同期操作が実行されている間、サーバーは他のリクエストを受け入れたり処理したりできません。並行性はゼロになります。
+## 4. DBコネクションプールの計算
 
-```python
-import time
+プールはワーカープロセス単位で独立します。必ず掛け算してください。
 
-# TERRIBLE: Blocking the event loop
-@app.get("/slow")
-async def slow_operation():
-    time.sleep(5)  # The entire server stops for 5 seconds
-    return {"status": "done"}
+```text
+最大Postgres接続数 = ワーカー数 x レプリカ数 x (pool_size + max_overflow)
 ```
-
-標準の`requests`、標準の`SQLAlchemy`（非同期拡張なし）、または重いCPUバウンドの画像処理タスクのような同期ライブラリを使用する必要がある場合はどうでしょうか？
-
-FastAPIはエレガントな解決策を提供します。`async def`の代わりに標準の`def`を使用します。標準の`def`を使用すると、FastAPIはその関数を外部のスレッドプールで実行するのに十分賢いです。これにより、メインのイベントループはブロックされず、応答性が保たれ、他のリクエストを同時に処理できます。
-
-```python
-# GOOD: FastAPI runs this in a threadpool, protecting the event loop
-@app.get("/sync-slow")
-def slow_sync_operation():
-    time.sleep(5) 
-    return {"status": "done"}
-```
-
-**経験則:**
-- `async def`は、関数内のすべての操作が`await`可能で非ブロッキングである場合に**のみ**使用します。
-- 同期データベースドライバー、同期APIクライアントを使用している場合、または重いCPUバウンドタスクを実行している場合は、`def`を使用します。
-
-## 4. データベース接続プーリング
-
-高並行性環境では、アプリケーションは1秒間に数百または数千回データベースと通信しようとします。データベースへの新しいTCP接続を開くことは、遅く、コストのかかる操作です。さらに、PostgreSQLのようなデータベースには、同時接続の最大数に厳密な制限があります（`max_connections`）。
-
-FastAPIアプリケーションが大量の負荷の下でリクエストごとに新しい接続を起動すると、すぐにデータベース接続が枯渇し、システムがクラッシュします。
-
-解決策は**接続プーリング**です。接続プールは、アクティブなデータベース接続のセットをメモリ内に維持します。リクエストがデータベースをクエリする必要がある場合、プールから接続を借り、クエリを実行し、その接続をプールに戻して次のリクエストで再利用できるようにします。
-
-### SQLAlchemy Asyncによるプーリングの実装
-SQLAlchemy 2.0とその非同期拡張機能を使用している場合、接続プーリングは組み込まれています。エンジンを作成するときにプールを設定します。
 
 ```python
 from sqlalchemy.ext.asyncio import create_async_engine
 
-DATABASE_URL = "postgresql+asyncpg://user:password@localhost/dbname"
-
 engine = create_async_engine(
-    DATABASE_URL,
-    pool_size=20,          # The number of persistent connections to keep open
-    max_overflow=10,       # How many additional connections to allow during spikes
-    pool_timeout=30,       # How long to wait for a connection before failing
-    pool_recycle=1800      # Recycle connections after 30 minutes to prevent staleness
+    "postgresql+asyncpg://user:password@pgbouncer:6432/app",
+    pool_size=5,
+    max_overflow=5,
+    pool_timeout=15,
+    pool_recycle=1800,
+    pool_pre_ping=True,
 )
 ```
 
-真のエンタープライズ規模では、特に複数のサーバーで複数のGunicornワーカーを実行している場合（各ワーカーが独自のプールを維持するため）、アプリケーションレベルのプーリングだけに頼るだけでは不十分です。このようなシナリオでは、**PgBouncer**のようなインフラストラクチャレベルの接続プーラーを実装する必要があります。PgBouncerはFastAPIアプリケーションとPostgreSQLの間に位置し、数千のアプリケーション接続を少数の実際のデータベース接続に多重化します。
+レプリカ数が4〜6を超える場合は、PostgreSQLの前段に **PgBouncer**（`transaction` モード）を置いて接続を集約します。
 
-## 5. スループットの最大化: JSONシリアル化とバックグラウンドタスク
+## 5. `ORJSONResponse`・バックグラウンド処理・プロファイリング
 
-プロセス管理とI/Oのボトルネックが解消されたら、アプリケーションレベルの最適化でさらにパフォーマンスを向上させることができます。
-
-### より高速なJSONシリアル化
-デフォルトでは、FastAPIはシリアル化にPythonの標準`json`ライブラリを使用します。信頼性はありますが、最速ではありません。大量のJSONペイロードを返す高スループットAPIでは、シリアル化が重大なCPUボトルネックになる可能性があります。
-
-FastAPIはカスタムレスポンスクラスをサポートしています。デフォルトのJSONレスポンスを`ORJSONResponse`に置き換えることができます。これは、信じられないほど高速なRustベースのJSONライブラリである`orjson`を使用します。
-
-```python
-from fastapi import FastAPI
-from fastapi.responses import ORJSONResponse
-
-app = FastAPI(default_response_class=ORJSONResponse)
-
-@app.get("/fast-json")
-async def get_fast_json():
-    return {"message": "This is serialized at the speed of light"}
-```
-`pip install orjson`ことを忘れないでください。
-
-### バックグラウンドタスクによる作業のオフロード
-非同期でバックグラウンドで実行できる操作のために、ユーザーを待たせるべきではありません。ウェルカムメールの送信、アップロードされたファイルの処理、Webhookのpingは、HTTPレスポンスをブロックすべきではありません。
-
-単純なタスクには、FastAPIの組み込みの`BackgroundTasks`を使用します。これは、HTTPレスポンスがクライアントに送信された後にその関数を実行します。
-
-```python
-from fastapi import BackgroundTasks
-
-def send_email_notification(email: str):
-    # Simulated email sending
-    pass
-
-@app.post("/register")
-async def register_user(email: str, background_tasks: BackgroundTasks):
-    # Register user in DB...
-    background_tasks.add_task(send_email_notification, email)
-    return {"message": "User registered successfully"}
-```
-
-重い分散ワークロードには、RedisをバックエンドとするCeleryやRQのような専用のメッセージキューとタスクランナーを統合します。
-
+- 大きなJSONレスポンスには `FastAPI(default_response_class=ORJSONResponse)`（`pip install orjson`）が即効性があります。
+- `BackgroundTasks` はワーカー再起動で消失するため、課金Webhookやメール送信など落とせない処理は **Celery / ARQ / Temporal** へ逃がします（[FastAPIとCelery比較](/ja/blog/fastapi-vs-celery-background-tasks)）。
+- ステージングで `PYTHONASYNCIODEBUG=1` を有効にし、負荷試験中は `py-spy top --pid <worker_pid>` で実ボトルネックを特定してからスケールします。
 
 ## 知識を確認する（インタラクティブクイズ）
 
 <Quiz questions={
   [
     {
-      "question": "開発チームはFastAPIアプリケーションを16CPUコアのプロダクションサーバーにデプロイしました。彼らは`uvicorn main:app --host 0.0.0.0 --port 8000`を使用してアプリケーションを実行しています。初期デプロイ後、彼らはアプリケーションのCPU使用率が重い負荷下でも6-7%を超えることがめったになく、応答時間が予想よりも高いことを観察しました。この挙動の最も可能性の高い理由は何ですか？",
+      "question": "Kubernetes上で6ポッド×4 Uvicornワーカーを動かし、SQLAlchemyで `pool_size=10, max_overflow=10` を設定しました。`max_connections=200` のPostgresへスパイクが来ると何が起きますか？",
       "options": [
-        "FastAPIの非同期性がコンテキストスイッチングのオーバーヘッドを引き起こし、CPU使用率を制限している。",
-        "アプリケーションがI/Oバウンドであり、単一のUvicornプロセスが効率的に並行I/O操作を処理している。",
-        "PythonのGlobal Interpreter Lock (GIL)が、単一のUvicornプロセスが複数のCPUコアを利用するのを妨げている。",
-        "データベースのコネクションプールが誤って設定されており、アプリケーションサーバー外でボトルネックを引き起こしている。"
-      ],
-      "correctAnswer": 2,
-      "explanation": "単一のUvicornプロセスはシングルスレッドであるであり、「PythonのGlobal Interpreter Lock (GIL)のため、単一のUvicornプロセスは常に単一のCPUコアしか利用できない」とあります。これは、16コアのマシンでCPU使用率が低い（1コアしか使用されていない）理由と、重い負荷下で応答時間が高くなる理由を直接説明しています。リクエストはコア間で並行処理されるのではなく、キューに入れられるためです。I/Oバウンドなアプリケーションは非同期処理で効率的である可能性がありますが、ここでの核心的な問題は、単一プロセスとGILによるCPU並列性の欠如です。"
-    },
-    {
-      "question": "マルチコアのプロダクションサーバー上でFastAPIアプリケーションのパフォーマンスを最大化するために、推奨されるプロセス管理アプローチは何ですか？",
-      "options": [
-        "複数のUvicornインスタンスを直接実行し、それぞれ異なるポートにバインドして、ロードバランサーを使用する。",
-        "Gunicornをプロセスマネージャーとして利用し、複数のUvicornワーカープロセスを生成および管理する。",
-        "Uvicornの`--workers`フラグを設定して、単一プロセス内で複数のワーカーを自動的に作成する。",
-        "FastAPIアプリケーション内でカスタムの`multiprocessing`モジュールソリューションを実装してワーカープロセスを管理する。"
+        "SQLAlchemyが6ポッド全体で1つのプールを共有する。",
+        "最大480接続（6 × 4 × 20）が開き、Postgresの `max_connections` を枯渇させてエラーになる。",
+        "Uvicornが自動で200接続未満に制限する。",
+        "Postgresが超過280接続をエラーなしでキューイングする。"
       ],
       "correctAnswer": 1,
-      "explanation": "マルチコアマシンの全能力を活用するには、複数のUvicornインスタンスを同時に生成および管理できるプロセスマネージャーが必要である」と明確に述べられています。そして、「Gunicorn with Uvicorn Workers」を「コア間でのスケーリング」のソリューションとして紹介しています。異なるポートで複数のUvicornインスタンスを実行するには外部のロードバランシングが必要ですが、Gunicornはこれを内部で処理します。Uvicorn自体にはマルチプロセッシングのための`--workers`フラグはありません。それはGunicornの機能です。カスタムのmultiprocessingソリューションを実装することは、複雑さやGunicornのような堅牢なツールの利用可能性を考慮すると、一般的に推奨されません。"
+      "explanation": "コネクションプールはワーカープロセスごとに独立しています。必ず `replicas x workers x (pool_size + max_overflow)` を計算し、大規模時はPgBouncerを前段に置きます。"
+    },
+    {
+      "question": "重いCPU処理（純PythonでのPDF生成）を行うエンドポイントを `async def` から `def` に変えても高負荷時の根本解決にならない理由は？",
+      "options": [
+        "FastAPIは同期 `def` ルートを禁止しているため。",
+        "同期 `def` はAnyIOのスレッドプールで動くが、CPU処理はGIL競合を起こして既定40スレッドを容易に枯渇させるため。",
+        "同期 `def` ルートはJSONを返せないため。",
+        "`def` にするとUvicornの `uvloop` が無効になるため。"
+      ],
+      "correctAnswer": 1,
+      "explanation": "スレッドプールが有効なのは同期I/O（`requests` 等）の待避までです。CPUバウンド処理は `ProcessPoolExecutor` や外部ワーカーキューへオフロードします。"
     }
   ]
 } />
 
-
-## よくある質問（FAQ）
+## よくある質問
 
 <FAQ>
-  <Question>本番環境でFastAPIのUvicornワーカーはいくつ実行すべきですか？</Question>
+  <Question>KubernetesやCloud RunではUvicornワーカー数をいくつにすべきですか？</Question>
   <Answer>
-    CPU負荷の高いエンドポイントでは物理CPUコア数と同じ数、I/Oバウンドなワークロードでは「(コア数 × 2) + 1」を目安にGunicorn（uvicorn.workers.UvicornWorker）またはuvicorn --workers Nで起動し、DBコネクションプールの合計数がPostgreSQLのmax_connectionsを超えないよう調整してください。
+    1コンテナにつき1ワーカー（`uvicorn main:app --host 0.0.0.0 --port 8000`）で実行し、レプリカ数で水平スケールするのが基本です。マルチワーカーのGunicorn（`uvicorn_worker.UvicornWorker`）は専用マルチコアVM向けです。
   </Answer>
 
-  <Question>FastAPIのルートでasync defとdefはどのように使い分けるべきですか？</Question>
+  <Question>全リクエストで1つの httpx.AsyncClient を共有すべきですか？</Question>
   <Answer>
-    ルート内のすべてのI/O呼び出しがノンブロッキング（asyncpg、httpx.AsyncClient、非同期Redisなど）である場合のみasync defを使用してください。同期ブロッキング処理（requests、psycopg2、重いCPU計算）を含む場合は通常のdefで定義することで、イベントループを停止させずAnyIOスレッドプールへオフロードできます。
+    はい。FastAPIの `lifespan` 内で1つ初期化して終了時に `aclose()` することで、TCP/TLS接続プールとKeep-Aliveを再利用できます。
   </Answer>
 
-  <Question>FastAPIは1つのワーカーでどのように同時リクエストを処理しますか？</Question>
+  <Question>FastAPIからLitestarへ乗り換える判断基準は？</Question>
   <Answer>
-    単一のUvicornワーカーは1つのCPUコア上で1つのasyncioイベントループを実行し、コルーチンがソケットやDBクエリを待機する間に数千件のI/Oバウンドなリクエストを協調的に多重化処理します。
+    プロファイリングの結果、DBや外部APIではなくフレームワーク／シリアライズ自体がボトルネックと確認できた場合のみ検討してください。大半のI/O中心APIではプール設計や `lifespan` 共有の改善の方がはるかに効果的です。
   </Answer>
 </FAQ>
-
----
-
-## パフォーマンス最適化の要点
-FastAPIは、バックエンドパフォーマンス競争において大きなリードを提供する素晴らしいツールです。しかし、高並行性はアーキテクチャ上の欠陥を容赦なく露呈させます。
-
-Gunicornワーカーを使用してFastAPIを複数のコアにスケーリングし、Pythonのイベントループのルール（`async def`と`def`を正しく組み合わせる）を厳密に遵守し、堅牢なデータベース接続プーリングを実装し、シリアル化を最適化することで、数百万のリクエストを容易に処理できるバックエンドシステムを構築できます。デフォルトで高速であることは良いことですが、設計によって高速であることはさらに良いことです。
-
-FastAPIスタックを調整し、異なるフレームワークアーキテクチャがより高いスループットまたはワーカーあたりのメモリ削減をもたらすかどうかを評価している場合は、当社の[FastAPI vs Litestar (2026) ベンチマーク比較](/ja/blog/fastapi-vs-litestar-comparison)をご覧ください。
 
 ## こちらもおすすめ
 
 - [FastAPIとLitestar（2026年版）：パフォーマンスとベンチマーク](/ja/blog/fastapi-vs-litestar-comparison)
 - [FastAPIとCelery (2026): BackgroundTasks vs 分散キュー](/ja/blog/fastapi-vs-celery-background-tasks)
-- [高度なPythonデータ構造:リストと辞書を万能薬にするのをやめよう](/ja/blog/advanced-python-data-structures)
-- [本番環境Pythonのための高度なMypy Strict Modeパターン](/ja/blog/advanced-mypy-strict-type-checking)
-
+- [PgBouncerコネクションプーリングのチューニングとアーキテクチャ](/ja/blog/pgbouncer-connection-pooling-tuning-architecture)
+- [Python非同期処理＆並行処理リファレンス：イベントループ、TaskGroup、本番環境のパターン（2026年）](/ja/blog/python-async-complete-reference)
