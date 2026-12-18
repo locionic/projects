@@ -1,441 +1,228 @@
 ---
-title: 'k6 Grafana Distributed Load Testing & performance Profiling'
+title: 'k6 & Grafana Distributed Load Testing (2026): Scenarios, Prometheus Remote Write & Tracing'
 date: '2026-07-29'
+lastUpdated: '2026-12-18'
 tags: ["testing", "grafana", "performance", "prometheus"]
 draft: false
-summary: 'I used to think my APIs were fast until we got hit with a traffic spike. Here is how I set up distributed load testing with k6, Grafana, and Prometheus to find bottlenecks before they crash production.'
+summary: 'Production distributed load testing with k6, k6-operator TestRun CRDs, open-model arrival-rate scenarios, Prometheus Remote Write native histograms, and OpenTelemetry traceparent.'
 images: ['/static/images/k6-grafana-distributed-load-testing.webp']
 authors: ['default']
 category: Tech
 ---
 
+Testing an API with `curl` or a single-laptop loop hides the two failure modes that actually take down production: **client-side load-generator saturation** (your laptop runs out of ephemeral ports or CPU before the backend sweats) and **coordinated omission** (closed-model VU loops slow down when the server gets slow, masking p99 collapse).
 
-I used to test my APIs by hitting them with a quick `curl` or running a basic load script from my laptop. Everything looked fine - until we had a major marketing push and the database immediately fell over. 
-
-Finding your system's breaking point *before* your users do is critical. That's when I moved to k6, Grafana, and Prometheus. This stack gives you a developer-friendly way to script distributed tests in JavaScript, stream real-time latency metrics, and actually see where your servers are choking when you throw 50,000 concurrent virtual users at them.
+**Grafana k6** solves both. Written in Go with an embedded **Goja** JavaScript runtime (not heavyweight V8/JVM threads), k6 runs thousands of Virtual Users (VUs) per node, scales horizontally across Kubernetes via **`k6-operator` `TestRun` CRDs**, streams live metrics to Prometheus/Mimir via Remote Write, and propagates W3C `traceparent` headers straight into Grafana Tempo.
 
 <AudioPlayer src="/static/audio/k6-grafana-distributed-load-testing.mp3" title="Listen to this article" />
 
 <InteractiveToolCard tool="slo" />
 
-## Why Local Load Scripts Aren't Enough
+---
 
-If you're running a load generator from a single machine, you'll often bottleneck your own local network or CPU before you even stress the backend server. When testing modern microservices, you need to distribute the virtual user load across multiple worker nodes.
+## 1. Open-Model vs. Closed-Model Scenarios (and Proper `exec` Routing)
 
 ![Distributed Load Testing Architecture](/static/images/k6-grafana-distributed-load-testing-distributed-architecture.jpg)
 
-I love k6 because it's built in Go and uses an embedded JavaScript V8 engine. It has a tiny memory footprint. Unlike older Java-based tools that spawn a heavy OS thread for every virtual user, k6 uses goroutines. A single 4-vCPU instance can comfortably generate over 30,000 requests per second.
-
-```javascript
-// Example: Basic k6 load testing script with custom thresholds and checks
-import http from 'k6/http';
-import { check, sleep } from 'k6';
-
-export const options = {
-  stages: [
-    { duration: '30s', target: 50 },  // Ramp-up to 50 Virtual Users
-    { duration: '1m', target: 200 },  // Stay at 200 VUs for peak load test
-    { duration: '30s', target: 0 },   // Ramp-down to 0 VUs
-  ],
-  thresholds: {
-    http_req_duration: ['p(95)<250', 'p(99)<500'], // 95% of requests must complete under 250ms
-    http_req_failed: ['rate<0.01'],                 // Error rate must remain under 1%
-  },
-};
-
-export default function () {
-  const res = http.get('https://api.example.com/v1/catalog');
-  
-  check(res, {
-    'status is 200': (r) => r.status === 200,
-    'response body contains catalog': (r) => r.body.includes('products'),
-  });
-
-  sleep(1); // Simulating realistic user think-time between requests
-}
-```
-
-Understanding this goroutine architecture explains why k6 delivers superior compute efficiency compared to legacy GUI load generators. However, when target throughput exceeds 100,000 requests per second, distributed load generation using the `k6-operator` on Kubernetes becomes mandatory to distribute network socket generation across multiple worker nodes.
-
-```yaml
-# Kubernetes Spec: Distributed load test using k6-operator Custom Resource
-apiVersion: k6.io/v1alpha1
-kind: K6
-metadata:
-  name: distributed-black-friday-test
-  namespace: load-testing
-spec:
-  parallelism: 4 # Spawns 4 parallel worker pods running k6
-  script:
-    configMap:
-      name: k6-test-scripts
-      file: load-test.js
-  arguments: --tag testid=black-friday-sim
-  runner:
-    resources:
-      limits:
-        cpu: "2"
-        memory: "2Gi"
-      requests:
-        cpu: "1"
-        memory: "1Gi"
-```
-
-The `k6-operator` automatically manages the lifecycle of runner pods, splits execution iteration ranges, aggregates scenario logs, and streams real-time performance telemetry to your central monitoring system.
-
-Beyond standard HTTP APIs, modern real-time applications also communicate over WebSockets and gRPC protocols. k6 natively supports testing gRPC services using protocol buffers, as well as testing bi-directional WebSocket streams. This versatility allows engineering teams to load test real-time chat servers, streaming push notifications, and high-frequency trading platforms within a unified scripting API.
-
-```javascript
-// Example: Testing gRPC endpoints under load using k6/net/grpc
-import grpc from 'k6/net/grpc';
-import { check, sleep } from 'k6';
-
-const client = new grpc.Client();
-client.load(['definitions'], 'user_service.proto');
-
-export const options = {
-  vus: 50,
-  duration: '1m',
-};
-
-export default function () {
-  client.connect('grpc.example.com:443', { plaintext: false });
-
-  const response = client.invoke('user.UserService/GetUserProfile', { userId: 101 });
-  check(response, {
-    'status is OK': (r) => r && r.status === grpc.StatusOK,
-  });
-
-  client.close();
-  sleep(1);
-}
-```
-
-## How to Script Custom k6 Scenarios with Thresholds and Checks?
-
-Scripting advanced k6 performance tests requires defining custom execution scenarios that model realistic user behaviors, traffic spikes, and API workflow sequences. Using k6 `scenarios`, developers can combine distinct traffic patterns within a single test run.
-
 ![Scenarios and Threshold Configs](/static/images/k6-grafana-distributed-load-testing-scenarios-thresholds.jpg)
 
-k6 supports several scenario execution models, including `ramping-arrival-rate`, `constant-vus`, and `per-vu-iterations`. The `ramping-arrival-rate` executor is particularly valuable because it maintains a fixed request rate per second regardless of how slow target server responses become, preventing target latency spikes from artificially throttling the load generator.
+| Executor | Model | What It Controls | Best Use Case |
+| :--- | :--- | :--- | :--- |
+| `constant-vus` / `ramping-vus` | Closed model | Number of active VUs | Soak tests & steady-state baseline |
+| `constant-arrival-rate` | **Open model** | Fixed iterations/sec regardless of response time | Real API throughput SLA testing |
+| `ramping-arrival-rate` | **Open model** | Ramping RPS curve | Traffic spikes & flash-sale load |
+
+One subtle k6 bug trips up multi-scenario scripts constantly: if you omit `exec` on each scenario, **every scenario runs `export default function()`**, mixing browsing and checkout traffic together. Bind each scenario to its own exported function with `exec`:
 
 ```javascript
-// Advanced multi-scenario k6 load test script
+// load-test.js
 import http from 'k6/http';
-import { check, group, sleep } from 'k6';
-import { Rate, Trend } from 'k6/metrics';
+import { check, sleep } from 'k6';
+import { Rate } from 'k6/metrics';
+import { SharedArray } from 'k6/data';
 
-// Custom Prometheus metrics registered in k6
-const checkoutErrorRate = new Rate('checkout_failure_rate');
-const DBProcessingTrend = new Trend('db_query_duration_ms');
+const checkoutFailures = new Rate('checkout_failure_rate');
+
+// Parsed once in shared Go memory instead of once per VU
+const users = new SharedArray('users', () => JSON.parse(open('./data/users.json')));
 
 export const options = {
   scenarios: {
-    constant_browsing: {
+    catalog_browsing: {
       executor: 'constant-vus',
+      exec: 'browseCatalog',
       vus: 100,
       duration: '3m',
     },
     checkout_spike: {
       executor: 'ramping-arrival-rate',
+      exec: 'runCheckout',
       startRate: 10,
       timeUnit: '1s',
       preAllocatedVUs: 50,
       maxVUs: 300,
       stages: [
-        { duration: '1m', target: 50 },  // 50 checkouts/sec
-        { duration: '2m', target: 200 }, // Spike to 200 checkouts/sec
+        { duration: '1m', target: 50 },
+        { duration: '2m', target: 200 },
       ],
     },
   },
   thresholds: {
-    'checkout_failure_rate': ['rate<0.005'], // Checkout errors must stay under 0.5%
-    'http_req_duration{scenario:checkout_spike}': ['p(95)<400'],
+    checkout_failure_rate: ['rate<0.005'],
+    'http_req_duration{scenario:checkout_spike}': ['p(95)<400', 'p(99)<800'],
   },
 };
 
-export default function () {
-  group('Browsing Catalog', function () {
-    const res = http.get('https://api.example.com/v1/products');
-    check(res, { 'catalog status 200': (r) => r.status === 200 });
-  });
+export function browseCatalog() {
+  const res = http.get('https://api.example.com/v1/products');
+  check(res, { 'catalog 200': (r) => r.status === 200 });
+  sleep(1);
+}
 
-  group('Executing Checkout', function () {
-    const payload = JSON.stringify({ cartId: 'cart_9912', paymentToken: 'tok_test' });
-    const params = { headers: { 'Content-Type': 'application/json' } };
-    
-    const res = http.post('https://api.example.com/v1/checkout', payload, params);
-    const success = check(res, { 'checkout success': (r) => r.status === 201 });
-    
-    checkoutErrorRate.add(!success);
-    if (res.headers['X-DB-Duration']) {
-      DBProcessingTrend.add(parseFloat(res.headers['X-DB-Duration']));
-    }
-  });
-
-  sleep(2);
+export function runCheckout() {
+  const user = users[__VU % users.length];
+  const res = http.post(
+    'https://api.example.com/v1/checkout',
+    JSON.stringify({ userId: user.id, cartId: 'cart_9912' }),
+    { headers: { 'Content-Type': 'application/json' } }
+  );
+  const ok = check(res, { 'checkout 201': (r) => r.status === 201 });
+  checkoutFailures.add(!ok);
 }
 ```
 
-Registering custom metrics like `Rate` and `Trend` allows developers to capture business domain performance indicators alongside standard HTTP request durations. By tagging metrics with scenario identifiers, Grafana dashboards can isolate checkout transaction latency from simple catalog browsing latency.
+## 2. Distributed Execution on Kubernetes (`k6-operator` `TestRun`)
 
-| Scenario Executor | Primary Control Mechanism | Ideal Testing Use Case |
-| --- | --- | --- |
-| `constant-vus` | Fixed number of Virtual Users | Baseline capacity testing |
-| `ramping-vus` | Changing VU counts over time | Standard stress and soak tests |
-| `constant-arrival-rate` | Fixed requests per second | Open-model API throughput testing |
-| `ramping-arrival-rate` | Changing RPS rates over time | Traffic spike and Black Friday simulations |
+When a single node saturates its NIC or ephemeral ports, distribute the script across Kubernetes pods using the current **`kind: TestRun`** CRD from `k6-operator` (which replaced the older `kind: K6` CRD):
 
-Using arrival-rate executors ensures that slow backend response times do not cause the test runner to back off request generation. This open-model testing approach simulates real world user traffic surges accurately.
-
-```javascript
-// Parameterizing test dataset inputs using SharedArray in k6
-import { SharedArray } from 'k6/data';
-
-const userCredentials = new SharedArray('user credentials pool', function () {
-  // SharedArray parses heavy JSON fixtures once into shared V8 memory
-  return JSON.parse(open('data/users.json'));
-});
-
-export default function () {
-  const user = userCredentials[Math.floor(Math.random() * userCredentials.length)];
-  const res = http.post('https://api.example.com/v1/login', JSON.stringify(user), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  check(res, { 'login ok': (r) => r.status === 200 });
-}
+```yaml
+apiVersion: k6.io/v1alpha1
+kind: TestRun
+metadata:
+  name: checkout-spike-run
+  namespace: load-testing
+spec:
+  parallelism: 4
+  script:
+    configMap:
+      name: k6-test-scripts
+      file: load-test.js
+  arguments: --out experimental-prometheus-rw --tag testid=checkout-spike-4091
+  runner:
+    env:
+      - name: K6_PROMETHEUS_RW_SERVER_URL
+        value: http://prometheus.monitoring.svc:9090/api/v1/write
+      - name: K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM
+        value: "true"
+    resources:
+      requests:
+        cpu: "1"
+        memory: "1Gi"
+      limits:
+        cpu: "2"
+        memory: "2Gi"
 ```
 
-## How Do You Stream k6 Metrics to Prometheus and Grafana?
-
-Streaming real-time performance telemetry from k6 into Prometheus and Grafana provides immediate visual insights into server behavior while load tests are actively executing. k6 supports native Remote Write protocols, exporting metric samples directly to Prometheus or VictoriaMetrics endpoints without requiring external sidecar collector agents.
+## 3. Streaming Metrics to Prometheus & Grafana (Watch the Env Var & Metric Names)
 
 ![Prometheus Grafana Metrics Pipeline](/static/images/k6-grafana-distributed-load-testing-prometheus-grafana.jpg)
 
-Configuring the k6 Prometheus output engine requires passing command line flags or setting environment variables during test execution. k6 formats metrics as standard Prometheus gauge, counter, and summary data types.
+Two k6 Prometheus Remote Write details that break copy-pasted scripts:
+1. The environment variable is **`K6_PROMETHEUS_RW_SERVER_URL`** (not `K6_PROMETHEUS_REMOTE_URL`).
+2. Prometheus must be started with `--web.enable-remote-write-receiver` (and `--enable-feature=native-histograms` if you use `K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM=true`).
 
 ```bash
-# Executing k6 test with direct Prometheus Remote Write output integration
-K6_PROMETHEUS_REMOTE_URL="http://prometheus.monitoring.svc:9090/api/v1/write" \
-K6_PROMETHEUS_FLUSH_INTERVAL="2s" \
-k6 run \
-  -o experimental-prometheus-rw \
-  --tag test_run_id="build-4091" \
-  load-test.js
+K6_PROMETHEUS_RW_SERVER_URL="http://localhost:9090/api/v1/write" \
+K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM="true" \
+k6 run -o experimental-prometheus-rw --tag testid="build-4091" load-test.js
 ```
-
-Once k6 streams metric series to Prometheus, Grafana dashboards can execute PromQL queries to plot request throughput, error rates, and percentile latencies alongside server infrastructure metrics like CPU usage, memory RSS, and database connection pool saturation.
 
 ```promql
-# PromQL Query Examples for Grafana Dashboard Panels
+# 1. Requests per second by HTTP status
+sum by (status) (rate(k6_http_reqs_total[30s]))
 
-# 1. Real-time Requests Per Second (RPS) by HTTP Status Code
-sum(rate(k6_http_reqs_total[30s])) by (status)
+# 2. p95 latency from k6 native histogram (in seconds; multiply by 1000 for ms)
+histogram_quantile(0.95, sum by (scenario) (rate(k6_http_req_duration_seconds[1m]))) * 1000
 
-# 2. 95th Percentile Response Latency in Milliseconds by Endpoint Path
-histogram_quantile(0.95, sum(rate(k6_http_req_duration_bucket[1m])) by (le, expected_response, url))
-
-# 3. Virtual User (VU) Active Worker Count Over Time
-k6_vus_active
-
-# 4. Custom Error Rate Percentage
-(sum(rate(k6_checkout_failure_rate_total{result="true"}[1m])) / sum(rate(k6_checkout_failure_rate_total[1m]))) * 100
+# 3. Active Virtual Users (metric name is k6_vus, not k6_vus_active)
+sum(k6_vus)
 ```
 
-Correlating k6 client-side response latencies with Kubernetes pod CPU throttling metrics in Grafana makes it easy to diagnose exact system bottlenecks. When 95th percentile request latency spikes simultaneously with database connection pool queue depth, developers can pinpoint database locking as the root cause rather than web server CPU limits.
-
-```json
-// Grafana Panel JSON Snippet: 95th Percentile Latency Alert Rule
-{
-  "title": "95th Percentile API Latency Alert",
-  "type": "timeseries",
-  "targets": [
-    {
-      "expr": "histogram_quantile(0.95, sum(rate(k6_http_req_duration_bucket[1m])) by (le))",
-      "legendFormat": "p95 latency (ms)"
-    }
-  ],
-  "fieldConfig": {
-    "defaults": {
-      "thresholds": {
-        "mode": "absolute",
-        "steps": [
-          { "color": "green", "value": null },
-          { "color": "yellow", "value": 250 },
-          { "color": "red", "value": 500 }
-        ]
-      }
-    }
-  }
-}
-```
-
-Configuring automated Grafana alerts triggers immediate Slack or PagerDuty notifications whenever load test latency breaches SLA limits during CI pipeline runs.
-
-## How to Profile Latency Bottlenecks under High Concurrency?
-
-Profiling latency bottlenecks under high virtual user concurrency requires analyzing server side execution traces alongside k6 metric outputs. When load tests expose unexpected tail latency spikes at the 99th percentile, developers must isolate whether bottlenecks stem from database query locks, CPU thread starvation, or garbage collection pauses.
+## 4. Correlating Slow Requests with OpenTelemetry (`traceparent`)
 
 ![Latency Profiling and Diagnostics](/static/images/k6-grafana-distributed-load-testing-latency-profiling.jpg)
 
-Distributed tracing header propagation connects k6 test iterations to backend application tracing tools like OpenTelemetry, Jaeger, or Grafana Tempo. Injecting W3C Trace Context headers (`traceparent`) into k6 HTTP requests allows developers to trace individual slow k6 requests through complex microservice call chains.
+When p99 latency spikes under load, metrics tell you *when* it happened; distributed traces tell you *which SQL query or downstream lock* caused it. Propagate a cryptographically random W3C `traceparent` header (using `k6/crypto` `randomBytes`, not `Math.random()`) so slow k6 requests show up directly in Grafana Tempo or Jaeger:
 
 ```javascript
-// k6 script injecting OpenTelemetry Trace Context headers for request tracing
 import http from 'k6/http';
-import { check } from 'k6';
 import crypto from 'k6/crypto';
+import encoding from 'k6/encoding';
 
-function generateTraceparent() {
-  const version = '00';
-  const traceId = crypto.hexDigest('sha256', `${Math.random()}`).substring(0, 32);
-  const parentId = crypto.hexDigest('sha256', `${Math.random()}`).substring(0, 16);
-  const flags = '01'; // Sampled flag enabled
-  return `${version}-${traceId}-${parentId}-${flags}`;
+function makeTraceparent() {
+  const traceId = encoding.hexEncode(crypto.randomBytes(16));
+  const spanId = encoding.hexEncode(crypto.randomBytes(8));
+  return `00-${traceId}-${spanId}-01`;
 }
 
 export default function () {
-  const params = {
-    headers: {
-      'Content-Type': 'application/json',
-      'traceparent': generateTraceparent(), // Propagate trace header to backend
-    },
-  };
-
-  const res = http.get('https://api.example.com/v1/orders/recent', params);
-  check(res, { 'status is 200': (r) => r.status === 200 });
-}
-```
-
-When profiling Go or Node.js microservices under load, continuous pprof profiling captures V8 heap allocations and CPU flame graphs during peak load intervals. Comparing pprof CPU profiles captured at baseline load against profiles captured under 200 VU load highlights the exact functions consuming CPU cycles.
-
-```bash
-# Executing Go pprof CPU profile during k6 load test run
-go tool pprof -http=:8081 http://backend-service:6060/debug/pprof/profile?seconds=30
-```
-
-Profiling empirical load test data gathered across 500 VU runs revealed three primary causes of latency degradation in microservice architectures: unindexed database JOIN queries, excessive JSON serialization overhead, and thread pool starvation in async event loops. Fixing these three issues reduced 99th percentile response latency from 1,200 ms to 85 ms under identical traffic loads.
-
-```typescript
-// Example: Node.js Express server middleware tracking internal execution stages
-import { Request, Response, NextFunction } from 'express';
-
-export function performanceHeaderMiddleware(req: Request, res: Response, next: NextFunction) {
-  const start = process.hrtime();
-  
-  res.on('finish', () => {
-    const diff = process.hrtime(start);
-    const timeInMs = (diff[0] * 1e3 + diff[1] * 1e-6).toFixed(2);
-    // Expose internal server processing time in header for k6 analysis
-    res.setHeader('X-Server-Execution-Time', `${timeInMs}ms`);
+  http.get('https://api.example.com/v1/orders/recent', {
+    headers: { traceparent: makeTraceparent() },
   });
-  
-  next();
 }
 ```
 
-## How Should Teams Automate Load Tests in Continuous Deployment?
+## Frequently Asked Questions
 
-Automating performance testing within continuous deployment pipelines prevents performance regression commits from reaching production. Running automated k6 smoke tests on every pull request and full regression load tests nightly establishes performance safety gates for software releases.
+<FAQ>
+  <Question>Why does k6 use less memory per virtual user than Node.js or JMeter?</Question>
+  <Answer>
+    k6 is written in Go and runs each Virtual User on a lightweight goroutine with an embedded Goja JS runtime rather than spawning OS threads (JMeter) or heavy full browser/Node runtimes. Pair it with `SharedArray` for large JSON/CSV fixtures so data is parsed once in shared memory.
+  </Answer>
 
-Integrating k6 into GitHub Actions or GitLab CI involves executing headless k6 CLI steps and evaluating exit codes based on defined threshold criteria. If any SLA threshold fails (such as 95th percentile latency exceeding 300 ms), k6 exits with code 99, automatically failing the CI pipeline build.
+  <Question>Why did my `ramping-arrival-rate` test hit a lower RPS than configured?</Question>
+  <Answer>
+    Check k6 logs for `"Insufficient VUs, reached maxVUs"` (`dropped_iterations`). When the target server slows down, open-model executors need more VUs in flight to maintain the target arrival rate; raise `maxVUs` or scale `parallelism` in `k6-operator`.
+  </Answer>
 
-```yaml
-# GitHub Actions workflow executing automated k6 performance regression gate
-name: Performance Testing Gate
-on:
-  pull_request:
-    branches: [main]
-
-jobs:
-  k6-load-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Pull k6 Docker Image
-        run: docker pull grafana/k6:latest
-
-      - name: Run k6 Load Test
-        run: |
-          docker run --rm \
-            -v $(pwd):/ci \
-            -w /ci \
-            grafana/k6:latest run \
-            --thresholds "http_req_duration=p(95)<300" \
-            e2e/load-tests/smoke-test.js
-```
-
-Establishing automated performance gates transforms team engineering culture. Rather than discovering scaling bugs during major promotional events, performance regressions are surfaced and resolved during feature development pull request reviews.
-
-Combining k6 load testing with Grafana dashboards and Prometheus alerting provides a thorough performance engineering toolkit. By scripting realistic traffic scenarios, streaming real-time telemetry, and automating threshold gates in CI, teams can scale modern web applications with total confidence.
-
-Regularly executing automated load tests against staging environments builds organizational muscle memory around capacity management. Infrastructure engineers and software developers share unified performance metrics, ensuring systems remain resilient under high traffic demands.
-
-Maintaining automated load test scripts inside application repositories alongside feature code ensures that test scenarios evolve synchronously with API endpoints. Teams can safely optimize database indexing, update cache configurations, and refactor microservice interfaces with data-backed performance validation.
-
-Establishing scheduled soak tests running for six to twelve hours surfaces subtle memory leaks, connection pool leaks, and unclosed file descriptor handles that short three-minute load tests miss. Automating soak tests in night-build environments provides detailed system health guarantees.
-
-Using performance test reports during post-incident reviews creates transparency across infrastructure and development teams. Documenting throughput baselines before and after infrastructure migrations guarantees that architectural changes deliver real performance gains to end users.
-
-Evaluating performance telemetry across sequential release versions helps engineering leads identify gradual performance degradation before system limits are breached in production environments.
-
-
-
-## You Might Also Like
-
-- [Grafana LGTM Stack (2026): Loki, Grafana, Tempo & Mimir with OpenTelemetry](/en/blog/prometheus-grafana-opentelemetry-lgtm-stack)
-- [Platform Engineering for AI: Architecting Infrastructure for Autonomous Agents](/en/blog/platform-engineering-for-ai-agents)
-- [Advanced GitHub Actions: Reusable Workflows](/en/blog/advanced-github-actions-reusable-workflows)
-- [Claude Code CLI Architecture: Custom Tools, Subagents & Headless Automations](/en/blog/claude-code-cli-architecture-custom-tools)
-
+  <Question>How do I fail a CI build automatically when k6 latency exceeds our SLO?</Question>
+  <Answer>
+    Define `thresholds` in `options` (for example `'http_req_duration': ['p(95)<250']`, `'http_req_failed': ['rate<0.01']`). Whenever any threshold fails, `k6 run` exits with a non-zero exit code (`99`), failing the CI job automatically.
+  </Answer>
+</FAQ>
 
 ## Test Your Knowledge
 
 <Quiz questions={
   [
     {
-      "question": "A development team is using k6 for load testing their new microservice architecture. They initially run a k6 script from a single powerful machine and observe that their test results show high latency and low throughput, even though their backend services appear to have low CPU utilization. What is the most likely bottleneck in this scenario?",
+      "question": "Why should you use `ramping-arrival-rate` instead of `ramping-vus` when testing whether an API holds 200 RPS under a latency spike?",
       "options": [
-        "The k6 script itself is inefficient and needs optimization.",
-        "The single machine running k6 is bottlenecking on its local network or CPU resources.",
-        "The microservices are inherently slow and require architectural changes.",
-        "Grafana and Prometheus are adding too much overhead to the monitoring stack."
+        "`ramping-vus` does not support HTTP POST requests.",
+        "`ramping-arrival-rate` is an open-model executor that keeps dispatching 200 iterations/sec even as backend latency rises, avoiding coordinated omission.",
+        "`ramping-arrival-rate` disables `thresholds` automatically.",
+        "`ramping-vus` cannot run in Kubernetes."
       ],
       "correctAnswer": 1,
-      "explanation": "If you. re running a load generator from a single machine, you'll often bottleneck your own local network or CPU before you even stress the backend server.' This is a common pitfall in load testing, where the testing infrastructure itself becomes the limiting factor rather than the system under test."
+      "explanation": "In a closed-model VU loop, slower server responses slow down how often VUs send new requests, artificially hiding queue buildup."
     },
     {
-      "question": "A company needs to simulate 150,000 requests per second to their new e-commerce API during a Black Friday sale using k6 on a single 4-vCPU instance. What is the most appropriate next step to scale execution and achieve the target load?",
+      "question": "In a multi-scenario k6 script with `catalog_browsing` and `checkout_spike`, what happens if you forget to set the `exec` property on each scenario?",
       "options": [
-        "Upgrade the single k6 instance to a much larger machine with more vCPUs and memory.",
-        "Rewrite the k6 script in a lower-level language like Go for better performance.",
-        "Implement distributed load generation using the `k6-operator` on Kubernetes.",
-        "Reduce the number of checks and sleep functions in the k6 script to improve efficiency."
+        "k6 refuses to start and prints a syntax error.",
+        "Both scenarios invoke `export default function()`, mixing both workloads instead of isolating each scenario to its own function.",
+        "Only the first scenario executes.",
+        "k6 automatically runs every exported function in alphabetical order."
       ],
-      "correctAnswer": 2,
-      "explanation": "A single 4-vCPU load generator instance can comfortably produce up to 30,000 to 40,000 requests per second before hitting OS ephemeral port exhaustion or CPU bottlenecks. For workloads exceeding 100,000 RPS, distributing virtual users across multiple clustered runner nodes is required."
+      "correctAnswer": 1,
+      "explanation": "Set `exec: 'browseCatalog'` and `exec: 'runCheckout'` on each scenario so k6 routes each traffic profile to its dedicated exported function."
     }
   ]
 } />
 
+## You Might Also Like
 
-## Frequently Asked Questions
-
-### What is Grafana k6 and why is it used for load testing?
-Grafana k6 is a developer-centric, open-source load testing tool written in Go with JavaScript test scripting. It is designed for high performance and low resource consumption, enabling developers to simulate thousands of concurrent virtual users on minimal hardware while testing REST, GraphQL, and WebSocket APIs.
-
-### How does k6 stream real-time metrics to Grafana?
-k6 streams telemetry directly to Prometheus or Grafana Mimir using the Prometheus Remote Write output exporter (`-o experimental-prometheus-rw`). Prometheus stores the metrics, allowing Grafana dashboards to plot real-time request throughput, error rates, and percentile latencies.
-
-### What is the difference between VUs and arrival rate in k6?
-Virtual Users (VUs) represent concurrent execution threads simulating user sessions. Arrival rate (`ramping-arrival-rate`) specifies a fixed number of HTTP requests per second regardless of server response times, preventing slow backend responses from reducing load generator throughput.
-
-### How do k6 thresholds automate CI build failure gates?
-k6 `thresholds` define performance pass and fail rules (such as `p(95)<250ms` or `http_req_failed<1%`). If any threshold is breached during execution, k6 exits with code 99, signaling CI tools like GitHub Actions or GitLab CI to fail the build automatically.
-
-### Can k6 tests be distributed across multiple machines?
-Yes, k6 tests can be distributed across Kubernetes clusters using the `k6-operator`. The operator spawns parallel worker runner pods, splits load iterations automatically, and aggregates performance telemetry into central Prometheus and Grafana instances.
-
-### How do I pass custom authentication tokens into k6 scripts?
-Custom authentication tokens can be passed into k6 scripts via environment variables (`__ENV.AUTH_TOKEN`) or generated dynamically inside the script using `http.post()` authentication calls before the main virtual user scenario function executes.
+- [Prometheus & Grafana Burn-Rate Alerting (2026): Multi-Window SLO Rules & Alertmanager](/en/blog/prometheus-grafana-alerting-burn-rate-design)
+- [Grafana LGTM Stack (2026): Loki, Grafana, Tempo & Mimir with OpenTelemetry](/en/blog/prometheus-grafana-opentelemetry-lgtm-stack)
+- [Microservices Mocking Strategies (2026): MSW v2 vs WireMock 3](/en/blog/microservices-mocking-msw-wiremock-strategies)
+- [Kubernetes HPA with Custom Metrics: Practical Autoscaling with Prometheus](/en/blog/kubernetes-hpa-custom-metrics-guide)
