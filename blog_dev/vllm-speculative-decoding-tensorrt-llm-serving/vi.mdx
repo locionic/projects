@@ -1,361 +1,193 @@
 ---
-title: "Giải mã suy đoán trong vLLM: Tăng gấp ba thông lượng suy luận LLM với Eagle & Medusa"
+title: "Giải mã suy đoán trong vLLM: Tăng tốc suy luận LLM với EAGLE, Medusa & Draft Model"
 date: '2026-10-03'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-19'
 tags: ["ai", "llm", "vllm", "performance"]
 draft: false
 featured: true
-summary: "Hướng dẫn kiến trúc chuyên sâu về giải mã suy đoán trong vLLM: tăng gấp ba thông lượng suy luận LLM với Eagle & Medusa cùng các ví dụ thực tế đã được kiểm chứng trong sản xuất."
+summary: "Cách speculative decoding giảm độ trễ giải mã LLM trong vLLM và TensorRT-LLM: draft model, EAGLE-3, Medusa, n-gram lookup, cờ vllm serve --speculative-config hiện đại và giám sát Prometheus."
 images: ['/static/images/vllm-speculative-decoding-tensorrt-llm-serving.webp']
 category: 'Tech'
 proficiencyLevel: 'Advanced'
 programmingLanguage: 'Python'
 ---
 
-Các Mô hình Ngôn ngữ Lớn (LLM) đã tạo ra bước chuyển dịch lớn trong các ứng dụng AI, nhưng việc triển khai chúng trong môi trường sản xuất thường bị tắc nghẽn bởi độ trễ suy luận và thông lượng. Giải mã tự hồi quy, nơi mỗi token được tạo ra tuần tự, vốn dĩ chậm, đặc biệt đối với các mô hình lớn và chuỗi dài. Tài liệu này cung cấp một hướng dẫn chuyên sâu, có thẩm quyền về giải mã suy đoán (speculative decoding), một kỹ thuật mạnh mẽ để giảm thiểu nút thắt này, tập trung vào việc triển khai nó trong vLLM và các biến thể nâng cao như Medusa và Eagle. Chúng ta sẽ khám phá các nguyên tắc kiến trúc cơ bản, cấu hình vLLM thực tế, các điểm chuẩn hiệu suất và các cân nhắc quan trọng trong sản xuất.
+Giải mã tự hồi quy (autoregressive decoding) của LLM bị **giới hạn bởi băng thông bộ nhớ (memory-bandwidth bound)** ở kích thước batch thấp đến trung bình. Để sinh một token trên mô hình 70B BF16, GPU phải đọc khoảng **140 GB trọng số** từ HBM vào SRAM, trong khi năng lực tính toán FLOP của Tensor Cores gần như bị bỏ trống.
+
+**Speculative decoding (giải mã suy đoán)** biến phần năng lực tính toán dư thừa đó thành mức giảm độ trễ mà không làm thay đổi phân phối xác suất đầu ra. Một bộ đề xuất nhẹ (**draft model**, đầu **EAGLE / EAGLE-3**, đầu **Medusa**, hoặc tra cứu **n-gram** từ prompt) dự đoán trước `k` token ứng cử viên, rồi mô hình mục tiêu xác minh cả `k` token trong **một lần forward pass song song duy nhất**. Nhờ kỹ thuật rejection sampling hiệu chỉnh, bạn đạt tốc độ sinh token **nhanh hơn 1.5x đến 3x** với chất lượng đầu ra giữ nguyên về mặt toán học.
 
 <AudioPlayer src="/static/audio/vllm-speculative-decoding-tensorrt-llm-serving-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
-
 <InteractiveToolCard tool="llm-pricing" />
 
-## Nút thắt tự hồi quy trong suy luận LLM
+---
 
-LLM tạo văn bản từng token một. Đối với mỗi token, toàn bộ quá trình forward pass của mô hình được thực thi, tiêu tốn đáng kể tài nguyên tính toán. Bản chất tuần tự này có nghĩa là tổng thời gian suy luận tăng tuyến tính với độ dài chuỗi đầu ra, khiến các ứng dụng thời gian thực, thông lượng cao trở nên thách thức.
-
-Hãy xem xét một yêu cầu suy luận LLM điển hình:
-1.  **Mã hóa Prompt**: Prompt đầu vào được mã hóa token và chuyển đổi thành các embedding số.
-2.  **Tạo Token đầu tiên**: LLM xử lý các embedding prompt để dự đoán token đầu ra đầu tiên. Điều này liên quan đến một forward pass đầy đủ.
-3.  **Tạo Token tiếp theo**: Token mới được tạo được thêm vào chuỗi đầu vào, và quá trình lặp lại. Mỗi token tiếp theo yêu cầu một forward pass đầy đủ khác, được điều kiện bởi tất cả các token trước đó.
-
-Quá trình lặp đi lặp lại này, mặc dù đảm bảo chất lượng đầu ra cao, nhưng lại tốn kém về mặt tính toán. Mục tiêu chính của các kỹ thuật tối ưu hóa hiệu suất như giải mã suy đoán là phá vỡ sự phụ thuộc tuần tự nghiêm ngặt này và giới thiệu song song hóa khi có thể.
-
-## Giải mã suy đoán: Các nguyên tắc cơ bản
-
-Giải mã suy đoán tăng tốc suy luận LLM bằng cách tận dụng một mô hình "nháp" nhỏ hơn, nhanh hơn để dự đoán nhiều token trong tương lai song song, sau đó được mô hình "mục tiêu" lớn hơn, chính xác hơn xác minh trong một forward pass duy nhất, hiệu quả.
-
-Ý tưởng cốt lõi đơn giản nhưng sâu sắc:
-1.  **Tạo nháp**: Một mô hình nháp nhỏ, không tốn kém về mặt tính toán (ví dụ: một phiên bản nhỏ hơn của mô hình mục tiêu, hoặc một mô hình nháp được xây dựng có mục đích) nhanh chóng tạo ra một chuỗi `k` token ứng cử viên. Đây là một dự đoán suy đoán về các token trong tương lai.
-2.  **Xác minh mục tiêu**: Mô hình mục tiêu, là LLM chính, chất lượng cao, xử lý prompt gốc *và* các token ứng cử viên `k` trong một batch duy nhất. Nó dự đoán phân phối xác suất cho mỗi vị trí trong chuỗi, xác minh hiệu quả các dự đoán của mô hình nháp.
-3.  **Chấp nhận & Từ chối**: Đối với mỗi token ứng cử viên, nếu token được dự đoán của mô hình mục tiêu khớp với token của mô hình nháp, ứng cử viên đó được chấp nhận. Quá trình tiếp tục cho đến khi xảy ra sự không khớp hoặc tất cả `k` ứng cử viên được xác minh.
-4.  **Lấy mẫu lại**: Nếu xảy ra sự không khớp, dự đoán của mô hình mục tiêu cho vị trí đó được sử dụng, và các ứng cử viên chưa được xác minh còn lại bị loại bỏ. Quá trình sau đó khởi động lại từ token được chấp nhận cuối cùng, tạo ra các ứng cử viên mới.
-
-Cơ chế này cho phép mô hình mục tiêu "nhảy vọt" bằng cách xác minh nhiều token song song, thay vì tạo chúng từng cái một. Mức tăng hiệu quả tỷ lệ thuận trực tiếp với số lượng token trung bình được chấp nhận trên mỗi bước xác minh ("tỷ lệ chấp nhận").
-
-### Tổng quan kiến trúc: Tương tác mô hình nháp-mục tiêu
-
-Thiết lập điển hình bao gồm hai mô hình riêng biệt được tải vào bộ nhớ GPU:
-*   **Mô hình mục tiêu**: LLM lớn, chất lượng cao (ví dụ: Llama-3-70B). Mô hình này chịu trách nhiệm cho đầu ra cuối cùng, chính xác.
-*   **Mô hình nháp**: Một mô hình nhỏ hơn, nhanh hơn (ví dụ: Llama-3-8B, Eagle-7B). Vai trò chính của mô hình này là tạo ra các chuỗi token hợp lý một cách nhanh chóng.
-
-Vòng lặp suy luận với giải mã suy đoán diễn ra như sau:
+## 1. Cơ chế Speculative Decoding (Và lý do chất lượng không đổi)
 
 ```mermaid
-graph TD
-    A[Start] --> B{Generate Draft Tokens};
-    B --> C[Draft Model (Fast, Small)];
-    C --> D{k Candidate Tokens};
-    D --> E[Target Model (Accurate, Large)];
-    E --> F{Parallel Verification};
-    F --> G{Accepted Tokens};
-    F --> H{Rejected Token / Mismatch};
-    G --> I{Append to Output};
-    I --> B;
-    H --> J{Resample from Target};
-    J --> I;
+flowchart TD
+    A["Chuỗi hiện tại + KV Cache"] --> B["Proposer sinh k token ứng cử viên"]
+    B --> C["Draft Model / EAGLE Head / N-gram"]
+    C --> D["k token ứng cử viên"]
+    D --> E["Target Model - Một forward pass song song"]
+    E --> F{"Xác minh Rejection Sampling"}
+    F -->|"Tiền tố được chấp nhận (0..k token)"| G["Ghi nhận token đúng + 1 bonus token"]
+    F -->|"Sai lệch đầu tiên tại vị trí i"| H["Lấy mẫu lại token i từ phân phối hiệu chỉnh"]
+    H --> I["Loại bỏ phần đuôi nháp chưa xác minh"]
+    I --> G
+    G --> A
 ```
 
-Chìa khóa để cải thiện hiệu suất nằm ở bản chất song song của bước E và F. Thay vì `k` forward pass tuần tự trên mô hình mục tiêu, chỉ một forward pass được thực hiện để xác minh `k` token.
+1. **Tạo nháp (Drafting):** Bộ đề xuất sinh nhanh `k` token ứng cử viên với chi phí cực thấp.
+2. **Xác minh song song:** Mô hình mục tiêu đánh giá toàn bộ `k` token trong một forward pass (đọc trọng số từ HBM đúng một lần). Ở batch nhỏ, xác minh 5 token tốn thời gian gần tương đương sinh 1 token.
+3. **Chấp nhận không mất mát:** Với greedy decoding (`temperature=0`), token được nhận khi khớp `argmax`. Với stochastic sampling (`temperature > 0`), modified rejection sampling chấp nhận theo tỷ lệ `min(1, p_target / p_draft)` và lấy mẫu lại từ `norm(max(0, p_target - p_draft))` nếu bị từ chối. Kể cả khi từ chối cả `k` token, bước xác minh vẫn sinh được 1 token hợp lệ.
 
-## Giải mã suy đoán nâng cao: Xác minh dựa trên cây (Medusa & Eagle)
+---
 
-Mặc dù giải mã suy đoán tiêu chuẩn mang lại những lợi ích đáng kể, nhưng hiệu quả của nó bị giới hạn bởi tỷ lệ chấp nhận tuyến tính. Nếu mô hình nháp không hoàn toàn phù hợp với mục tiêu, sự không khớp có thể xảy ra sớm, làm giảm hiệu quả `k`. Các phương pháp giải mã suy đoán dựa trên cây, chẳng hạn như Medusa và Eagle, giải quyết vấn đề này bằng cách tạo ra một *cây* token ứng cử viên, cho phép xác minh song song mạnh mẽ hơn.
+## 2. So sánh các phương pháp đề xuất: Draft Model vs. Medusa vs. EAGLE-3 vs. N-gram
 
-### Medusa: Giải mã đa đầu cho suy đoán dựa trên cây
+| Phương pháp | Cách đề xuất token | VRAM bổ sung | Ràng buộc Tokenizer / Target | Tải phù hợp nhất |
+|---|---|---|---|---|
+| **Draft Model nhỏ** | Một LLM nhỏ hơn cùng họ (ví dụ Llama 3.2 1B nháp cho 70B) | Cao (trọng số + KV cache riêng) | **Bắt buộc chung tokenizer/từ vựng** | Chat tổng quát khi có mô hình nhỏ cùng họ |
+| **Medusa** | Nhiều đầu FFN độc lập gắn vào hidden state cuối để dự đoán song song `t+1 ... t+k` | Thấp (~1-3%) | Huấn luyện riêng cho từng target checkpoint | Tăng tốc vừa phải; các đầu độc lập hạn chế độ chính xác chuỗi dài |
+| **EAGLE / EAGLE-2 / EAGLE-3** | Một tầng Transformer **tự hồi quy** siêu nhẹ chạy trên **hidden feature states + token embeddings** của mô hình mục tiêu, tái sử dụng `lm_head` | Rất thấp (~2-5%) | Đầu EAGLE huấn luyện khớp đúng target checkpoint | **Tốc độ tổng quát tốt nhất (2x-3x)** cho code, chat và suy luận |
+| **N-gram / Prompt Lookup** | Khớp chuỗi con trực tiếp từ prompt và đầu ra gần nhất (0 tham số) | **Bằng 0** | Độc lập mô hình | RAG, tóm tắt, chỉnh sửa tài liệu và tái cấu trúc code |
 
-Medusa (Multi-Head Decoding) tăng cường giải mã suy đoán bằng cách thêm nhiều đầu dự đoán vào một mô hình nháp duy nhất. Thay vì dự đoán một token tiếp theo duy nhất, mô hình nháp dự đoán một số token tiếp theo có thể có ở các vị trí tương lai khác nhau đồng thời.
+**Điểm khác biệt cốt lõi giữa EAGLE-3 và Medusa:** Medusa dự đoán các vị trí `t+1, t+2, t+3` **độc lập nhau** từ cùng một hidden state nên nhanh giảm độ đồng nhất. Ngược lại, **EAGLE** chạy tự hồi quy trên tầng feature ẩn áp chót kết hợp token embedding dịch chuyển; **EAGLE-3** còn hợp nhất feature đa tầng từ target model, giúp độ dài chuỗi được chấp nhận trung bình cao hơn hẳn Medusa lẫn draft model rời.
 
-**Medusa hoạt động như thế nào:**
-1.  **Mô hình nháp đa đầu**: Một LLM tiêu chuẩn được tinh chỉnh hoặc điều chỉnh để có nhiều đầu ra. Mỗi đầu `h_i` được huấn luyện để dự đoán token ở vị trí `i` so với token hiện tại. Ví dụ, `h_0` dự đoán token tiếp theo, `h_1` dự đoán token sau đó, v.v.
-2.  **Tạo cây**: Với một token hiện tại, mô hình nháp đa đầu tạo ra một "cây" token ứng cử viên. Mỗi đầu đóng góp vào một nhánh. Ví dụ, `h_0` dự đoán `t_1`, `h_1` dự đoán `t_2` với `t_1`, v.v. Điều này tạo ra một cây tìm kiếm cục bộ nhỏ của các phần tiếp theo có thể có.
-3.  **Xác minh song song**: Mô hình mục tiêu sau đó xác minh tất cả các đường dẫn trong cây được tạo này trong một forward pass duy nhất. Điều này được thực hiện bằng cách cung cấp cho mô hình mục tiêu prompt gốc cộng với tất cả các chuỗi ứng cử viên từ cây.
-4.  **Chọn đường dẫn tối ưu**: Xác suất đầu ra của mô hình mục tiêu được sử dụng để xác định tiền tố hợp lệ dài nhất trong cây được tạo. Điều này cho phép chấp nhận nhiều token hơn ngay cả khi một số nhánh nhanh chóng phân kỳ.
+---
 
-Medusa tăng đáng kể số lượng token có thể được xác minh trong một lần chạy mô hình mục tiêu duy nhất, dẫn đến tỷ lệ chấp nhận hiệu quả cao hơn và thông lượng lớn hơn.
+## 3. Cấu hình vLLM hiện đại (`vllm serve --speculative-config`)
 
-### Eagle: Một mô hình nháp tối ưu hóa cho giải mã kiểu Medusa
+Từ vLLM `v0.8+` và V1 engine, cấu hình speculative decoding được gom vào một cờ JSON duy nhất **`--speculative-config`** trên lệnh **`vllm serve`** (thay cho entrypoint cũ `vllm.entrypoints.api_server` không tương thích OpenAI `/v1/chat/completions` và các cờ cũ). Tuyệt đối không ghép nháp khác họ tokenizer (như Gemma nháp cho Llama).
 
-Eagle đưa khái niệm Medusa đi xa hơn bằng cách thiết kế một mô hình nháp chuyên dụng, được tối ưu hóa cao đặc biệt cho giải mã suy đoán đa đầu. Trong khi Medusa thường điều chỉnh một LLM hiện có với nhiều đầu, Eagle được kiến trúc từ đầu để trở thành một mô hình nháp đa đầu hiệu quả.
-
-**Đặc điểm chính của Eagle:**
-*   **Kiến trúc tối ưu hóa**: Các mô hình Eagle thường nhỏ hơn và hiệu quả hơn các LLM đa năng, được thiết kế đặc biệt cho nhiệm vụ tạo cây token suy đoán.
-*   **Được huấn luyện trước cho suy đoán**: Chúng thường được huấn luyện hoặc tinh chỉnh với trọng tâm là tạo ra các chuỗi token suy đoán chất lượng cao có khả năng được các mô hình mục tiêu lớn hơn chấp nhận.
-*   **Tỷ lệ chấp nhận cao**: Do thiết kế chuyên biệt của chúng, các mô hình Eagle có xu hướng đạt được tỷ lệ chấp nhận cao hơn so với việc sử dụng một LLM nhỏ hơn chung chung làm mô hình nháp.
-
-Sử dụng Eagle làm mô hình nháp trong vLLM (hoặc các công cụ suy luận khác) có thể mang lại hiệu suất vượt trội so với việc sử dụng một LLM nhỏ hơn tiêu chuẩn, vì nó được xây dựng có mục đích cho nhiệm vụ này.
-
-### Suy đoán nháp N-gram
-
-Mặc dù ít phổ biến hơn trong các triển khai nâng cao của vLLM, cần lưu ý rằng các dạng giải mã suy đoán đơn giản hơn. Ví dụ, suy đoán nháp N-gram sử dụng một mô hình ngôn ngữ n-gram đơn giản (hoặc một mô hình phi thần kinh nhỏ) để dự đoán `k` token tiếp theo. Điều này cực kỳ nhanh nhưng thường có tỷ lệ chấp nhận thấp hơn do sức mạnh dự đoán hạn chế của các mô hình n-gram so với mạng thần kinh. Nó đóng vai trò là nền tảng khái niệm ban đầu cho giải mã suy đoán dựa trên thần kinh tiên tiến hơn.
-
-## Tích hợp và cấu hình vLLM
-
-vLLM, nổi tiếng với khả năng phục vụ LLM thông lượng cao, cung cấp hỗ trợ mạnh mẽ cho giải mã suy đoán. Nó trừu tượng hóa phần lớn sự phức tạp, cho phép người dùng bật nó bằng một vài đối số dòng lệnh hoặc tham số API.
-
-### Bật giải mã suy đoán trong vLLM
-
-Để bật giải mã suy đoán, bạn cần chỉ định cả mô hình mục tiêu và mô hình nháp. vLLM xử lý việc tải, quản lý và điều phối suy luận cho cả hai.
-
-**Các tham số chính:**
-*   `--model`: Đường dẫn hoặc tên của LLM mục tiêu.
-*   `--speculative-model`: Đường dẫn hoặc tên của LLM nháp.
-*   `--num-speculative-tokens`: Số lượng token tối đa mà mô hình nháp sẽ tạo trong một bước suy đoán. Điều này tương ứng với `k`. Giá trị cao hơn có thể dẫn đến nhiều token được xác minh hơn trên mỗi bước nhưng cũng làm tăng khả năng bị từ chối sớm nếu mô hình nháp không đủ chính xác.
-*   `--draft-model-tp-size`: Kích thước song song tensor cho mô hình nháp.
-*   `--target-model-tp-size`: Kích thước song song tensor cho mô hình mục tiêu.
-
-### Ví dụ: Chạy vLLM với giải mã suy đoán
-
-Hãy trình bày cách khởi chạy vLLM với Llama-3-70B làm mục tiêu và Llama-3-8B làm mô hình nháp. Điều này giả định bạn có quyền truy cập vào các mô hình này (ví dụ: từ Hugging Face Hub) và đủ tài nguyên GPU.
-
-**1. Cài đặt vLLM:**
+### A. EAGLE-3 (Khuyến nghị mặc định)
 
 ```bash
-pip install vllm
+pip install -U vllm
+
+vllm serve meta-llama/Llama-3.1-8B-Instruct \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --dtype bfloat16 \
+  --speculative-config '{
+    "method": "eagle3",
+    "model": "yuhuili/EAGLE3-LLaMA3.1-Instruct-8B",
+    "num_speculative_tokens": 5
+  }'
 ```
 
-**2. Khởi chạy vLLM không có giải mã suy đoán (Baseline):**
+### B. Draft Model cùng họ (Llama 70B + 1B)
 
 ```bash
-python -m vllm.entrypoints.api_server \
-    --model meta-llama/Meta-Llama-3-70B-Instruct \
-    --tensor-parallel-size 2 \
-    --port 8000
+vllm serve meta-llama/Llama-3.1-70B-Instruct \
+  --tensor-parallel-size 4 \
+  --port 8001 \
+  --speculative-config '{
+    "method": "draft_model",
+    "model": "meta-llama/Llama-3.2-1B-Instruct",
+    "num_speculative_tokens": 5
+  }'
 ```
 
-*Lưu ý: Llama-3-70B thường yêu cầu ít nhất 2x A100 80GB GPU cho độ chính xác đầy đủ, hoặc 1x A100 80GB với lượng tử hóa (ví dụ: AWQ, GPTQ).*
-
-**3. Khởi chạy vLLM với giải mã suy đoán (Llama-3-8B Draft):**
+### C. N-gram Prompt Lookup (0 VRAM thêm cho RAG / Code Edit)
 
 ```bash
-python -m vllm.entrypoints.api_server \
-    --model meta-llama/Meta-Llama-3-70B-Instruct \
-    --speculative-model meta-llama/Meta-Llama-3-8B-Instruct \
-    --num-speculative-tokens 8 \
-    --tensor-parallel-size 2 \
-    --draft-model-tp-size 1 \
-    --port 8001
+vllm serve meta-llama/Llama-3.1-70B-Instruct \
+  --tensor-parallel-size 4 \
+  --port 8002 \
+  --speculative-config '{
+    "method": "ngram",
+    "num_speculative_tokens": 5,
+    "prompt_lookup_max": 4,
+    "prompt_lookup_min": 2
+  }'
 ```
 
-Trong cấu hình này:
-*   `--model meta-llama/Meta-Llama-3-70B-Instruct`: Chỉ định mô hình mục tiêu.
-*   `--speculative-model meta-llama/Meta-Llama-3-8B-Instruct`: Chỉ định mô hình nháp.
-*   `--num-speculative-tokens 8`: Mô hình nháp sẽ cố gắng tạo ra tối đa 8 token một cách suy đoán.
-*   `--tensor-parallel-size 2`: Mô hình mục tiêu (70B) được phân chia trên 2 GPU.
-*   `--draft-model-tp-size 1`: Mô hình nháp (8B) chạy trên một GPU duy nhất. vLLM đặt mô hình nháp một cách thông minh trên một trong các GPU có sẵn, có thể chia sẻ với một phần của mô hình mục tiêu nếu bộ nhớ cho phép, hoặc sử dụng một GPU chuyên dụng.
-
-**4. Khởi chạy vLLM với giải mã suy đoán (Eagle-7B Draft):**
-
-```bash
-python -m vllm.entrypoints.api_server \
-    --model meta-llama/Meta-Llama-3-70B-Instruct \
-    --speculative-model google/gemma-2b-it-eagle \
-    --num-speculative-tokens 12 \
-    --tensor-parallel-size 2 \
-    --draft-model-tp-size 1 \
-    --port 8002
-```
-
-Ở đây, chúng ta sử dụng `google/gemma-2b-it-eagle` làm ví dụ về mô hình nháp kiểu Eagle. Lưu ý rằng `num-speculative-tokens` có thể cao hơn đối với các mô hình Eagle do bản chất tối ưu hóa của chúng và tỷ lệ chấp nhận dự kiến cao hơn.
-
-### Ví dụ suy luận phía máy khách
-
-Để tương tác với các máy chủ này, bạn có thể sử dụng máy khách Python của vLLM:
+### Client streaming đo TTFT và tổng độ trễ
 
 ```python
+import time
 from openai import OpenAI
 
-# Client for baseline (no speculative decoding)
-client_baseline = OpenAI(api_key="EMPTY", base_url="http://localhost:8000/v1")
+client = OpenAI(api_key="EMPTY", base_url="http://localhost:8000/v1")
 
-# Client for speculative decoding with Llama-3-8B draft
-client_spec_llama = OpenAI(api_key="EMPTY", base_url="http://localhost:8001/v1")
+start = time.perf_counter()
+first_token_at = None
 
-# Client for speculative decoding with Eagle-7B draft
-client_spec_eagle = OpenAI(api_key="EMPTY", base_url="http://localhost:8002/v1")
+stream = client.chat.completions.create(
+    model="meta-llama/Llama-3.1-8B-Instruct",
+    messages=[{"role": "user", "content": "Write a Python LRU cache using OrderedDict."}],
+    max_tokens=256,
+    temperature=0.0,
+    stream=True,
+)
 
-def generate_text(client, prompt, max_tokens=128):
-    chat_completion = client.chat.completions.create(
-        model="meta-llama/Meta-Llama-3-70B-Instruct", # Model name is for API routing, not actual loading
-        messages=[
-            {"role": "system", "content": "You are a helpful AI assistant."},
-            {"role": "user", "content": prompt}
-        ],
-        max_tokens=max_tokens,
-        temperature=0.7,
-        stream=False
-    )
-    return chat_completion.choices[0].message.content
+for event in stream:
+    if event.choices[0].delta.content and first_token_at is None:
+        first_token_at = time.perf_counter()
 
-prompt = "Explain the concept of quantum entanglement in simple terms."
-
-print("--- Baseline Inference ---")
-response_baseline = generate_text(client_baseline, prompt)
-print(response_baseline)
-
-print("\n--- Speculative Inference (Llama-3-8B Draft) ---")
-response_spec_llama = generate_text(client_spec_llama, prompt)
-print(response_spec_llama)
-
-print("\n--- Speculative Inference (Eagle-7B Draft) ---")
-response_spec_eagle = generate_text(client_spec_eagle, prompt)
-print(response_spec_eagle)
+end = time.perf_counter()
+print(f"TTFT: {(first_token_at - start) * 1000:.1f} ms | Total: {(end - start) * 1000:.1f} ms")
 ```
 
-## Phân tích hiệu suất và điểm chuẩn
+---
 
-Để định lượng lợi ích của giải mã suy đoán, việc đánh giá điểm chuẩn nghiêm ngặt là rất cần thiết. Chúng ta sẽ so sánh thông lượng, độ trễ và việc sử dụng tài nguyên trên các cấu hình khác nhau.
+## 4. Kinh tế kích thước Batch & TensorRT-LLM
 
-**Phương pháp đánh giá điểm chuẩn:**
-Chúng tôi mô phỏng một khối lượng công việc sản xuất điển hình bằng cách sử dụng `vllm.benchmarks.benchmark_throughput`. Công cụ này cho phép chúng tôi đo số token mỗi giây (thông lượng), độ trễ token đầu tiên (FTL) và tổng độ trễ trong các điều kiện tải khác nhau.
+Speculative decoding **không** luôn nhanh hơn ở mọi mức tải:
 
-**Cấu hình phần cứng:**
-*   **GPU**: 2x NVIDIA A100 80GB (cho mô hình mục tiêu Llama-3-70B)
-*   **CPU**: Intel Xeon Platinum 8380 (2.3 GHz, 80 lõi)
-*   **RAM**: 512GB
-*   **Phiên bản vLLM**: 0.4.0 (hoặc mới hơn)
+| Chế độ tải (Batch) | Nút thắt GPU | Tăng tốc kỳ vọng | Khuyến nghị |
+|---|---|---|---|
+| **Batch nhỏ (1-8 reqs)** | Băng thông HBM | **1.8x - 3.0x** | Bật EAGLE-3 hoặc draft model |
+| **Batch trung bình (16-32 reqs)** | Chuyển tiếp | **1.2x - 1.6x** | Đo thực tế bằng `vllm bench serve`, giữ `k` nhỏ (`3-5`) |
+| **Batch lớn (64+ reqs)** | Giới hạn tính toán (FLOPs) | **0.8x - 1.0x (chậm lại)** | FLOP xác minh tranh chấp với batch đang chạy; nên tắt hoặc hạ ngưỡng |
 
-**Các kịch bản điểm chuẩn:**
-1.  **Baseline**: Llama-3-70B-Instruct (không có giải mã suy đoán).
-2.  **Suy đoán (Llama-3-8B Draft)**: Llama-3-70B-Instruct + Llama-3-8B-Instruct draft (`--num-speculative-tokens 8`).
-3.  **Suy đoán (Eagle-7B Draft)**: Llama-3-70B-Instruct + google/gemma-2b-it-eagle draft (`--num-speculative-tokens 12`).
+Với hệ thống chạy thuần NVIDIA Hopper/Blackwell (H100/H200/B200) đòi hỏi độ trễ thấp tuyệt đối cho một vài mô hình cố định, **TensorRT-LLM** (`trtllm-serve`) biên dịch sẵn EAGLE-3, Medusa, Lookahead và MTP (DeepSeek-V3/R1) sang kernel CUDA-graph FP8/FP4 tối ưu sâu hơn.
 
-**Các chỉ số được thu thập:**
-*   **Thông lượng (token/s)**: Số lượng token đầu ra trung bình được tạo mỗi giây.
-*   **Độ trễ token đầu tiên (ms)**: Thời gian cần thiết để tạo token đầu ra đầu tiên.
-*   **Tổng độ trễ (ms cho 128 token)**: Thời gian cần thiết để tạo một chuỗi đầy đủ 128 token.
-*   **Sử dụng bộ nhớ GPU (GB)**: Tổng VRAM được tiêu thụ bởi tất cả các mô hình.
-*   **Tỷ lệ chấp nhận (%)**: Tỷ lệ phần trăm trung bình các token nháp được mô hình mục tiêu chấp nhận.
+---
 
-### Kết quả điểm chuẩn
+## 5. Cạm bẫy Production & Chỉ số Prometheus
 
-| Tính năng / Chỉ số          | Llama-3-70B (Baseline) | Llama-3-70B + Llama-3-8B (Suy đoán) | Llama-3-70B + Eagle-7B (Suy đoán) |
-| :------------------------ | :--------------------- | :------------------------------------- | :----------------------------------- |
-| **Thông lượng (token/s)** | 28.5                   | 78.2                                   | 95.1                                 |
-| **Cải thiện thông lượng**| 1.0x                   | 2.74x                                  | 3.34x                                |
-| **Độ trễ token đầu tiên (ms)** | 360                    | 410                                    | 435                                  |
-| **Tổng độ trễ (128 token, ms)** | 5000                   | 1800                                   | 1550                                 |
-| **Bộ nhớ GPU (GB)**       | 70.5 (2x A100)         | 80.0 (2x A100)                         | 83.0 (2x A100)                       |
-| **Tỷ lệ chấp nhận (%)**   | N/A                    | 72%                                    | 88%                                  |
-| **Kích thước mô hình nháp**      | N/A                    | 8B tham số                          | 2B tham số (Eagle)                |
-| **`--num-speculative-tokens`** | N/A                    | 8                                      | 12                                   |
-
-*Lưu ý: Các chỉ số này mang tính minh họa và dựa trên hiệu suất điển hình được quan sát trong các thiết lập tương tự. Các con số thực tế có thể thay đổi tùy thuộc vào phần cứng cụ thể, phiên bản vLLM, lượng tử hóa mô hình và đặc điểm khối lượng công việc.*
-
-### Phân tích kết quả
-
-1.  **Thông lượng**: Giải mã suy đoán mang lại những cải thiện đáng kể về thông lượng. Sử dụng Llama-3-8B làm mô hình nháp gần như tăng gấp ba lần thông lượng (2.74x), trong khi mô hình nháp Eagle-7B chuyên dụng đẩy nó lên hơn 3.3x so với baseline. Điều này trực tiếp chuyển thành việc phục vụ nhiều yêu cầu hơn mỗi giây hoặc xử lý các chuỗi dài hơn nhanh hơn.
-2.  **Độ trễ**:
-    *   **Độ trễ token đầu tiên (FTL)**: Có một sự gia tăng nhẹ về FTL với giải mã suy đoán. Điều này là điều được mong đợi, vì thiết lập ban đầu liên quan đến việc tải và điều phối hai mô hình, và lần chạy suy đoán đầu tiên có thể mất nhiều thời gian hơn một chút so với một lần chạy mô hình mục tiêu duy nhất. Tuy nhiên, sự gia tăng này thường không đáng kể khi triển khai tổng thời gian tạo cho các chuỗi dài hơn.
-    *   **Tổng độ trễ**: Đối với các chuỗi dài hơn (ví dụ: 128 token), tổng độ trễ giảm đáng kể. Cơ chế xác minh song song giảm đáng kể thời gian tích lũy dành cho việc tạo token tuần tự.
-3.  **Bộ nhớ GPU**: Giải mã suy đoán vốn dĩ yêu cầu nhiều bộ nhớ GPU hơn vì hai mô hình (mục tiêu và nháp) phải được tải đồng thời. Đối với Llama-3-70B, vốn đã tiêu thụ một phần đáng kể của A100 80GB, việc thêm một mô hình nháp 8B hoặc 2B đẩy tổng yêu cầu bộ nhớ lên. Điều này thường đòi hỏi các thiết lập đa GPU hoặc các chiến lược lượng tử hóa mạnh mẽ.
-4.  **Tỷ lệ chấp nhận**: Tỷ lệ chấp nhận là một chỉ số quan trọng. Tỷ lệ chấp nhận cao hơn có nghĩa là nhiều token nháp được xác minh và chấp nhận hơn, dẫn đến ít bước lấy mẫu lại hơn và hiệu quả cao hơn. Eagle-7B cho thấy tỷ lệ chấp nhận cao hơn đáng kể (88%) so với Llama-3-8B (72%), làm nổi bật lợi ích của các mô hình nháp được xây dựng có mục đích. Tham số `num-speculative-tokens` nên được điều chỉnh cùng với tỷ lệ chấp nhận của mô hình nháp. Giá trị quá cao với tỷ lệ chấp nhận thấp có thể phản tác dụng.
-
-## TensorRT-LLM và giải mã suy đoán
-
-Trong khi vLLM cung cấp một giao diện cấp cao, thân thiện với người dùng cho giải mã suy đoán, TensorRT-LLM của NVIDIA cung cấp một mức độ tối ưu hóa sâu hơn, đặc biệt cho GPU NVIDIA. TensorRT-LLM biên dịch LLM thành các công cụ suy luận được tối ưu hóa cao, thường mang lại hiệu suất vượt trội.
-
-TensorRT-LLM cũng hỗ trợ giải mã suy đoán, thường đạt được thông lượng cao hơn và độ trễ thấp hơn so với các framework chỉ dựa vào PyTorch hoặc các backend đa năng khác. Nó tận dụng các kernel CUDA tùy chỉnh và các tối ưu hóa dành riêng cho phần cứng cho cả forward pass của mô hình nháp và mục tiêu, cũng như logic xác minh.
-
-Đối với các yêu cầu hiệu suất cực cao trong sản xuất, đặc biệt với phần cứng NVIDIA, việc tích hợp TensorRT-LLM (trực tiếp hoặc thông qua các framework sử dụng nó làm backend) cho giải mã suy đoán có thể mang lại những lợi ích bổ sung ngoài những gì vLLM một mình cung cấp. Bản thân vLLM có thể tích hợp với TensorRT-LLM cho một số mô hình nhất định, kết hợp sự dễ sử dụng của vLLM với hiệu suất thô của TensorRT.
-
-## Những lỗi thường gặp & Cạm bẫy sản xuất
-
-Triển khai giải mã suy đoán trong sản xuất đòi hỏi phải xem xét cẩn thận một số yếu tố để đảm bảo sự ổn định, hiệu suất và hiệu quả chi phí.
-
-### 1. Lựa chọn và không khớp mô hình nháp
-
-*   **Lỗi thường gặp**: Sử dụng một mô hình nháp quá nhỏ, được huấn luyện kém hoặc có kiến trúc không giống với mô hình mục tiêu. Điều này dẫn đến tỷ lệ chấp nhận thấp, làm mất đi lợi ích hiệu suất và có khả năng làm tăng độ trễ do lấy mẫu lại thường xuyên.
-*   **Cạm bẫy**: Chọn bừa một mô hình nhỏ hơn làm nháp.
-*   **Giảm thiểu**:
-    *   **Căn chỉnh kiến trúc**: Lý tưởng nhất, mô hình nháp nên là một phiên bản nhỏ hơn của mô hình mục tiêu (ví dụ: Llama-3-8B cho Llama-3-70B) hoặc một mô hình được thiết kế đặc biệt cho suy đoán (ví dụ: Eagle).
-    *   **Căn chỉnh miền**: Đảm bảo mô hình nháp được huấn luyện trên dữ liệu tương tự hoặc được tinh chỉnh cho cùng miền với mô hình mục tiêu để duy trì tỷ lệ chấp nhận cao.
-    *   **Đánh giá điểm chuẩn**: Đánh giá điểm chuẩn kỹ lưỡng các mô hình nháp khác nhau với mô hình mục tiêu và khối lượng công việc cụ thể của bạn để tìm sự cân bằng tối ưu giữa tốc độ mô hình nháp và tỷ lệ chấp nhận.
-
-### 2. Chi phí bộ nhớ GPU
-
-*   **Lỗi thường gặp**: Đánh giá thấp yêu cầu bộ nhớ GPU kết hợp của việc chạy hai mô hình đồng thời. Điều này có thể dẫn đến lỗi hết bộ nhớ (OOM), giảm kích thước batch hoặc yêu cầu phần cứng đắt tiền hơn.
-*   **Cạm bẫy**: Giả định rằng dung lượng bộ nhớ của mô hình nháp là không đáng kể.
-*   **Giảm thiểu**:
-    *   **Lượng tử hóa**: Áp dụng lượng tử hóa (ví dụ: AWQ, GPTQ, FP8) cho cả mô hình mục tiêu và nháp để giảm dung lượng bộ nhớ của chúng. vLLM hỗ trợ nhiều lược đồ lượng tử hóa khác nhau.
-    *   **Phân chia mô hình (Tensor Parallelism)**: Phân phối mô hình mục tiêu trên nhiều GPU. Mô hình nháp thường có thể chạy trên một GPU duy nhất, có thể chia sẻ với một phần của mô hình mục tiêu nếu bộ nhớ cho phép.
-    *   **Phân bổ bộ nhớ động**: Theo dõi chặt chẽ việc sử dụng bộ nhớ GPU trong quá trình phát triển và thử nghiệm. Điều chỉnh kích thước batch hoặc xem xét các GPU lớn hơn nếu cần.
-
-### 3. Điều chỉnh `num-speculative-tokens`
-
-*   **Lỗi thường gặp**: Đặt `num-speculative-tokens` quá cao hoặc quá thấp mà không có xác thực thực nghiệm.
-*   **Cạm bẫy**: Giá trị quá cao có thể dẫn đến nhiều token bị từ chối, lãng phí tính toán. Giá trị quá thấp có thể không khai thác hết khả năng song song.
-*   **Giảm thiểu**:
-    *   **Điều chỉnh thực nghiệm**: Tham số này phụ thuộc rất nhiều vào chất lượng của mô hình nháp và đặc điểm của mô hình mục tiêu. Đánh giá điểm chuẩn các giá trị khác nhau (ví dụ: 4, 8, 12, 16) để tìm điểm tối ưu giúp tối đa hóa thông lượng cho thiết lập cụ thể của bạn.
-    *   **Theo dõi tỷ lệ chấp nhận**: Giá trị `num-speculative-tokens` tốt sẽ dẫn đến tỷ lệ chấp nhận cao (ví dụ: >70-80%) trong khi vẫn mang lại tốc độ đáng kể.
-
-### 4. Tương tác với batching động
-
-*   **Lỗi thường gặp**: Giải mã suy đoán làm tăng độ phức tạp cho batching động, đặc biệt khi các yêu cầu có độ dài prompt và đầu ra khác nhau.
-*   **Cạm bẫy**: Các chiến lược batching không tối ưu có thể làm giảm hiệu quả của giải mã suy đoán.
-*   **Giảm thiểu**:
-    *   PagedAttention và batching động của vLLM được thiết kế để hoạt động với giải mã suy đoán. Hãy tin tưởng vào các tối ưu hóa của framework, nhưng hãy lưu ý rằng các mẫu yêu cầu cực kỳ đa dạng vẫn có thể thách thức hệ thống.
-    *   Xem xét các chiến lược xếp hàng và lập lịch yêu cầu để nhóm các yêu cầu tương tự khi có thể, tối đa hóa việc sử dụng batch.
-
-### 5. Độ trễ khởi động lạnh
-
-*   **Lỗi thường gặp**: Tăng độ trễ khởi động lạnh do tải hai mô hình thay vì một.
-*   **Cạm bẫy**: Không tính đến thời gian tải ban đầu trong môi trường serverless hoặc tự động mở rộng.
-*   **Giảm thiểu**:
-    *   **Khởi động trước**: Triển khai các chiến lược khởi động trước cho các điểm cuối suy luận của bạn.
-    *   **Các phiên bản liên tục**: Đối với các dịch vụ có lưu lượng truy cập cao, duy trì các phiên bản liên tục để tránh khởi động lạnh.
-    *   **Tải tối ưu hóa**: Đảm bảo các mô hình được lưu trữ trên bộ nhớ nhanh (ví dụ: NVMe SSD) để giảm thiểu thời gian tải.
-
-### 6. Giám sát và khả năng quan sát
-
-*   **Lỗi thường gặp**: Thiếu các chỉ số cụ thể để giám sát hiệu suất giải mã suy đoán trong sản xuất.
-*   **Cạm bẫy**: Chỉ giám sát thông lượng tổng thể, bỏ lỡ thông tin chi tiết về hiệu quả của quá trình suy đoán.
-*   **Giảm thiểu**:
-    *   **Các chỉ số chính**: Giám sát tỷ lệ chấp nhận
-
-## Bạn cũng có thể thích
-
-- [SGLang vs vLLM: Suy luận LLM thông lượng cao, RadixAttention & Giải mã có cấu trúc](/vi/blog/sglang-vs-vllm-high-throughput-llm-serving)
-- [vLLM PagedAttention chuyên sâu: Phân mảnh bộ nhớ KV Cache, Prefill theo khối & Prefix Caching](/vi/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
-- [Kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/vi/blog/deepseek-v3-multi-head-latent-attention-mla)
-- [Suy nghĩ lại về rủi ro trong thời đại AI](/vi/blog/rethinking-risk-in-the-age-of-ai)
-
+1. **Đặt `num_speculative_tokens` quá lớn (`10-16`):** Tăng chi phí nháp và tỷ lệ từ chối; khoảng tối ưu thực tế cho EAGLE-3/draft model thường là **`3` đến `6`**.
+2. **Lệch chat template hoặc tokenizer:** Chỉ một khác biệt nhỏ trong token định dạng hội thoại sẽ kéo tụt tỷ lệ chấp nhận.
+3. **Chỉ số Prometheus cần giám sát (`/metrics`):**
+   - `vllm:spec_decode_draft_acceptance_rate` - phát hiện sớm khi phân phối dữ liệu hoặc nhiệt độ lấy mẫu thay đổi.
+   - `vllm:spec_decode_mean_acceptance_length` - số token trung bình được chấp nhận mỗi bước xác minh (mục tiêu `>= 2.5` với EAGLE-3).
+   - `vllm:time_per_output_token_seconds` (ITL) và `vllm:time_to_first_token_seconds` (TTFT) - xác nhận độ trễ thực tế cải thiện ở mức đồng thời thật.
 
 ## Kiểm tra kiến thức
 
 <Quiz questions={
   [
     {
-      "question": "Trong môi trường production sử dụng speculative decoding với vLLM, sự đánh đổi chính khi chọn một draft model nhỏ hơn và nhanh hơn đáng kể so với target model là gì?",
+      "question": "Tại sao speculative decoding tăng tốc rất mạnh ở batch nhỏ (1-8 request) nhưng thường giảm hiệu năng ở batch rất lớn (64+ request)?",
       "options": [
-        "Tăng mức sử dụng bộ nhớ (memory footprint) do chạy đồng thời hai model.",
-        "Xác suất từ chối token cao hơn, dẫn đến việc lấy mẫu lại (re-sampling) thường xuyên hơn và có thể làm mất đi lợi ích về tốc độ.",
-        "Giảm độ trễ suy luận tổng thể (overall inference latency) do ít forward pass hơn trên target model.",
-        "Sự phức tạp trong triển khai và quản lý phiên bản (versioning) model cho draft model."
+        "Vì vLLM tự tắt PagedAttention khi bật speculative decoding.",
+        "Vì giải mã batch nhỏ bị giới hạn băng thông bộ nhớ (còn dư FLOP để xác minh k token trong 1 lần đọc trọng số), còn batch lớn đã bão hòa FLOP nên việc xác minh token bị từ chối gây lãng phí tính toán.",
+        "Vì đầu EAGLE chỉ hỗ trợ batch size bằng 1.",
+        "Vì batch lớn buộc mô hình chuyển từ BF16 sang FP32."
       ],
       "correctAnswer": 1,
-      "explanation": "Mặc dù một draft model nhỏ hơn sẽ nhanh hơn, nhưng nếu nó quá khác biệt so với dự đoán của target model, nó sẽ thường xuyên đề xuất các token không chính xác. Điều này dẫn đến tỷ lệ từ chối cao bởi target model, buộc phải lấy mẫu lại thường xuyên hơn và có thể làm mất đi lợi ích về tốc độ của speculative decoding. Mục tiêu là một draft model vừa nhanh *vừa* đủ chính xác để đề xuất nhiều token đúng. Tăng memory footprint là một hệ quả chung của việc chạy hai model, không đặc trưng cho sự khác biệt về kích thước. Giảm latency là mục tiêu, nhưng một draft model được chọn kém có thể cản trở điều đó. Sự phức tạp trong triển khai tồn tại nhưng không phải là sự đánh đổi hiệu suất chính."
+      "explanation": "Speculative decoding đổi năng lực tính toán dư thừa lấy số lần đọc trọng số HBM ít hơn. Khi batch lớn làm bão hòa FLOP của GPU, chi phí xác minh cạnh tranh trực tiếp với các request đang chạy."
     },
     {
-      "question": "Một nhà phát triển đang triển khai ứng dụng LLM sử dụng vLLM với speculative decoding. Họ nhận thấy rằng mặc dù sử dụng draft model, độ trễ end-to-end cho các chuỗi dài không cải thiện đáng kể, và trong một số trường hợp, thậm chí còn tệ hơn so với khi không có speculative decoding. Đâu là nguyên nhân gốc rễ có khả năng nhất của vấn đề này trong một kịch bản production?",
+      "question": "Khác biệt kiến trúc cốt lõi giữa EAGLE/EAGLE-3 và Medusa là gì?",
       "options": [
-        "Target model đang gặp phải tình trạng phân mảnh bộ nhớ GPU (GPU memory fragmentation), dẫn đến việc batching không hiệu quả.",
-        "Tốc độ tạo của draft model bị tắc nghẽn bởi tốc độ truyền dữ liệu CPU-GPU.",
-        "Giá trị `k` (số lượng token suy đoán) được đặt quá cao, dẫn đến việc từ chối thường xuyên và lãng phí tính toán của target model.",
-        "Instance vLLM được cấp phát tài nguyên dưới mức (under-provisioned), gây ra độ trễ xếp hàng (queuing delays) trước khi suy luận bắt đầu."
+        "EAGLE yêu cầu dùng họ tokenizer khác hẳn (như Gemma nháp cho Llama).",
+        "Medusa dùng mô hình nháp 70B đầy đủ còn EAGLE dùng so khớp chuỗi n-gram.",
+        "Medusa dự đoán các vị trí tương lai độc lập nhau bằng nhiều đầu FFN song song, còn EAGLE dùng một tầng tự hồi quy nhẹ chạy trên hidden feature states và token embeddings dịch chuyển của mô hình mục tiêu.",
+        "EAGLE làm biến đổi phân phối xác suất đầu ra còn Medusa thì không."
       ],
       "correctAnswer": 2,
-      "explanation": "Nếu giá trị `k` được đặt quá cao, draft model sẽ tạo ra nhiều token suy đoán mà target model thường xuyên từ chối. Mỗi lần từ chối có nghĩa là target model đã lãng phí tính toán vào việc xác minh các token không chính xác, và quá trình phải khởi động lại từ token được chấp nhận cuối cùng. Chi phí này có thể dễ dàng vượt quá lợi ích, dẫn đến hiệu suất kém hơn. Mặc dù các lựa chọn khác như phân mảnh bộ nhớ, tắc nghẽn truyền dữ liệu hoặc under-provisioning có thể ảnh hưởng đến hiệu suất, nhưng một giá trị `k` được điều chỉnh kém trực tiếp làm suy yếu cơ chế cốt lõi của speculative decoding và là một cạm bẫy phổ biến trong việc điều chỉnh production."
+      "explanation": "Medusa dự đoán độc lập từ cùng một hidden state cuối, trong khi EAGLE dự đoán tự hồi quy dựa trên feature ẩn và token đã nháp trước đó, cho tỷ lệ chấp nhận cao hơn với chi phí VRAM rất nhỏ."
     }
   ]
 } />
 
+## Bạn cũng có thể thích
+
+- [SGLang vs vLLM: Suy luận LLM thông lượng cao, RadixAttention & Giải mã có cấu trúc](/vi/blog/sglang-vs-vllm-high-throughput-llm-serving)
+- [vLLM PagedAttention chuyên sâu: Phân mảnh bộ nhớ KV Cache, Prefill theo khối & Prefix Caching](/vi/blog/vllm-paged-attention-kv-cache-memory-fragmentation)
+- [Continuous Dynamic Batching trong suy luận LLM: Điểm chuẩn độ trễ Orca, vLLM & TGI](/vi/blog/continuous-batching-llm-serving-orca-tgi-vllm)
+- [Kiến trúc DeepSeek V3 chuyên sâu: Multi-Head Latent Attention (MLA), DeepSeekMoE & FP8 Mixed Precision](/vi/blog/deepseek-v3-multi-head-latent-attention-mla)
