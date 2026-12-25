@@ -2,7 +2,7 @@
 title: "Next.jsにおけるDuckDB-Wasm: 1000万行に対する超高速クライアントサイド分析"
 images: ['/static/images/duckdb-wasm-in-browser-analytics.webp']
 date: '2026-10-01'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["database", "webassembly", "nextjs", "performance"]
 category: Tech
 draft: false
@@ -47,59 +47,24 @@ DuckDB操作専用のWeb Workerを確立します。これは、特に大規模�
 まず、必要なパッケージをインストールします。
 
 ```bash
-npm install @duckdb/duckdb-wasm @duckdb/duckdb-wasm-shell react-chartjs-2 chart.js
-npm install -D worker-loader # For Next.js custom webpack config
+npm install @duckdb/duckdb-wasm react-chartjs-2 chart.js
 ```
 
-### Next.js Webpack設定
+### Next.jsにおけるモダンなWeb Worker統合
 
-Next.jsは、Web Workerを処理するためにカスタムのWebpack設定を必要とします。`next.config.mjs`を作成します。
+最新のNext.js（App Router / Webpack 5 / Turbopack）は標準の `new Worker(...)` をネイティブにサポートしており、`worker-loader` のような非推奨プラグインは**不要**です。CDNからDuckDB-Wasmを読み込む場合は、クライアントコードから直接 `AsyncDuckDB` を実行し、CDNの `mainWorker` スクリプトを `importScripts(...)` を含む同一オリジン（same-origin）のBlob URLでラップします。これにより、クロスオリジンの `SecurityError` と、DuckDB内蔵のDedicated Web Workerの外側にもう一つラッパーワーカーを重ねる無駄の両方を回避できます。
 
 ```javascript
 // next.config.mjs
-import { fileURLToPath } from 'url';
-import { dirname } from 'path';
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  webpack: (config, { isServer, webpack }) => {
-    // DuckDB-Wasm requires specific asset handling
-    config.experiments = { ...config.experiments,
+  webpack: (config) => {
+    config.experiments = {
+      ...config.experiments,
       asyncWebAssembly: true,
       topLevelAwait: true,
-      layers: true
+      layers: true,
     };
-
-    // Configure worker-loader for our DuckDB worker
-    config.module.rules.unshift({
-      test: /\.worker\.ts$/,
-      loader: 'worker-loader',
-      options: {
-        filename: 'static/[hash].worker.js', // Output worker to static directory
-        publicPath: '/_next/', // Ensure correct public path for worker
-      },
-    });
-
-    // DuckDB-Wasm specific configuration for WASM files
-    config.module.rules.push({
-      test: /\.wasm$/,
-      type: 'asset/resource',
-      generator: {
-        filename: 'static/wasm/[name].[hash][ext]',
-      },
-    });
-
-    // Ensure DuckDB-Wasm can find its worker files
-    config.plugins.push(
-      new webpack.DefinePlugin({
-        'process.env.DUCKDB_RUNTIME_URL': JSON.stringify('https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/dist/duckdb-mvp.wasm'),
-        'process.env.DUCKDB_RUNTIME_WORKER_URL': JSON.stringify('https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/dist/duckdb-browser-mvp.worker.js'),
-      })
-    );
-
     return config;
   },
 };
@@ -107,17 +72,17 @@ const nextConfig = {
 export default nextConfig;
 ```
 
-### DuckDB Web Worker
+### 同一オリジンWorker BlobによるDuckDB-Wasmの初期化
 
-`src/workers/duckdb.worker.ts`を作成します。このワーカーはDuckDBを初期化し、メッセージパッシングAPIを公開します。
+`src/lib/duckdb.ts` を作成します。`AsyncDuckDB` は渡されたDedicated Web Worker内でWebAssemblyとSQLをすべて実行するため、外側にカスタムのラッパーワーカーを別途用意する必要はありません。また、CDNの `mainWorker` URLを同一オリジンのBlob URLでラップすることで、`new Worker('https://cdn.jsdelivr.net/...')` による `SecurityError` を防ぎます。
 
 ```typescript
-// src/workers/duckdb.worker.ts
+// src/lib/duckdb.ts
 import * as duckdb from '@duckdb/duckdb-wasm';
-import { AsyncDuckDB, DuckDBDataProtocol, ConsoleLogger } from '@duckdb/duckdb-wasm';
+import { AsyncDuckDB, ConsoleLogger } from '@duckdb/duckdb-wasm';
 
-// Define the DuckDB-Wasm bundle
-const DUCKDB_BUNDLES = {
+// Define the DuckDB-Wasm bundles (CDN-hosted)
+export const DUCKDB_BUNDLES: duckdb.DuckDBBundles = {
   mvp: {
     mainModule: 'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/dist/duckdb-mvp.wasm',
     mainWorker: 'https://cdn.jsdelivr.net/npm/@duckdb/duckdb-wasm@1.28.0/dist/duckdb-browser-mvp.worker.js',
@@ -128,76 +93,71 @@ const DUCKDB_BUNDLES = {
   },
 };
 
-let db: AsyncDuckDB | null = null;
-let conn: duckdb.AsyncDuckDBConnection | null = null;
-
-// Function to initialize DuckDB
-async function initializeDuckDB() {
-  if (db) return; // Already initialized
-
-  const bundle = await duckdb.selectBundle(DUCKDB_BUNDLES);
-  const worker = new Worker(bundle.mainWorker!);
-
-  // Use the custom logger to see DuckDB logs in the worker console
-  db = new AsyncDuckDB(new ConsoleLogger(), worker);
-  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
-  conn = await db.connect();
-  console.log('DuckDB-Wasm initialized in worker.');
+export interface DuckDBHandle {
+  db: AsyncDuckDB;
+  conn: duckdb.AsyncDuckDBConnection;
+  worker: Worker;
 }
 
-// Handle messages from the main thread
-self.onmessage = async (event: MessageEvent) => {
-  const { id, type, payload } = event.data;
+// メインスレッドからAsyncDuckDBを初期化（SQL実行はDuckDB自身のDedicated Web Worker内で行われます）
+export async function initDuckDB(): Promise<DuckDBHandle> {
+  const bundle = await duckdb.selectBundle(DUCKDB_BUNDLES);
 
+  // クロスオリジンCDNワーカーURLを同一オリジンBlob URLでラップしSecurityErrorを回避
+  const workerUrl = URL.createObjectURL(
+    new Blob([`importScripts("${bundle.mainWorker!}");`], {
+      type: 'text/javascript',
+    })
+  );
+
+  const worker = new Worker(workerUrl);
+  const db = new AsyncDuckDB(new ConsoleLogger(), worker);
   try {
-    if (type === 'INIT') {
-      await initializeDuckDB();
-      self.postMessage({ id, type: 'INIT_SUCCESS' });
-    } else if (type === 'QUERY') {
-      if (!conn) throw new Error('DuckDB not initialized.');
-      const { query, params } = payload;
-      console.log(`Executing query: ${query}`);
-
-      // Example: Register a Parquet file if needed
-      // For this example, we assume the Parquet file is already accessible via HTTP
-      // or registered in a previous step.
-      // If you need to register a file from a URL:
-      // await db.registerFileURL('my_data.parquet', payload.parquetUrl, DuckDBDataProtocol.HTTP, false);
-
-      const result = await conn.query(query, params);
-      const rows = result.toArray().map((row) => row.toJSON());
-      self.postMessage({ id, type: 'QUERY_SUCCESS', payload: rows });
-    } else if (type === 'REGISTER_PARQUET_URL') {
-      if (!db) throw new Error('DuckDB not initialized.');
-      const { name, url } = payload;
-      await db.registerFileURL(name, url, DuckDBDataProtocol.HTTP, false);
-      console.log(`Registered Parquet file: ${name} from ${url}`);
-      self.postMessage({ id, type: 'REGISTER_PARQUET_URL_SUCCESS' });
-    } else {
-      throw new Error(`Unknown message type: ${type}`);
-    }
-  } catch (error: any) {
-    console.error('DuckDB Worker Error:', error);
-    self.postMessage({ id, type: 'ERROR', payload: error.message });
+    await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+    const conn = await db.connect();
+    console.log('DuckDB-Wasm initialized.');
+    return { db, conn, worker };
+  } catch (err) {
+    worker.terminate();
+    throw err;
+  } finally {
+    URL.revokeObjectURL(workerUrl);
   }
-};
+}
+
+// AsyncDuckDBConnection.query() は単一のSQL文字列のみを受け取ります。パラメータ使用時はprepare()を使います
+export async function runQuery(
+  conn: duckdb.AsyncDuckDBConnection,
+  sql: string,
+  params?: any[]
+): Promise<Record<string, any>[]> {
+  if (params && params.length > 0) {
+    const stmt = await conn.prepare(sql);
+    try {
+      const result = await stmt.query(...params);
+      return result.toArray().map((row) => row.toJSON());
+    } finally {
+      await stmt.close();
+    }
+  }
+  const result = await conn.query(sql);
+  return result.toArray().map((row) => row.toJSON());
+}
 ```
 
-### Worker通信のためのReact Hook
+### DuckDB-Wasm用のReact Hook
 
-ワーカー通信を抽象化するために`src/hooks/useDuckDB.ts`を作成します。
+クライアント側で `AsyncDuckDB` のライフサイクルを管理するため、`src/hooks/useDuckDB.ts` を作成します（SSRでの実行と不要なワーカーの入れ子を回避します）。
 
 ```typescript
 // src/hooks/useDuckDB.ts
 import { useEffect, useState, useRef, useCallback } from 'react';
-import { v4 as uuidv4 } from 'uuid';
-
-// Define message types for communication
-interface WorkerMessage {
-  id: string;
-  type: string;
-  payload?: any;
-}
+import {
+  DuckDBDataProtocol,
+  type AsyncDuckDB,
+  type AsyncDuckDBConnection,
+} from '@duckdb/duckdb-wasm';
+import { initDuckDB, runQuery } from '../lib/duckdb';
 
 interface QueryResult {
   [key: string]: any;
@@ -206,79 +166,65 @@ interface QueryResult {
 export function useDuckDB() {
   const [isReady, setIsReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dbRef = useRef<AsyncDuckDB | null>(null);
+  const connRef = useRef<AsyncDuckDBConnection | null>(null);
   const workerRef = useRef<Worker | null>(null);
-  const messageCallbacks = useRef<Map<string, (result: any) => void>>(new Map());
 
   useEffect(() => {
-    // Dynamically import the worker to avoid issues with Next.js SSR
-    // This assumes your worker is built by webpack and accessible via a URL
-    // The `worker-loader` plugin handles this.
-    workerRef.current = new Worker(new URL('../workers/duckdb.worker.ts', import.meta.url));
+    let cancelled = false;
 
-    const worker = workerRef.current;
-
-    worker.onmessage = (event: MessageEvent<WorkerMessage>) => {
-      const { id, type, payload } = event.data;
-      if (type === 'INIT_SUCCESS') {
+    initDuckDB()
+      .then(async ({ db, conn, worker }) => {
+        if (cancelled) {
+          await conn.close();
+          await db.terminate();
+          worker.terminate();
+          return;
+        }
+        dbRef.current = db;
+        connRef.current = conn;
+        workerRef.current = worker;
         setIsReady(true);
-      } else if (type === 'ERROR') {
-        setError(payload);
-        const callback = messageCallbacks.current.get(id);
-        if (callback) {
-          callback(new Error(payload)); // Propagate error to specific call
-          messageCallbacks.current.delete(id);
-        }
-      } else {
-        const callback = messageCallbacks.current.get(id);
-        if (callback) {
-          callback(payload);
-          messageCallbacks.current.delete(id);
-        }
-      }
-    };
-
-    worker.onerror = (err) => {
-      console.error('DuckDB Worker Error:', err);
-      setError('Worker encountered an error.');
-    };
-
-    // Initialize the worker
-    worker.postMessage({ id: uuidv4(), type: 'INIT' });
-
-    return () => {
-      worker.terminate();
-      workerRef.current = null;
-    };
-  }, []);
-
-  const sendWorkerMessage = useCallback((type: string, payload?: any): Promise<any> => {
-    return new Promise((resolve, reject) => {
-      if (!workerRef.current) {
-        return reject(new Error('DuckDB worker not initialized.'));
-      }
-      const id = uuidv4();
-      messageCallbacks.current.set(id, (result: any) => {
-        if (result instanceof Error) {
-          reject(result);
-        } else {
-          resolve(result);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          console.error('DuckDB Initialization Error:', err);
+          setError(err instanceof Error ? err.message : 'Failed to initialize DuckDB.');
         }
       });
-      workerRef.current.postMessage({ id, type, payload });
-    });
+
+    return () => {
+      cancelled = true;
+      const conn = connRef.current;
+      const db = dbRef.current;
+      const worker = workerRef.current;
+      connRef.current = null;
+      dbRef.current = null;
+      workerRef.current = null;
+      void (async () => {
+        await conn?.close();
+        await db?.terminate();
+        worker?.terminate();
+      })();
+    };
   }, []);
 
   const query = useCallback(async (sql: string, params?: any[]): Promise<QueryResult[]> => {
-    if (!isReady) throw new Error('DuckDB is not ready.');
-    return sendWorkerMessage('QUERY', { query: sql, params });
-  }, [isReady, sendWorkerMessage]);
+    if (!isReady || !connRef.current) throw new Error('DuckDB is not ready.');
+    return runQuery(connRef.current, sql, params);
+  }, [isReady]);
 
   const registerParquetUrl = useCallback(async (name: string, url: string): Promise<void> => {
-    if (!isReady) throw new Error('DuckDB is not ready.');
-    return sendWorkerMessage('REGISTER_PARQUET_URL', { name, url });
-  }, [isReady, sendWorkerMessage]);
+    if (!isReady || !dbRef.current) throw new Error('DuckDB is not ready.');
+    await dbRef.current.registerFileURL(name, url, DuckDBDataProtocol.HTTP, false);
+  }, [isReady]);
 
-  return { isReady, error, query, registerParquetUrl };
+  const registerFileBuffer = useCallback(async (name: string, buffer: ArrayBuffer): Promise<void> => {
+    if (!isReady || !dbRef.current) throw new Error('DuckDB is not ready.');
+    await dbRef.current.registerFileBuffer(name, new Uint8Array(buffer));
+  }, [isReady]);
+
+  return { isReady, error, query, registerParquetUrl, registerFileBuffer };
 }
 ```
 
@@ -512,12 +458,12 @@ DuckDB-Wasmは、ブラウザのWebAssemblyメモリ制限内で動作します�
 1.  **`Failed to load module` または `.wasm` / Workerアセットの404エラー:**
     *   **症状:** Next.js上でブラウザコンソールに `GET .../duckdb-mvp.wasm 404 (Not Found)` が出たり、ワーカー初期化に失敗したりする。
     *   **原因:** `next.config.mjs` に `asyncWebAssembly: true` が不足している、またはセルフホスト時に `public/` へ `.wasm` / `.worker.js` を配置し忘れている。
-    *   **修正:** `next.config.mjs` で `experiments.asyncWebAssembly = true` を有効化し（`new Worker(new URL('./duckdb.worker.ts', import.meta.url))` を使用）、`selectBundle(DUCKDB_BUNDLES)` が到達可能な `.wasm` と `.worker.js` URLを解決するか確認してください。セルフホストする場合は `dist/duckdb-*.wasm` と `dist/duckdb-browser-*.worker.js` を `public/duckdb/` に配置します。
+    *   **修正:** `next.config.mjs` で `experiments.asyncWebAssembly = true` を有効化し、`selectBundle(DUCKDB_BUNDLES)` が到達可能な `.wasm` と `.worker.js` URLを解決するか確認してください。クロスオリジンCDNのワーカーURLは同一オリジンBlob URL（`importScripts(...)`）でラップし、セルフホストする場合は `dist/duckdb-*.wasm` と `dist/duckdb-browser-*.worker.js` を `public/duckdb/` に配置します。
 
 2.  **クエリ実行中のUIフリーズ:**
     *   **症状:** クエリ実行中にブラウザタブが応答しなくなる。Web Workerを使用している場合でも。
     *   **原因:** ワーカーの設定が間違っているか、誤ってメインスレッドでDuckDB操作を実行している。
-    *   **修正:** すべてのDuckDBの初期化とクエリ実行がWeb Worker内で*のみ*行われるようにする。`useDuckDB`フックと`duckdb.worker.ts`はこのために設計されている。Reactコンポーネントで`duckdb-wasm`を直接使用している場合は、間違っている。
+    *   **修正:** すべてのDuckDB SQL実行が `AsyncDuckDB` を通じてDuckDB自身のDedicated Web Worker内で行われるようにします（`src/lib/duckdb.ts` と `useDuckDB` を参照）。メインスレッドでの重い同期処理や大量データの描画変換は避けてください。
 
 3.  **`Out of Memory`または`WebAssembly.Memory`の割り当てエラー:**
     *   **症状:** ブラウザのコンソールにWASMメモリ割り当て失敗が表示される。特に非常に大きなデータセットや複雑な結合の場合。
@@ -532,7 +478,7 @@ DuckDB-Wasmは、ブラウザのWebAssemblyメモリ制限内で動作します�
 4.  **`TypeError: Cannot read properties of undefined (reading 'connect')`:**
     *   **症状:** `conn.query()`などのメソッドを呼び出そうとしたときに発生する。
     *   **原因:** `AsyncDuckDB`インスタンスまたは`AsyncDuckDBConnection`が適切に初期化されていないか、クエリが試行されたときに`null`である。
-    *   **修正:** ワーカー内の`initializeDuckDB`関数が、`QUERY`メッセージが送信される前に正常に完了することを確認する。`isReady`の`useDuckDB`の状態はこれを防ぐように設計されている。`isReady`が`true`になるのを待っていることを確認する。
+    *   **修正:** `initDuckDB()` が正常に完了してからクエリを実行するようにします。`useDuckDB` の `isReady` 状態はこれを防ぐように設計されているため、`isReady` が `true` になるのを待ってください。
 
 5.  **ParquetファイルでのCORS問題:**
     *   **症状:** `Failed to fetch`またはCORSエラーが、`registerFileURL`が異なるオリジンからParquetファイルにアクセスしようとしたときに発生する。
@@ -586,27 +532,43 @@ A1: DuckDB-Wasmは主に、静的またはゆっくりと変化するデータ�
 
 ### Q2: ブラウザセッション間でDuckDB-Wasmデータを永続化するにはどうすればよいですか？
 
-A2: DuckDB-Wasmは、永続化のために`IDBBatchAtomicVFS`（IndexedDBをバックエンドとするファイルシステム）を使用するように構成できます。これにより、データベースの状態と登録されたファイルをIndexedDBに保存し、ブラウザのリフレッシュや終了後も保持できます。これは、ワーカー内の`AsyncDuckDB`インスタンス化中に構成します。
+A2: DuckDB-Wasmは、ブラウザの **Origin Private File System (OPFS)** を利用した永続化に対応しており、`db.open()` に `opfs://` パスと `duckdb.DuckDBAccessMode.READ_WRITE` を渡して設定します。なお、`db.instantiate()` の第3引数はオプションの `progressHandler` コールバックであり、VFSオブジェクトではありません。OPFSにはセキュアコンテキスト（`HTTPS` または `localhost`）が必要で、同じOPFSファイルを同時に `READ_WRITE` モードで開けるのは1タブのみです。
 
 ```typescript
-// Example for persistence in duckdb.worker.ts
-import { AsyncDuckDB, DuckDBDataProtocol, ConsoleLogger, IDBBatchAtomicVFS } from '@duckdb/duckdb-wasm';
+// DuckDB-WasmネイティブAPIによるOPFS永続化の例
+import * as duckdb from '@duckdb/duckdb-wasm';
+import { AsyncDuckDB, ConsoleLogger } from '@duckdb/duckdb-wasm';
+import { DUCKDB_BUNDLES } from '../lib/duckdb';
 
-// ... inside initializeDuckDB()
 const bundle = await duckdb.selectBundle(DUCKDB_BUNDLES);
-const worker = new Worker(bundle.mainWorker!);
+const workerUrl = URL.createObjectURL(
+  new Blob([`importScripts("${bundle.mainWorker!}");`], {
+    type: 'text/javascript',
+  })
+);
+const worker = new Worker(workerUrl);
+const db = new AsyncDuckDB(new ConsoleLogger(), worker);
+try {
+  await db.instantiate(bundle.mainModule, bundle.pthreadWorker);
+} finally {
+  URL.revokeObjectURL(workerUrl);
+}
 
-// Initialize VFS for persistence
-const vfs = new IDBBatchAtomicVFS('duckdb-data'); // 'duckdb-data' is the database name
-db = new AsyncDuckDB(new ConsoleLogger(), worker);
-await db.instantiate(bundle.mainModule, bundle.pthreadWorker, {
-  query: {
-    'duckdb-data': vfs, // Register the VFS
-  },
+// OPFSをバックエンドとする永続データベースファイルを開く
+await db.open({
+  path: 'opfs://my_analytics.duckdb',
+  accessMode: duckdb.DuckDBAccessMode.READ_WRITE,
 });
-conn = await db.connect();
-// Now you can use 'ATTACH 'duckdb-data';' and 'CREATE TABLE ... IN 'duckdb-data';'
-// or 'COPY ... TO 'duckdb-data'/my_table.parquet (FORMAT PARQUET);'
+
+const conn = await db.connect();
+await conn.query(`
+  CREATE TABLE IF NOT EXISTS events (
+    id INTEGER,
+    created_at TIMESTAMP
+  );
+`);
+// 終了前にWALの変更をOPFSへフラッシュする
+await conn.query('CHECKPOINT;');
 ```
 
 ### Q3: DuckDB-Wasmの制限は、サーバーサイドのDuckDBインスタンスと比較してどのようなものですか？
@@ -622,24 +584,15 @@ A3: 主な制限は次のとおりです。
 A4: はい、もちろんです。`File`オブジェクト（ファイル入力から）を`FileReader`または`File.arrayBuffer()`を使用して読み取り、`db.registerFileBuffer()`を使用してDuckDB-Wasmに登録できます。
 
 ```typescript
-// In your worker:
-// ...
-else if (type === 'REGISTER_FILE_BUFFER') {
-  if (!db) throw new Error('DuckDB not initialized.');
-  const { name, buffer } = payload; // buffer would be an ArrayBuffer
-  await db.registerFileBuffer(name, new Uint8Array(buffer));
-  console.log(`Registered file buffer: ${name}`);
-  self.postMessage({ id, type: 'REGISTER_FILE_BUFFER_SUCCESS' });
-}
-// ...
+// Reactコンポーネント側（useDuckDBのregisterFileBufferを使用）:
+const { query, registerFileBuffer } = useDuckDB();
 
-// In your React component:
 const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
   const file = event.target.files?.[0];
   if (file) {
     const arrayBuffer = await file.arrayBuffer();
-    await sendWorkerMessage('REGISTER_FILE_BUFFER', { name: file.name, buffer: arrayBuffer });
-    // Now you can query the file by its name
+    await registerFileBuffer(file.name, arrayBuffer);
+    // ファイル名で直接クエリを実行できます
     const result = await query(`SELECT COUNT(*) FROM "${file.name}"`);
     console.log('Local file count:', result);
   }

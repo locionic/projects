@@ -2,7 +2,7 @@
 title: "カスタムMCPクライアントの構築：あらゆるLLMを複数Model Context Protocolサーバーに接続する"
 images: ['/static/images/building-custom-mcp-client-runtime.webp']
 date: '2026-10-01'
-lastUpdated: '2026-10-01'
+lastUpdated: '2026-12-25'
 tags: ["ai", "mcp", "typescript", "architecture", "agents"]
 category: Tech
 draft: false
@@ -102,7 +102,7 @@ MCP は、Stdio と Server-Sent Events (SSE) の2つの主要なトランスポ�
 // src/mcp/transports/stdio.ts
 import { spawn, ChildProcessWithoutNullStreams } from 'child_process';
 import { EventEmitter } from 'events';
-import { MCPMessage, MCPCapability } from '../types'; // Assume these types are defined
+import { JSONRPCMessage } from '../types';
 
 export class StdioClientTransport extends EventEmitter {
   private process: ChildProcessWithoutNullStreams | null = null;
@@ -116,34 +116,50 @@ export class StdioClientTransport extends EventEmitter {
     this.args = args;
   }
 
+  public getIdentifier(): string {
+    return this.serverPath;
+  }
+
   public async connect(): Promise<void> {
     if (this.process) {
       console.warn('StdioClientTransport already connected.');
       return;
     }
 
-    this.process = spawn(this.serverPath, this.args, { stdio: ['pipe', 'pipe', 'inherit'] });
+    const proc = spawn(this.serverPath, this.args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    this.process = proc;
 
-    this.process.stdout.on('data', (data: Buffer) => {
+    proc.stdout.on('data', (data: Buffer) => {
       this.buffer += data.toString();
       this.processBuffer();
     });
 
-    this.process.stderr.on('data', (data: Buffer) => {
-      console.error(`MCP Stdio Server Error: ${data.toString()}`);
-      this.emit('error', new Error(`Server stderr: ${data.toString()}`));
+    // Compliant MCP servers write logs and diagnostics to stderr.
+    // Log them instead of emitting fatal 'error' events.
+    proc.stderr.on('data', (data: Buffer) => {
+      const text = data.toString().trim();
+      if (text) {
+        console.warn(`[MCP stderr] ${text}`);
+      }
     });
 
-    this.process.on('close', (code: number) => {
+    proc.on('close', (code: number | null) => {
       console.log(`MCP Stdio Server exited with code ${code}`);
-      this.emit('disconnect', code);
-      this.process = null;
+      if (this.process === proc) {
+        this.process = null;
+        this.emit('disconnect', code);
+      }
     });
 
-    this.process.on('error', (err: Error) => {
+    proc.on('error', (err: Error) => {
       console.error(`MCP Stdio Process Error: ${err.message}`);
+      if (this.process === proc) {
+        this.process = null;
+        this.emit('disconnect', -1);
+      }
       this.emit('error', err);
-      this.process = null;
     });
 
     console.log(`StdioClientTransport connected to ${this.serverPath}`);
@@ -158,17 +174,17 @@ export class StdioClientTransport extends EventEmitter {
 
       if (messageStr) {
         try {
-          const message: MCPMessage = JSON.parse(messageStr);
+          const message: JSONRPCMessage = JSON.parse(messageStr);
           this.emit('message', message);
         } catch (e) {
-          console.error(`Failed to parse MCP message: ${messageStr}`, e);
-          this.emit('error', new Error(`Invalid MCP message: ${messageStr}`));
+          console.error(`Failed to parse MCP JSON-RPC message: ${messageStr}`, e);
+          this.emit('error', new Error(`Invalid MCP JSON-RPC message: ${messageStr}`));
         }
       }
     }
   }
 
-  public send(message: MCPMessage): void {
+  public send(message: JSONRPCMessage): void {
     if (!this.process || !this.process.stdin) {
       throw new Error('StdioClientTransport not connected.');
     }
@@ -177,8 +193,9 @@ export class StdioClientTransport extends EventEmitter {
 
   public disconnect(): void {
     if (this.process) {
-      this.process.kill();
+      const proc = this.process;
       this.process = null;
+      proc.kill();
       this.emit('disconnect', 0);
     }
   }
@@ -192,18 +209,24 @@ export class StdioClientTransport extends EventEmitter {
 ```typescript
 // src/mcp/transports/sse.ts
 import { EventEmitter } from 'events';
-import { MCPMessage } from '../types'; // Assume these types are defined
+import { JSONRPCMessage } from '../types';
 
-// Polyfill for Node.js if running outside browser
-// import EventSource from 'eventsource'; // npm install eventsource
+// Polyfill for Node.js if global EventSource is unavailable:
+// import { EventSource } from 'eventsource'; // npm install eventsource
 
 export class SSEClientTransport extends EventEmitter {
   private eventSource: EventSource | null = null;
   private readonly url: string;
+  private messageEndpoint: string;
 
   constructor(url: string) {
     super();
     this.url = url;
+    this.messageEndpoint = url;
+  }
+
+  public getIdentifier(): string {
+    return this.url;
   }
 
   public async connect(): Promise<void> {
@@ -219,9 +242,17 @@ export class SSEClientTransport extends EventEmitter {
       this.emit('connect');
     };
 
+    // Legacy MCP HTTP+SSE servers send an 'endpoint' event with the POST URL for client-to-server messages.
+    // Wait for 'endpoint' before sending 'initialize' against HTTP+SSE servers.
+    this.eventSource.addEventListener('endpoint', (event: MessageEvent) => {
+      if (typeof event.data === 'string' && event.data.trim()) {
+        this.messageEndpoint = new URL(event.data.trim(), this.url).toString();
+      }
+    });
+
     this.eventSource.onmessage = (event: MessageEvent) => {
       try {
-        const message: MCPMessage = JSON.parse(event.data);
+        const message: JSONRPCMessage = JSON.parse(event.data);
         this.emit('message', message);
       } catch (e) {
         console.error(`Failed to parse SSE message: ${event.data}`, e);
@@ -229,35 +260,23 @@ export class SSEClientTransport extends EventEmitter {
       }
     };
 
-    this.eventSource.onerror = (err: Event) => {
-      console.error(`SSEClientTransport error:`, err);
-      this.emit('error', new Error(`SSE connection error: ${err}`));
-      this.disconnect(); // Attempt to reconnect or handle gracefully
+    this.eventSource.onerror = () => {
+      console.error(`SSEClientTransport connection error for ${this.url}`);
+      this.emit('error', new Error(`SSE connection error for ${this.url}`));
+      this.disconnect();
     };
-
-    // MCP servers might also send messages via POST requests,
-    // but for simplicity, we focus on SSE for server-to-client and
-    // a separate mechanism (e.g., fetch POST) for client-to-server if needed.
-    // For MCP, client-to-server is typically via a separate HTTP POST endpoint.
-    // Here, we assume the SSE is purely for server-initiated messages.
-    // If client needs to send, a separate `send` method using `fetch` would be required.
   }
 
-  // For sending messages to an SSE-based MCP server, a separate HTTP POST endpoint
-  // is typically used. This `send` method would wrap a `fetch` call.
-  public async send(message: MCPMessage): Promise<void> {
-    try {
-      const response = await fetch(this.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(message),
-      });
-      if (!response.ok) {
-        throw new Error(`Failed to send message: ${response.statusText}`);
-      }
-    } catch (e) {
-      console.error(`Error sending message via HTTP POST to ${this.url}:`, e);
-      this.emit('error', e);
+  public async send(message: JSONRPCMessage): Promise<void> {
+    const response = await fetch(this.messageEndpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(message),
+    });
+    if (!response.ok) {
+      const error = new Error(`Failed to send message: ${response.status} ${response.statusText}`);
+      this.emit('error', error);
+      throw error;
     }
   }
 
@@ -271,9 +290,78 @@ export class SSEClientTransport extends EventEmitter {
 }
 ```
 
+> **注意:** 新しい MCP 仕様では従来の HTTP+SSE が非推奨となり、**Streamable HTTP** が推奨されています。本番環境では、仕様に準拠した `StdioClientTransport`、`SSEClientTransport`、`StreamableHTTPClientTransport` を提供する公式パッケージ `@modelcontextprotocol/sdk` の利用を検討してください。
+
 ### 2. 機能ネゴシエーションとツール発見
 
-接続時に、クライアントは機能をネゴシエートし、利用可能なツールを発見する必要があります。MCP は `mcp/capabilities` および `mcp/tools` メッセージを定義しています。
+MCP はすべてのワイヤーメッセージに **JSON-RPC 2.0** (`jsonrpc: "2.0"`) を使用します。接続時に、クライアントは初期化ハンドシェイク（`initialize` リクエストとそれに続く `notifications/initialized` 通知）を実行し、`tools/list` でツールを発見し、`tools/call` で呼び出します。動的な更新に対応するサーバーは `notifications/tools/list_changed` 通知を送信します。
+
+```typescript
+// src/mcp/types.ts
+export type JSONRPCId = string | number;
+
+export interface JSONRPCError {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export interface JSONRPCRequest {
+  jsonrpc: '2.0';
+  id: JSONRPCId;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JSONRPCNotification {
+  jsonrpc: '2.0';
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JSONRPCResponse {
+  jsonrpc: '2.0';
+  id: JSONRPCId;
+  result?: unknown;
+  error?: JSONRPCError;
+}
+
+export type JSONRPCMessage = JSONRPCRequest | JSONRPCNotification | JSONRPCResponse;
+
+export interface MCPServerCapabilities {
+  tools?: { listChanged?: boolean };
+  resources?: { subscribe?: boolean; listChanged?: boolean };
+  prompts?: { listChanged?: boolean };
+  logging?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface MCPInitializeResult {
+  protocolVersion: string;
+  capabilities: MCPServerCapabilities;
+  serverInfo: {
+    name: string;
+    version: string;
+  };
+}
+
+export interface MCPTool {
+  name: string;
+  description?: string;
+  inputSchema: Record<string, unknown>; // JSON Schema
+}
+
+export interface MCPToolCallContent {
+  type: string;
+  text?: string;
+  [key: string]: unknown;
+}
+
+export interface MCPToolCallResult {
+  content: MCPToolCallContent[];
+  isError?: boolean;
+}
+```
 
 ```typescript
 // src/mcp/client.ts
@@ -281,30 +369,42 @@ import { EventEmitter } from 'events';
 import { StdioClientTransport } from './transports/stdio';
 import { SSEClientTransport } from './transports/sse';
 import {
-  MCPMessage,
-  MCPCapability,
+  JSONRPCId,
+  JSONRPCMessage,
+  JSONRPCNotification,
+  JSONRPCRequest,
+  JSONRPCResponse,
+  MCPInitializeResult,
+  MCPServerCapabilities,
   MCPTool,
-  MCPToolDeclaration,
-  MCPRequest,
-  MCPResponse,
-  MCPError,
-} from './types'; // Define these types based on MCP spec
+  MCPToolCallResult,
+} from './types';
 
 export type MCPTransport = StdioClientTransport | SSEClientTransport;
 
 export interface ToolDefinition {
-  id: string;
   name: string;
   description: string;
-  parameters: Record<string, any>; // JSON Schema
-  serverUrl: string; // Originating server URL/path
+  parameters: Record<string, unknown>; // JSON Schema mapped from MCP inputSchema
+  serverUrl: string; // Originating server URL or binary path
+}
+
+function isJSONRPCResponse(message: JSONRPCMessage): message is JSONRPCResponse {
+  return 'id' in message && ('result' in message || 'error' in message);
+}
+
+function isJSONRPCNotification(message: JSONRPCMessage): message is JSONRPCNotification {
+  return 'method' in message && !('id' in message);
 }
 
 export class MCPClient extends EventEmitter {
   private transport: MCPTransport;
-  private capabilities: MCPCapability[] = [];
-  private tools: Map<string, MCPTool> = new Map(); // Map<toolId, MCPTool>
-  private pendingRequests: Map<string, { resolve: (res: MCPResponse) => void; reject: (err: MCPError) => void }> = new Map();
+  private capabilities: MCPServerCapabilities = {};
+  private tools: Map<string, MCPTool> = new Map(); // Map<toolName, MCPTool>
+  private pendingRequests: Map<
+    JSONRPCId,
+    { resolve: (res: JSONRPCResponse) => void; reject: (err: Error) => void }
+  > = new Map();
   private requestIdCounter: number = 0;
 
   constructor(transport: MCPTransport) {
@@ -312,123 +412,181 @@ export class MCPClient extends EventEmitter {
     this.transport = transport;
     this.transport.on('message', this.handleMessage.bind(this));
     this.transport.on('error', (err) => this.emit('error', err));
-    this.transport.on('disconnect', (code) => this.emit('disconnect', code));
+    this.transport.on('disconnect', (code: number | null) => {
+      this.rejectAllPending(new Error(`MCP transport disconnected (code: ${code ?? 'unknown'})`));
+      this.tools.clear();
+      this.emit('disconnect', code);
+    });
   }
 
   public async connect(): Promise<void> {
     await this.transport.connect();
-    await this.negotiateCapabilities();
-    await this.discoverTools();
+    await this.initialize();
+    if (this.capabilities.tools) {
+      await this.discoverTools();
+    }
     this.emit('ready');
   }
 
-  private async negotiateCapabilities(): Promise<void> {
-    const request: MCPRequest = {
-      id: this.generateRequestId(),
-      type: 'mcp/capabilities',
-      payload: {}, // Client can propose capabilities here if needed
-    };
-    const response = await this.sendRequest(request);
-    if (response.type === 'mcp/capabilities') {
-      this.capabilities = response.payload.capabilities;
-      console.log('Negotiated capabilities:', this.capabilities);
-    } else {
-      throw new Error(`Unexpected response type for capabilities: ${response.type}`);
+  private async initialize(): Promise<void> {
+    const response = await this.sendRequest('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: {
+        name: 'custom-mcp-client',
+        version: '1.0.0',
+      },
+    });
+
+    const result = response.result as MCPInitializeResult | undefined;
+    if (!result || !result.capabilities) {
+      throw new Error('Invalid initialize response from MCP server.');
     }
+
+    this.capabilities = result.capabilities;
+    await this.sendNotification('notifications/initialized');
+    console.log(
+      `Initialized ${result.serverInfo?.name ?? 'MCP server'} (${result.protocolVersion}):`,
+      this.capabilities,
+    );
   }
 
   private async discoverTools(): Promise<void> {
-    const request: MCPRequest = {
-      id: this.generateRequestId(),
-      type: 'mcp/tools',
-      payload: {},
-    };
-    const response = await this.sendRequest(request);
-    if (response.type === 'mcp/tools') {
-      this.tools.clear();
-      response.payload.tools.forEach((tool: MCPTool) => {
-        this.tools.set(tool.id, tool);
-      });
-      console.log(`Discovered ${this.tools.size} tools.`);
-    } else {
-      throw new Error(`Unexpected response type for tools: ${response.type}`);
+    const discoveredTools = new Map<string, MCPTool>();
+    let cursor: string | undefined;
+
+    do {
+      const params = cursor ? { cursor } : {};
+      const response = await this.sendRequest('tools/list', params);
+      const result = response.result as { tools?: MCPTool[]; nextCursor?: string } | undefined;
+
+      if (!result || !Array.isArray(result.tools)) {
+        throw new Error('Invalid tools/list response from MCP server.');
+      }
+
+      for (const tool of result.tools) {
+        discoveredTools.set(tool.name, tool);
+      }
+
+      cursor = result.nextCursor;
+    } while (cursor);
+
+    this.tools = discoveredTools;
+    console.log(`Discovered ${this.tools.size} tools.`);
+  }
+
+  private generateRequestId(): number {
+    return ++this.requestIdCounter;
+  }
+
+  private rejectAllPending(error: Error): void {
+    for (const [id, pending] of this.pendingRequests.entries()) {
+      this.pendingRequests.delete(id);
+      pending.reject(error);
     }
   }
 
-  private generateRequestId(): string {
-    return `req-${this.requestIdCounter++}-${Date.now()}`;
-  }
+  public async sendRequest(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<JSONRPCResponse> {
+    const request: JSONRPCRequest = {
+      jsonrpc: '2.0',
+      id: this.generateRequestId(),
+      method,
+      ...(params !== undefined ? { params } : {}),
+    };
 
-  public async sendRequest(request: MCPRequest): Promise<MCPResponse> {
     return new Promise((resolve, reject) => {
       this.pendingRequests.set(request.id, { resolve, reject });
-      this.transport.send(request);
+      try {
+        Promise.resolve(this.transport.send(request)).catch((err: unknown) => {
+          this.pendingRequests.delete(request.id);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        });
+      } catch (err: unknown) {
+        this.pendingRequests.delete(request.id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
-  private handleMessage(message: MCPMessage): void {
-    if (message.type.startsWith('mcp/')) {
-      // Handle MCP protocol messages
-      if (message.type === 'mcp/response') {
-        const response = message as MCPResponse;
-        const pending = this.pendingRequests.get(response.id);
-        if (pending) {
-          this.pendingRequests.delete(response.id);
-          if (response.error) {
-            pending.reject(response.error);
-          } else {
-            pending.resolve(response);
-          }
-        } else {
-          console.warn(`Received response for unknown request ID: ${response.id}`);
-        }
-      } else if (message.type === 'mcp/event') {
-        // Handle server-initiated events (e.g., tool updates, status changes)
-        this.emit('event', message.payload);
-      } else {
-        // Other MCP messages like mcp/capabilities, mcp/tools are handled by sendRequest's promise
-        // if they are responses to client-initiated requests.
-        // If they are unsolicited, they should be handled as events.
-        console.log(`Unhandled MCP message type: ${message.type}`, message);
+  public async sendNotification(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<void> {
+    const notification: JSONRPCNotification = {
+      jsonrpc: '2.0',
+      method,
+      ...(params !== undefined ? { params } : {}),
+    };
+    await this.transport.send(notification);
+  }
+
+  private handleMessage(message: JSONRPCMessage): void {
+    // Match incoming JSON-RPC 2.0 responses by id
+    if (isJSONRPCResponse(message)) {
+      const pending = this.pendingRequests.get(message.id);
+      if (!pending) {
+        console.warn(`Received response for unknown request ID: ${message.id}`);
+        return;
       }
-    } else {
-      // Potentially other custom message types or direct tool outputs
-      this.emit('rawMessage', message);
+      this.pendingRequests.delete(message.id);
+      if (message.error) {
+        pending.reject(new Error(`MCP error ${message.error.code}: ${message.error.message}`));
+      } else {
+        pending.resolve(message);
+      }
+      return;
     }
+
+    // Handle server-initiated JSON-RPC notifications (no id)
+    if (isJSONRPCNotification(message)) {
+      if (message.method === 'notifications/tools/list_changed') {
+        void this.discoverTools()
+          .then(() => this.emit('event', { type: 'tool_update' }))
+          .catch((err: unknown) => this.emit('error', err));
+      } else {
+        this.emit('notification', message);
+      }
+      return;
+    }
+
+    this.emit('rawMessage', message);
   }
 
   public getAvailableTools(): ToolDefinition[] {
-    return Array.from(this.tools.values()).map(tool => ({
-      id: tool.id,
+    const serverUrl = this.transport.getIdentifier();
+    return Array.from(this.tools.values()).map((tool) => ({
       name: tool.name,
-      description: tool.description,
-      parameters: tool.parameters,
-      serverUrl: (this.transport as any).url || (this.transport as any).serverPath, // Infer from transport
+      description: tool.description ?? '',
+      parameters: tool.inputSchema,
+      serverUrl,
     }));
   }
 
-  public async callTool(toolId: string, args: Record<string, any>): Promise<any> {
-    const tool = this.tools.get(toolId);
+  public async callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<MCPToolCallResult> {
+    const tool = this.tools.get(toolName);
     if (!tool) {
-      throw new Error(`Tool with ID ${toolId} not found.`);
+      throw new Error(`Tool '${toolName}' not found.`);
     }
 
-    const request: MCPRequest = {
-      id: this.generateRequestId(),
-      type: 'mcp/call',
-      payload: {
-        toolId: tool.id,
-        args: args,
-      },
-    };
-    const response = await this.sendRequest(request);
-    if (response.type === 'mcp/call_result') {
-      return response.payload.result;
-    } else if (response.type === 'mcp/error') {
-      throw new Error(`Tool call failed: ${response.error?.message || 'Unknown error'}`);
-    } else {
-      throw new Error(`Unexpected response type for tool call: ${response.type}`);
+    const response = await this.sendRequest('tools/call', {
+      name: tool.name,
+      arguments: args,
+    });
+    const result = response.result as MCPToolCallResult | undefined;
+    if (!result || !Array.isArray(result.content)) {
+      throw new Error(`Invalid tools/call response for tool '${toolName}'.`);
     }
+    if (result.isError) {
+      const errorText = result.content.map((c) => c.text ?? JSON.stringify(c)).join('\n');
+      throw new Error(`Tool '${toolName}' returned an error: ${errorText}`);
+    }
+    return result;
   }
 
   public disconnect(): void {
@@ -444,22 +602,30 @@ export class MCPClient extends EventEmitter {
 ```typescript
 // src/agent/tool_manager.ts
 import { MCPClient, ToolDefinition } from '../mcp/client';
+import { MCPToolCallResult } from '../mcp/types';
 
 export interface LLMFunctionCallSchema {
   name: string;
   description: string;
-  parameters: Record<string, any>; // JSON Schema
+  parameters: Record<string, unknown>; // JSON Schema
+}
+
+export interface RegisteredTool {
+  exposedName: string;
+  tool: ToolDefinition;
+  clientId: string;
+  client: MCPClient;
 }
 
 export class ToolManager {
   private clients: Map<string, MCPClient> = new Map(); // Map<clientId, MCPClient>
-  private aggregatedTools: Map<string, ToolDefinition> = new Map(); // Map<toolName, ToolDefinition>
+  private aggregatedTools: Map<string, RegisteredTool> = new Map(); // Map<exposedName, RegisteredTool>
 
   public registerClient(clientId: string, client: MCPClient): void {
     this.clients.set(clientId, client);
     client.on('ready', () => this.refreshTools());
-    client.on('event', (event) => {
-      if (event.type === 'tool_update') {
+    client.on('event', (event: { type?: string }) => {
+      if (event?.type === 'tool_update') {
         this.refreshTools();
       }
     });
@@ -470,50 +636,65 @@ export class ToolManager {
   }
 
   public async initializeClients(): Promise<void> {
-    const connectPromises = Array.from(this.clients.values()).map(client => client.connect());
+    const connectPromises = Array.from(this.clients.values()).map((client) => client.connect());
     await Promise.all(connectPromises);
     this.refreshTools();
   }
 
   private refreshTools(): void {
     this.aggregatedTools.clear();
+    const nameCounts = new Map<string, number>();
+
     for (const client of this.clients.values()) {
       for (const tool of client.getAvailableTools()) {
-        // Ensure unique tool names across servers, or handle conflicts
-        // For simplicity, we'll prefix with client ID if names clash.
-        const toolName = tool.name;
-        if (this.aggregatedTools.has(toolName)) {
-          console.warn(`Tool name conflict: ${toolName}. Prefixed with client ID.`);
-          this.aggregatedTools.set(`${client.transport instanceof StdioClientTransport ? 'stdio' : 'sse'}_${toolName}`, tool);
-        } else {
-          this.aggregatedTools.set(toolName, tool);
-        }
+        nameCounts.set(tool.name, (nameCounts.get(tool.name) ?? 0) + 1);
       }
     }
+
+    for (const [clientId, client] of this.clients.entries()) {
+      for (const tool of client.getAvailableTools()) {
+        const hasCollision = (nameCounts.get(tool.name) ?? 0) > 1;
+        const exposedName = hasCollision ? `${clientId}__${tool.name}` : tool.name;
+
+        if (hasCollision) {
+          console.warn(`Tool name conflict for '${tool.name}'. Exposing as '${exposedName}'.`);
+        }
+
+        if (this.aggregatedTools.has(exposedName)) {
+          console.warn(`Duplicate exposed tool name '${exposedName}' skipped.`);
+          continue;
+        }
+
+        this.aggregatedTools.set(exposedName, {
+          exposedName,
+          tool,
+          clientId,
+          client,
+        });
+      }
+    }
+
     console.log(`Aggregated ${this.aggregatedTools.size} tools from ${this.clients.size} clients.`);
   }
 
   public getLLMFunctionSchemas(): LLMFunctionCallSchema[] {
-    return Array.from(this.aggregatedTools.values()).map(tool => ({
-      name: tool.name, // Use the potentially prefixed name
-      description: tool.description,
-      parameters: tool.parameters,
+    return Array.from(this.aggregatedTools.values()).map((entry) => ({
+      name: entry.exposedName,
+      description: entry.tool.description,
+      parameters: entry.tool.parameters,
     }));
   }
 
-  public async executeTool(toolName: string, args: Record<string, any>): Promise<any> {
-    const tool = this.aggregatedTools.get(toolName);
-    if (!tool) {
-      throw new Error(`Aggregated tool ${toolName} not found.`);
+  public async executeTool(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<MCPToolCallResult> {
+    const entry = this.aggregatedTools.get(toolName);
+    if (!entry) {
+      throw new Error(`Aggregated tool '${toolName}' not found.`);
     }
 
-    // Find the client that owns this tool
-    for (const client of this.clients.values()) {
-      if (client.getAvailableTools().some(t => t.id === tool.id)) { // Assuming tool.id is unique per server
-        return client.callTool(tool.id, args);
-      }
-    }
-    throw new Error(`Could not find client for tool ${toolName} (ID: ${tool.id})`);
+    return entry.client.callTool(entry.tool.name, args);
   }
 }
 ```
@@ -698,41 +879,51 @@ export class SecurityFilter {
 `ToolManager` の `executeTool` メソッドは `SecurityFilter` を統合します。
 
 ```typescript
-// Modified ToolManager.executeTool
-// ... (imports and class definition) ...
+// src/agent/tool_manager.ts (updated with SecurityFilter)
+import { MCPClient, ToolDefinition } from '../mcp/client';
+import { MCPToolCallResult } from '../mcp/types';
+import { LLMToolCall } from '../llm/types';
+import { SecurityFilter, SecurityPolicy } from './security_filter';
+
+// ... (LLMFunctionCallSchema and RegisteredTool interfaces unchanged) ...
 
 export class ToolManager {
-  // ... (existing properties) ...
+  private clients: Map<string, MCPClient> = new Map();
+  private aggregatedTools: Map<string, RegisteredTool> = new Map();
+  private readonly securityPolicy: SecurityPolicy;
   private securityFilter: SecurityFilter;
 
-  constructor(securityPolicy: SecurityPolicy) {
-    // ...
-    this.securityFilter = new SecurityFilter(securityPolicy, this.aggregatedTools);
+  constructor(securityPolicy: SecurityPolicy = {}) {
+    this.securityPolicy = securityPolicy;
+    this.securityFilter = new SecurityFilter(this.securityPolicy, this.getToolDefinitionsMap());
+  }
+
+  private getToolDefinitionsMap(): Map<string, ToolDefinition> {
+    const map = new Map<string, ToolDefinition>();
+    for (const [exposedName, entry] of this.aggregatedTools.entries()) {
+      map.set(exposedName, entry.tool);
+    }
+    return map;
   }
 
   private refreshTools(): void {
-    // ... (existing logic) ...
-    // Update security filter with new tool definitions
-    this.securityFilter = new SecurityFilter(this.securityFilter['policy'], this.aggregatedTools);
+    // ... (existing aggregation logic unchanged) ...
+    this.securityFilter = new SecurityFilter(this.securityPolicy, this.getToolDefinitionsMap());
   }
 
-  public async executeTool(toolName: string, args: Record<string, any>): Promise<any> {
-    const tool = this.aggregatedTools.get(toolName);
-    if (!tool) {
-      throw new Error(`Aggregated tool ${toolName} not found.`);
+  public async executeTool(
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<MCPToolCallResult> {
+    const entry = this.aggregatedTools.get(toolName);
+    if (!entry) {
+      throw new Error(`Aggregated tool '${toolName}' not found.`);
     }
 
-    // Create a dummy LLMToolCall for authorization
-    const dummyToolCall: LLMToolCall = { id: 'auth-check', name: toolName, args: args };
-    await this.securityFilter.authorizeToolCall(dummyToolCall); // Pre-execution authorization
+    const authCheckCall: LLMToolCall = { id: 'auth-check', name: entry.exposedName, args };
+    await this.securityFilter.authorizeToolCall(authCheckCall);
 
-    // Find the client that owns this tool
-    for (const client of this.clients.values()) {
-      if (client.getAvailableTools().some(t => t.id === tool.id)) {
-        return client.callTool(tool.id, args);
-      }
-    }
-    throw new Error(`Could not find client for tool ${toolName} (ID: ${tool.id})`);
+    return entry.client.callTool(entry.tool.name, args);
   }
 }
 ```
@@ -744,6 +935,7 @@ export class ToolManager {
 import { StdioClientTransport } from './mcp/transports/stdio';
 import { SSEClientTransport } from './mcp/transports/sse';
 import { MCPClient } from './mcp/client';
+import { MCPTool } from './mcp/types';
 import { ToolManager, LLMFunctionCallSchema } from './agent/tool_manager';
 import { AutonomousAgent } from './agent/autonomous_agent';
 import { SecurityPolicy } from './agent/security_filter';
@@ -759,105 +951,133 @@ class MockLLM implements LLMProvider {
     console.log('Messages:', JSON.stringify(params.messages, null, 2));
     console.log('Available Tools:', JSON.stringify(params.tools, null, 2));
 
-    // Simple mock logic: if user asks for "time", call a mock tool
-    const lastUserMessage = params.messages.findLast(m => m.role === 'user')?.content;
+    const lastUserMessage =
+      [...params.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+    const lowerPrompt = lastUserMessage.toLowerCase();
 
-    if (lastUserMessage?.includes('current time')) {
+    // Check tool results first so the mock loop terminates after tool execution
+    if (params.messages.some((m) => m.role === 'tool' && m.toolCallId === 'call_123')) {
+      return { content: 'The current time is 10:30 AM (mocked).' };
+    } else if (params.messages.some((m) => m.role === 'tool' && m.toolCallId === 'call_456')) {
+      return { content: `Search results for "${lastUserMessage}" (mocked): Found 3 relevant articles.` };
+    } else if (params.messages.some((m) => m.role === 'tool' && m.toolCallId === 'call_789')) {
+      return { content: 'Files in current directory (mocked): main.ts, package.json, README.md.' };
+    }
+
+    if (lowerPrompt.includes('current time')) {
       const toolCall: LLMToolCall = {
         id: 'call_123',
-        name: 'get_current_time', // This tool must be provided by an MCP server
+        name: 'get_current_time',
         args: {},
       };
       return { toolCalls: [toolCall] };
-    } else if (lastUserMessage?.includes('search for')) {
+    } else if (lowerPrompt.includes('search for')) {
       const query = lastUserMessage.split('search for ')[1];
       const toolCall: LLMToolCall = {
         id: 'call_456',
-        name: 'web_search', // This tool must be provided by an MCP server
-        args: { query: query },
+        name: 'web_search',
+        args: { query },
       };
       return { toolCalls: [toolCall] };
-    } else if (lastUserMessage?.includes('list files')) {
+    } else if (lowerPrompt.includes('list') || lastUserMessage.includes('リスト')) {
       const toolCall: LLMToolCall = {
         id: 'call_789',
-        name: 'list_files', // This tool must be provided by an MCP server
+        name: 'list_files',
         args: { path: '.' },
       };
       return { toolCalls: [toolCall] };
-    } else if (params.messages.some(m => m.role === 'tool' && m.toolCallId === 'call_123')) {
-      return { content: `The current time is 10:30 AM (mocked).` };
-    } else if (params.messages.some(m => m.role === 'tool' && m.toolCallId === 'call_456')) {
-      return { content: `Search results for "${lastUserMessage}" (mocked): Found 3 relevant articles.` };
-    } else if (params.messages.some(m => m.role === 'tool' && m.toolCallId === 'call_789')) {
-      return { content: `Files in current directory (mocked): main.ts, package.json, README.md.` };
     }
 
     return { content: `I'm a mock LLM. You asked: "${lastUserMessage}". I don't have a specific tool for that.` };
   }
 }
 
-// --- Mock MCP Server (for Stdio transport) ---
-// This would typically be a separate process/script.
-// For demonstration, we'll simulate its behavior.
-// In a real scenario, you'd run `node mock_stdio_server.js`
-// and `StdioClientTransport` would connect to it.
-
-// mock_stdio_server.ts (simplified for in-memory demo)
-// In a real setup, this would be a separate executable.
-// For this example, we'll just define the tools it *would* provide.
+// --- Example MCP Tool Definitions (real MCP uses name + inputSchema) ---
+// In a real setup, these tools are returned by `tools/list` from separate MCP servers.
 const mockStdioServerTools: MCPTool[] = [
   {
-    id: 'stdio_tool_1',
     name: 'get_current_time',
     description: 'Returns the current time.',
-    parameters: { type: 'object', properties: {} },
+    inputSchema: { type: 'object', properties: {} },
   },
   {
-    id: 'stdio_tool_2',
     name: 'list_files',
     description: 'Lists files in a given path.',
-    parameters: {
+    inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'The path to list files from.' }
+        path: { type: 'string', description: 'The path to list files from.' },
       },
-      required: ['path']
+      required: ['path'],
     },
   },
 ];
 
-// --- Mock SSE Server (for SSE transport) ---
-// Similar to Stdio, this would be a separate HTTP server.
-// We'll define its tools here.
 const mockSSEServerTools: MCPTool[] = [
   {
-    id: 'sse_tool_1',
     name: 'web_search',
     description: 'Performs a web search for a given query.',
-    parameters: {
+    inputSchema: {
       type: 'object',
       properties: {
-        query: { type: 'string', description: 'The search query.' }
+        query: { type: 'string', description: 'The search query.' },
       },
-      required: ['query']
+      required: ['query'],
     },
   },
   {
-    id: 'sse_tool_2',
     name: 'send_email',
     description: 'Sends an email to a recipient.',
-    parameters: {
+    inputSchema: {
       type: 'object',
       properties: {
         to: { type: 'string', format: 'email' },
         subject: { type: 'string' },
-        body: { type: 'string' }
+        body: { type: 'string' },
       },
-      required: ['to', 'subject', 'body']
-    }
-  });
+      required: ['to', 'subject', 'body'],
+    },
+  },
+];
 
-  await agent.run("ローカルディレクトリをチェックし、すべてのMarkdownファイルをリストしてください。");
+async function main(): Promise<void> {
+  console.log(
+    `Expected server tools: stdio=${mockStdioServerTools.length}, sse=${mockSSEServerTools.length}`,
+  );
+
+  const securityPolicy: SecurityPolicy = {
+    allowList: ['get_current_time', 'list_files', 'web_search'],
+    denyList: ['send_email'],
+    parameterConstraints: {
+      list_files: {
+        path: { type: 'string', maxLength: 256 },
+      },
+    },
+  };
+
+  const toolManager = new ToolManager(securityPolicy);
+
+  const stdioTransport = new StdioClientTransport('node', ['./mock_stdio_server.js']);
+  const sseTransport = new SSEClientTransport('http://localhost:3001/sse');
+
+  const stdioClient = new MCPClient(stdioTransport);
+  const sseClient = new MCPClient(sseTransport);
+
+  toolManager.registerClient('local-stdio', stdioClient);
+  toolManager.registerClient('remote-sse', sseClient);
+
+  try {
+    await toolManager.initializeClients();
+
+    const llm = new MockLLM('mock-llm');
+    const agent = new AutonomousAgent(toolManager, llm);
+
+    const answer = await agent.run('ローカルディレクトリをチェックし、すべてのMarkdownファイルをリストしてください。');
+    console.log('\nFinal Agent Answer:', answer);
+  } finally {
+    stdioClient.disconnect();
+    sseClient.disconnect();
+  }
 }
 
 main().catch(console.error);
