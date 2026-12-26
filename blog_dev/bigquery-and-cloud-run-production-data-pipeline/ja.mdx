@@ -1,7 +1,7 @@
 ---
 title: "BigQuery + Cloud Run（2026）: Storage Write APIによる本番サーバーレスデータ収集基盤"
 date: '2026-09-25'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 summary: "Pub/Sub・Cloud Run（FastAPI）・BigQuery Storage Write APIで作る本番サーバーレス収集基盤: Python向けProtobuf AppendRowsStream、パーティション設計、Terraform v2、2026年料金試算。"
 tags: ["gcp", "bigquery", "cloud-run", "serverless", "terraform", "fastapi", "data-pipeline", "python"]
 draft: false
@@ -10,9 +10,9 @@ category: Tech
 images: ['/static/images/bigquery-and-cloud-run-production-data-pipeline.webp']
 ---
 
-レガシーな `tabledata.insertAll` でWebhookからBigQueryへ直接ストリーミングする構成は、トラフィック急増時に破綻します。取り込み単価が高く、`insertId` 重複排除はベストエフォートに留まるためです。
+レガシーな `tabledata.insertAll` でHTTP WebhookからBigQueryへ直接ストリーミングする構成は、最初のトラフィックスパイクで破綻します。取り込みコストが急騰し、`insertId` による重複排除はベストエフォートに留まり、下流の書き込みが詰まるたびにCloud Runのコールドスタートでイベントを取りこぼすためです。
 
-本番GCPの定石は、**Pub/Sub**（バッファ＆DLQ）＋ **Cloud Run上のFastAPI**（OIDC認証付きプッシュ受信）＋ **BigQuery Storage Write API**（gRPC＋Protobuf）＋ **パーティション＆クラスタリング設計** の組み合わせです。
+本番Google Cloudの定石は、**Pub/Sub**（バッファリング＋デッドレターキュー）、**Cloud Run上のFastAPIレシーバー**、そして **BigQuery Storage Write API**（gRPC＋Protobuf）を組み合わせ、**パーティション分割＋クラスタリングされたテーブル**へ書き込む構成です。ここでは実運用アーキテクチャ、動作するPython Protobufコード（Java専用の `JsonStreamWriter` に関する誤解を解消）、Terraform v2マニフェスト、2026年のコスト試算を解説します。
 
 <AudioPlayer src="/static/audio/bigquery-and-cloud-run-production-data-pipeline-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -31,19 +31,35 @@ flowchart LR
     BQ --> Down["分析・dbt・Looker"]
 ```
 
-*(補足: Webhook署名検証や加工が不要なら、Cloud Runを置かずに **Pub/Sub BigQueryサブスクリプション** で直接書き込むのが最も低コストです。)*
+Cloud Runの前段に **Pub/Sub** を置くことで、取り込みスパイクとBigQueryの書き込みスループットを切り離せます。レシーバーのデプロイ中や一時的なgRPCエラーが発生しても、Pub/Subが指数バックオフで再試行し、`max_delivery_attempts` を超えた不正ペイロードをデッドレタートピックへ隔離します。
+
+*(補足: WebhookのHMAC署名検証やデータ加工が不要であれば、ネイティブの **Pub/Sub BigQueryサブスクリプション** を使うとCloud RunのコードなしでPub/SubからBigQueryへ直接書き込めます。署名検証、レコード補完、カスタムPydanticバリデーションが必要な場合にCloud Runを配置してください。)*
 
 <BigQueryCostCalculator />
 
-## 2. Storage Write APIの正しいストリーム種別とPython SDK実装
+## 2. BigQuery Storage Write API: 実在するストリーム種別とPython SDKの現実
 
-Storage Write APIに存在するのは **`_default`**・**`COMMITTED`**・**`BUFFERED`**・**`PENDING`** の4種のみです（`_append_` という命名規約は存在しません）。また `JsonStreamWriter` は **Java SDK専用** であり、Python（`google-cloud-bigquery-storage`）では **`proto2` のProtobuf** と **`writer.AppendRowsStream`** を使用します。`PENDING` ストリームの `finalize` / `batch_commit` は失敗バッチを確定させないよう必ず `try:` の成功経路内のみで実行してください。
+BigQuery Storage Write APIはレガシーな `tabledata.insertAll` を置き換え、取り込み単価を大幅に下げ（**月2 TBの無料枠**超過後 `$0.025 / GB`、旧ストリーミングは `$0.05 / GB`）、高スループットとスキーマ進化に対応します。
+
+**実在する4つのストリームモード**を押さえておきましょう（`_append_` という命名規約は存在しません）：
+
+| ストリームモード | 作成方法 | 配信保証 | 最適な用途 |
+| :--- | :--- | :--- | :--- |
+| **`_default` stream** | 全テーブルに標準で存在（`.../streams/_default`） | At-least-once | 高スループットなステートレスCloud Runレシーバー（ストリーム作成クォータ不要） |
+| **`COMMITTED`** | `create_write_stream(type=COMMITTED)` | 明示的 `offset` による *ストリーム内* Exactly-once | 即時可視性とオフセット重複排除が必要な長期稼働ステートフルライター |
+| **`BUFFERED`** | `create_write_stream(type=BUFFERED)` | 明示的 `flush_rows()` による Exactly-once | チェックポイント単位でコミットするストリーミング基盤（Dataflow/Beamなど） |
+| **`PENDING`** | `create_write_stream(type=PENDING)` | `finalize_write_stream()` + `batch_commit_write_streams()` によるアトミック確定 | GCSロードジョブを置き換えるマイクロバッチ／バッチ投入 |
+
+### Python版 `JsonStreamWriter` の誤解に注意
+
+`JsonStreamWriter` は **Java** のBigQuery Storage SDKにのみ存在し、Pythonの `google-cloud-bigquery-storage` パッケージには**存在しません**。Pythonでは **Protobuf（`proto2`）** で行をシリアライズし、`types.ProtoSchema` と `types.ProtoRows` を使って **`writer.AppendRowsStream`** で送信します：
 
 ```python
+# bq_writer.py (google-cloud-bigquery-storage Python公式API)
 from google.cloud import bigquery_storage_v1
 from google.cloud.bigquery_storage_v1 import types, writer
 from google.protobuf import descriptor_pb2
-import event_pb2
+import event_pb2  # event.proto (syntax = "proto2") からコンパイル
 
 class BigQueryDefaultStreamWriter:
     def __init__(self, project_id: str, dataset_id: str, table_id: str):
@@ -51,6 +67,7 @@ class BigQueryDefaultStreamWriter:
         table_path = self.client.table_path(project_id, dataset_id, table_id)
         self.stream_name = f"{table_path}/streams/_default"
 
+        # コンパイル済みproto2ディスクリプタからProtoSchemaを1度だけ構築
         proto_descriptor = descriptor_pb2.DescriptorProto()
         event_pb2.EventRecord.DESCRIPTOR.CopyToProto(proto_descriptor)
 
@@ -65,20 +82,217 @@ class BigQueryDefaultStreamWriter:
         proto_rows = types.ProtoRows()
         for rec in records:
             proto_rows.serialized_rows.append(rec.SerializeToString())
-        req = types.AppendRowsRequest(proto_rows=types.AppendRowsRequest.ProtoData(rows=proto_rows))
-        resp = self._stream.send(req).result(timeout=30)
-        if resp.row_errors:
-            raise RuntimeError(f"BigQuery row errors: {resp.row_errors}")
+
+        req = types.AppendRowsRequest()
+        req.proto_rows = types.AppendRowsRequest.ProtoData(rows=proto_rows)
+
+        future = self._stream.send(req)
+        response = future.result(timeout=30)
+        if response.row_errors:
+            raise RuntimeError(f"BigQuery row errors: {response.row_errors}")
 
     def close(self) -> None:
         self._stream.close()
 ```
 
-## 3. パーティション・Terraform v2・2026年コスト目安
+`_default` の代わりにアトミックなマイクロバッチ用途で **`PENDING`** ストリームを使う場合、`finalize_write_stream()` と `batch_commit_write_streams()` は**必ず `try:` の正常経路内でのみ呼び出し、`finally:` には絶対に書かないでください**。例外時に不完全なバッチがコミットされてしまいます。
 
-- テーブルには `PARTITION BY DATE(event_timestamp)`・`CLUSTER BY tenant_id, event_type`・`require_partition_filter = TRUE` を必ず設定します。
-- Cloud Runは `google_cloud_run_v2_service` で構築し、Pub/Subプッシュの `oidc_token` を使って起動権限を専用サービスアカウントへ限定します（`allUsers` は不可）。
-- **2026年料金目安（USマルチリージョン）:** Storage Write APIは **月2 TBまで無料**（超過分 `$0.025 / GB`）、アクティブ論理ストレージ `$0.02 / GiB-月`、オンデマンドクエリ `$6.25 / TiB`（月1 TiB無料）。月500 GBの取り込みならStorage Write API課金は **$0** です。
+## 3. パーティション分割・クラスタリング・必須フィルタ
+
+パーティション未設定のBigQueryテーブルでは、何気ない `SELECT *` が1回で$500のフルスキャンに化けます。イベント日付（`DAY`）でパーティション分割し、主要なフィルタ／結合キー（最大4列をフィルタ頻度順に指定）でクラスタリングした上で、`require_partition_filter = TRUE` を強制します：
+
+```sql
+CREATE TABLE `my-project.analytics.events` (
+  event_id STRING NOT NULL,
+  event_timestamp TIMESTAMP NOT NULL,
+  tenant_id STRING NOT NULL,
+  event_type STRING NOT NULL,
+  user_id INT64,
+  payload JSON
+)
+PARTITION BY DATE(event_timestamp)
+CLUSTER BY tenant_id, event_type
+OPTIONS (
+  partition_expiration_days = 365,
+  require_partition_filter = TRUE
+);
+```
+
+## 4. Cloud Run上のFastAPIレシーバー実装
+
+gRPCの `BigQueryDefaultStreamWriter` はFastAPIの `lifespan` フックで1度だけ初期化し、受信ペイロードをPydantic v2で検証します。同期的なgRPCの `.result()` 呼び出しは `asyncio.to_thread()` に逃がしてイベントループの詰まりを防ぎ、恒久的な不正ペイロードにはHTTP `400`、一時的なBigQueryエラーには `500` を返すことでPub/Subのリトライ判断を明確にします：
+
+```python
+# main.py
+import asyncio
+import base64
+import json
+import os
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ValidationError
+import event_pb2
+from bq_writer import BigQueryDefaultStreamWriter
+
+bq_writer: BigQueryDefaultStreamWriter | None = None
+
+class PubSubMessage(BaseModel):
+    data: str
+    messageId: str
+
+class PubSubEnvelope(BaseModel):
+    message: PubSubMessage
+
+class EventPayload(BaseModel):
+    event_id: str
+    event_timestamp_us: int
+    tenant_id: str
+    event_type: str
+    payload_json: str
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global bq_writer
+    bq_writer = BigQueryDefaultStreamWriter(
+        os.environ["GCP_PROJECT_ID"],
+        os.environ["BQ_DATASET"],
+        os.environ["BQ_TABLE"],
+    )
+    try:
+        yield
+    finally:
+        if bq_writer is not None:
+            bq_writer.close()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.post("/pubsub/ingest", status_code=204)
+async def ingest_pubsub(envelope: PubSubEnvelope):
+    try:
+        raw = base64.b64decode(envelope.message.data).decode("utf-8")
+        event = EventPayload.model_validate(json.loads(raw))
+    except (ValueError, ValidationError) as exc:
+        # 不正ペイロードはログ出力して破棄（またはDLQへ転送）
+        raise HTTPException(status_code=400, detail=f"Invalid payload: {exc}")
+
+    record = event_pb2.EventRecord(
+        event_id=event.event_id,
+        event_timestamp=event.event_timestamp_us,
+        tenant_id=event.tenant_id,
+        event_type=event.event_type,
+        payload=event.payload_json,
+    )
+    assert bq_writer is not None
+    await asyncio.to_thread(bq_writer.append_batch, [record])
+```
+
+Cloud Runは **コンテナあたりUvicornワーカー1本**、`max_instance_request_concurrency = 40-80` で運用し、レイテンシに厳しい取り込みエンドポイントでは `min_instance_count = 1` を設定してバースト時のコールドスタートを防ぎます。
+
+## 5. Terraform構成（`google_cloud_run_v2_service` + BigQuery + Pub/Sub DLQ）
+
+```hcl
+resource "google_bigquery_table" "events" {
+  dataset_id          = google_bigquery_dataset.analytics.dataset_id
+  table_id            = "events"
+  deletion_protection = true
+
+  time_partitioning {
+    type          = "DAY"
+    field         = "event_timestamp"
+    expiration_ms = 365 * 24 * 60 * 60 * 1000
+  }
+
+  require_partition_filter = true
+  clustering               = ["tenant_id", "event_type"]
+}
+
+resource "google_cloud_run_v2_service" "ingest" {
+  name     = "bq-event-ingest"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL" # Pub/Sub直接プッシュに必須。IAMはroles/run.invoker + oidc_tokenで制限
+
+  template {
+    service_account                  = google_service_account.ingest.email
+    max_instance_request_concurrency = 60
+
+    scaling {
+      min_instance_count = 1
+      max_instance_count = 50
+    }
+
+    containers {
+      image = var.container_image
+      env {
+        name  = "GCP_PROJECT_ID"
+        value = var.project_id
+      }
+      env {
+        name  = "BQ_DATASET"
+        value = google_bigquery_dataset.analytics.dataset_id
+      }
+      env {
+        name  = "BQ_TABLE"
+        value = google_bigquery_table.events.table_id
+      }
+      resources {
+        limits = { cpu = "1", memory = "512Mi" }
+      }
+    }
+  }
+}
+
+resource "google_cloud_run_v2_service_iam_member" "pubsub_invoker" {
+  project  = google_cloud_run_v2_service.ingest.project
+  location = google_cloud_run_v2_service.ingest.location
+  name     = google_cloud_run_v2_service.ingest.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.pubsub_invoker.email}"
+}
+
+resource "google_pubsub_subscription" "events_push" {
+  name  = "events-to-cloud-run"
+  topic = google_pubsub_topic.events.name
+
+  push_config {
+    push_endpoint = "${google_cloud_run_v2_service.ingest.uri}/pubsub/ingest"
+    oidc_token {
+      service_account_email = google_service_account.pubsub_invoker.email
+    }
+  }
+
+  dead_letter_policy {
+    dead_letter_topic     = google_pubsub_topic.events_dlq.id
+    max_delivery_attempts = 5
+  }
+
+  retry_policy {
+    minimum_backoff = "10s"
+    maximum_backoff = "600s"
+  }
+}
+```
+
+`ingress = "INGRESS_TRAFFIC_ALL"` と `oidc_token`・`google_cloud_run_v2_service_iam_member` の組み合わせに注目してください。Pub/Subからの直接プッシュは `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER` ではブロックされます（VPC内部トラフィックのみに制限したい場合は、VPC内で稼働するPub/Sub Pullサブスクリプションに切り替えてください）。取り込みレシーバーに対して `allUsers` へ `roles/run.invoker` を付与してはならず、起動権限はPub/Sub起動用サービスアカウントのみに厳格に限定します。
+
+## 6. 2026年 現実的なGCPコスト試算（USマルチリージョン）
+
+GCP標準定価の基準値（利用リージョンの最新単価は必ず確認してください）：
+- **BigQuery Storage Write API:** 最初の **2 TB / 月が無料**、超過分は **$0.025 / GB**。
+- **BigQueryストレージ:** アクティブ論理ストレージ **$0.02 / GiB-月**（90日間未更新の長期ストレージは **$0.01 / GiB-月**。圧縮率の高いJSONイベントログでは物理ストレージ課金に切り替えると30-60%削減できるケースが多いです）。
+- **BigQueryオンデマンドクエリ:** スキャン量 **$6.25 / TiB**（月1 TiBまで無料）。
+- **Pub/Sub:** 取り込み・配信 **$40 / TiB**（月10 GiBまで無料）。
+- **Cloud Run:** 無料枠＋100ms単位のvCPU/GiB秒課金。
+
+**月500 GB** のイベントペイロード（約1 KB/イベント、月5億イベント）では、Storage Write APIの取り込み料金は **$0**（2 TB無料枠内）、アクティブ論理ストレージは約$10/月、Pub/Sub＋Cloud Runを含めてもバッチサイズとクエリ量次第で月$60-120未満に収まります。
+
+## 7. 深夜3時にアラートが鳴る典型的な障害パターン
+
+| 障害モード | 症状 | 予防策・対処法 |
+| :--- | :--- | :--- |
+| **スキーマ不一致** | `AppendRowsStream` から `row_errors` / `INVALID_ARGUMENT` | 新規プロデューサーを展開する前にBigQuery側へ `NULLABLE` 列を先行追加し、不正行はDLQへ送る |
+| **`_default` ストリームでの重複行** | タイムアウト後の再試行で同一イベントが二重登録される | 決定的な `event_id` を付与し、下流のdbt／ビューで重複排除する（`QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_timestamp DESC) = 1`） |
+| **gRPCストリーム切断** | アイドル後に `Unavailable` / `Stream closed` が発生 | 回復不能なgRPCエラー時に `AppendRowsStream` を再生成し、HTTP 500を返してPub/Subに安全に再試行させる |
+| **暴走アナリストクエリ** | 突発的な$500のBigQueryクエリ課金 | `require_partition_filter = TRUE` を強制し、ユーザー／プロジェクト単位で `maximum_bytes_billed` 上限を設定する |
 
 ## よくある質問
 
@@ -88,9 +302,14 @@ class BigQueryDefaultStreamWriter:
     いいえ。`JsonStreamWriter` はJava SDK向けです。Pythonでは `proto2` Protobuf（`ProtoSchema` + `ProtoRows`）を `writer.AppendRowsStream` で送信します。
   </Answer>
 
+  <Question>Cloud RunではなくPub/Sub BigQueryサブスクリプションを使うべき場面は？</Question>
+  <Answer>
+    メッセージがすでにテーブルスキーマと一致しており、カスタム認証・エンリッチメント・変換が不要な場合は直接Pub/Sub BigQueryサブスクリプションを使ってください。Cloud Runの計算コストと保守負荷を完全に削減できます。
+  </Answer>
+
   <Question>`_default` ストリームで重複レコードをどう処理すべきですか？</Question>
   <Answer>
-    `_default` はat-least-once前提で運用し、一意な `event_id` を含めた上で下流のSQL/dbt層にて `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_timestamp DESC) = 1` で重複排除します。
+    `_default` はat-least-once前提で運用し、一意な `event_id` と `ingested_at` タイムスタンプを全行に記録した上で、下流のSQL/dbt層（またはマテリアライズドビュー）にて `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_timestamp DESC) = 1` で重複排除します。
   </Answer>
 </FAQ>
 

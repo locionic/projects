@@ -2,15 +2,17 @@
 title: "Polars vs Pandas（2026）: Arrowメモリ・Lazyクエリ最適化・ストリーミング処理"
 images: ['/static/images/polars-vs-pandas-python-performance.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["python", "data-science", "performance", "benchmarks"]
 draft: false
-summary: "2026年版のPolars対Pandas比較: Apache Arrow対Copy-on-Write、LazyFrameのプッシュダウン最適化、Polars 1.xのストリーミングエンジン、Pandasを残すべき場面。"
+summary: "2026年版のPolars対Pandas実践比較: Apache Arrowメモリ配置対Pandas Copy-on-Write、LazyFrameのプッシュダウン最適化、Polars 1.xストリーミングエンジン、Pandasを残すべき場面。"
 authors: ['default']
 category: Tech
 ---
 
-Pandas 2.x/3.0はCopy-on-WriteやArrow文字列対応で大きく改善しましたが、数GB以上のETLでは依然として **Polars** が圧倒的です。**GILに縛られないRustのマルチコア実行**と、ディスク読み込み前にクエリ全体を書き換える **Lazyオプティマイザ** を標準で備えているためです。
+Pandas 2.x および 3.0 は長年の課題のいくつかを解消しました（Copy-on-Write のデフォルト化や Arrow バックエンド文字列型）。それでも数ギガバイト級の ETL パイプラインで **Polars** が決定的に優位なのは、Pandas へ後付けしにくい2つの構造的理由があるためです。**GIL に縛られないネイティブ Rust のマルチコア実行** と、ディスクへ触れる前にパイプライン全体を書き換える **Lazy クエリオプティマイザ** です。
+
+どちらを選ぶかはもはや思想論ではありません。データエンジニアリング、数GB超の Parquet/CSV ETL、結合処理、メモリ制限のあるコンテナ上のパイプラインには **Polars** を使い、`statsmodels` や Pandas DataFrame 前提の従来型 ML ライブラリと密結合した小規模な対話的分析（`< 100 MB`）では **Pandas** を維持するのが現実的です。
 
 <AudioPlayer src="/static/audio/polars-vs-pandas-python-performance-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -22,24 +24,83 @@ Pandas 2.x/3.0はCopy-on-WriteやArrow文字列対応で大きく改善しまし
 
 ---
 
-## 1. メモリ構造とマルチコア実行の違い
+## 1. メモリ構造: Arrow カラムナ + Rust マルチスレッド
 
 ![Arrow Memory Architecture](/static/images/polars-vs-pandas-python-performance-architecture.jpg)
 
 | 観点 | Pandas (2.x / 3.0) | Polars (1.x) |
 | :--- | :--- | :--- |
-| **実行エンジン** | シングルスレッド Python/NumPy/Cython | マルチスレッド Rust + SIMD |
-| **メモリ形式** | NumPy配列（PyArrowは任意） | 全面Apache Arrowカラムナ配列 |
-| **評価方式** | 逐次Eager実行 | Eager＋**Lazy（`LazyFrame`）** 最適化 |
-| **RAM超え処理** | 手動 `chunksize` ループ | `collect(engine="streaming")` / `sink_parquet()` |
+| **実行エンジン** | シングルスレッド Python/NumPy/Cython | 全CPUコア活用のマルチスレッド Rust + SIMD |
+| **メモリ形式** | NumPy 配列（任意で PyArrow / 3.0 の Arrow 文字列） | 全面ネイティブ Apache Arrow カラムナ配列 |
+| **評価モデル** | 1行ずつの逐次 Eager 実行 | Eager（`DataFrame`）+ **Lazy（`LazyFrame`）** クエリプランナー |
+| **RAM超えストリーミング** | 手動の `chunksize` ループ | ネイティブの `engine="streaming"` と `sink_parquet()` |
+| **エコシステム連携** | ノートブックや従来MLで広く普及 | Arrow 経由のゼロコピー連携（`df.to_pandas()`, `df.to_arrow()`） |
 
-## 2. Lazy最適化（`scan_parquet`）とPolars 1.xストリーミング
+逐次実行の Pandas スクリプトと Polars の式パイプラインを比較してみましょう。
+
+```python
+# Pandas: 1つの CPU コアで段階的に Eager 評価
+import pandas as pd
+
+def process_pandas(filepath: str) -> pd.DataFrame:
+    df = pd.read_csv(filepath)
+    filtered = df.loc[df["transaction_amount"] > 100.0].copy()
+    filtered["tax_amount"] = filtered["transaction_amount"] * 0.08
+    return (
+        filtered.groupby("category_id", as_index=False)[["transaction_amount", "tax_amount"]]
+        .sum()
+    )
+```
+
+```python
+# Polars: Arrow カラムナ配置 + Rust による並列式評価
+import polars as pl
+
+def process_polars(filepath: str) -> pl.DataFrame:
+    return (
+        pl.scan_csv(filepath)
+        .filter(pl.col("transaction_amount") > 100.0)
+        .with_columns((pl.col("transaction_amount") * 0.08).alias("tax_amount"))
+        .group_by("category_id")
+        .agg(
+            pl.col("transaction_amount").sum(),
+            pl.col("tax_amount").sum(),
+        )
+        .collect()
+    )
+```
+
+## 2. Lazy クエリ最適化（`scan_parquet` + `.explain()`）
 
 ![Lazy Query Optimization](/static/images/polars-vs-pandas-python-performance-lazy-execution.jpg)
 
+Polars 最大の高速化は `pd.read_parquet` を `pl.read_parquet` に置き換えるだけでは得られません。**`pl.scan_parquet()`** に切り替えることで、Polars は論理計画を構築し、1バイトも読み込む前にデータベース級の最適化を実行します。
+
+- **射影プッシュダウン（Projection pushdown）:** 120列ある Parquet ファイルから、クエリが参照する3列だけを読み込みます。
+- **述語プッシュダウン（Predicate pushdown）:** `.filter(...)` を Parquet の行グループ統計情報へ押し下げ、不要なブロック全体をディスクから読み飛ばします。
+- **共通部分式の除去と結合順の最適化:** 重複する列式を再利用し、ハッシュ結合では小さいビルドテーブルを最適な側へ配置します。
+
+大規模バッチ処理を実行する前は、必ず `.explain()` を確認してプッシュダウンが実際に効いているか検証してください。
+
+```python
+import polars as pl
+
+lazy_plan = (
+    pl.scan_parquet("s3://analytics-bucket/events/*.parquet")
+    .filter((pl.col("region") == "US-EAST") & pl.col("is_active"))
+    .group_by("region")
+    .agg(pl.col("revenue").sum().alias("total_revenue"))
+)
+
+print(lazy_plan.explain())  # PARQUET SCAN 内に PROJECT と SELECTION が出ることを確認
+result = lazy_plan.collect()
+```
+
+## 3. Polars 1.x の RAM 超えストリーミング（`engine="streaming"` & `sink_parquet`）
+
 ![Streaming Batch Engine](/static/images/polars-vs-pandas-python-performance-streaming.jpg)
 
-`pl.scan_parquet()` を使うと列射影プッシュダウンと述語プッシュダウンが効き、不要な列や行グループをディスクから読み飛ばします。Polars 1.xでは旧 `streaming=True` の代わりに `collect(engine="streaming")` や `sink_parquet()` を使います。
+入力の Parquet データセットが 50 GB あり、コンテナの RAM が 4 GB しかない場合、Eager 読み込みは即座に OOM kill されます。最新の Polars 1.x では、旧 `streaming=True` フラグの代わりに **`collect(engine="streaming")`** を使うか、**`sink_parquet()`** でディスクへ直接ストリーミング出力します。
 
 ```python
 import polars as pl
@@ -48,7 +109,9 @@ def aggregate_out_of_core(input_glob: str, output_path: str) -> None:
     (
         pl.scan_parquet(input_glob)
         .filter(pl.col("transaction_status") == "COMPLETED")
-        .with_columns((pl.col("amount") * pl.col("exchange_rate")).alias("converted_amount"))
+        .with_columns(
+            (pl.col("amount") * pl.col("exchange_rate")).alias("converted_amount")
+        )
         .group_by(["account_id", "currency"], maintain_order=False)
         .agg(
             pl.col("converted_amount").sum().alias("total_account_spend"),
@@ -58,21 +121,32 @@ def aggregate_out_of_core(input_glob: str, output_path: str) -> None:
     )
 ```
 
-行単位のPythonコールバック `.map_elements()` はRustの高速性を失うため、`pl.when().then().otherwise()` や `.str.*` などのネイティブ式に置き換えてください。
+`maintain_order=False` は `.sink_parquet(...)` ではなく `.group_by(...)` に指定する点に注意してください。出力順序の追跡を省くことで、ストリーミングバッチをまたぐ巨大なソート状態のバッファリングを避けられます。
+
+## 4. 一般的な合成ベンチマークではなく自前データで計測する
 
 ![Polars vs Pandas Benchmarks](/static/images/polars-vs-pandas-python-performance-benchmarks.jpg)
+
+高速化の度合いはワークロードによって大きく変わります。
+- **重い文字列フィルタ + `group_by` + Parquet スキャン（1,000万行以上）:** Polars は標準の Pandas に比べて **5倍〜20倍高速** で、ピーク RAM 使用量も **3分の1〜6分の1** に抑えられるケースが一般的です。
+- **極小の DataFrame（5万行未満）や Python UDF ループ（`.map_elements()`）:** 行ごとに Python ラムダを呼び出すと Polars の Rust 優位が失われます。処理が Rust 内に留まるよう、`pl.when().then().otherwise()` などの組み込み式へ書き換えてください。
 
 ## よくある質問
 
 <FAQ>
-  <Question>すべてのPandasノートブックをPolarsへ移行すべきですか？</Question>
+  <Question>すべての Pandas ノートブックを Polars へ移行すべきですか？</Question>
   <Answer>
-    いいえ。数十MB程度の探索分析でscikit-learn等と連携する用途ならPandasのままが手軽です。Parquetスキャン時間やコンテナOOMが課題になるETLからPolarsへ切り替えるのが現実的です。
+    いいえ。20 MB の CSV を2秒で処理し、scikit-learn や matplotlib へスムーズに渡せているなら Pandas のままで十分です。RAM 上限、Parquet スキャン時間、マルチコア ETL コストが実際にボトルネックになった箇所から Polars へ移行してください。
   </Answer>
 
-  <Question>Polarsで前処理してPandas系のMLライブラリへ渡せますか？</Question>
+  <Question>`.map_elements()` を使ったら Polars が期待より遅くなったのはなぜですか？</Question>
   <Answer>
-    はい。重い結合・集計だけPolarsで行い、最終結果だけを `df.to_pandas()` や `df.to_numpy()` で渡す構成が定番です。
+    `.map_elements()` は1行ごとに Python インタプリタへ戻って GIL を取得するためです。ネイティブの Polars 式（`pl.col`、`pl.when`、`.str.*`、`.dt.*`）に置き換えれば、Rust 上でベクトル化実行されます。
+  </Answer>
+
+  <Question>Polars による ETL と Pandas ベースの ML ライブラリを組み合わせられますか？</Question>
+  <Answer>
+    はい。重いフィルタリング・結合・特徴量集計を Polars で実行し、コンパクトになった結果だけを Apache Arrow 経由のゼロコピー（`df.to_pandas(use_pyarrow_extension_array=True)` または `df.to_numpy()`）で scikit-learn や LightGBM に渡せます。
   </Answer>
 </FAQ>
 
@@ -81,26 +155,26 @@ def aggregate_out_of_core(input_glob: str, output_path: str) -> None:
 <Quiz questions={
   [
     {
-      "question": "`pl.scan_parquet('events.parquet').filter(...).select(['id', 'revenue']).collect()` が `pl.read_parquet(...)` より大幅に省メモリな理由は？",
+      "question": "`pl.scan_parquet('events.parquet').filter(...).select(['id', 'revenue']).collect()` が `pl.read_parquet('events.parquet').filter(...).select(['id', 'revenue'])` より大幅に省メモリな理由は？",
       "options": [
-        "`pl.read_parquet` は1スレッド実行だから。",
-        "`LazyFrame` により射影・述語プッシュダウンがParquet読み込み層へ適用され、不要列や不要ブロックを読まずに済むため。",
-        "ランダムに50%の行を捨てるため。",
-        "全列をPython文字列へ変換するため。"
+        "`pl.read_parquet` は単一CPUスレッドで実行されるため。",
+        "`pl.scan_parquet` は `LazyFrame` を生成し、列射影と行グループフィルタを Parquet リーダー層へプッシュダウンして不要な列やブロックをディスクから読み飛ばすため。",
+        "`pl.scan_parquet` がランダムに50%の行を捨てるため。",
+        "`pl.read_parquet` が全列を Python 文字列へ変換するため。"
       ],
       "correctAnswer": 1,
-      "explanation": "Lazyスキャンは必要最小限の列と行グループだけをディスクから読み込みます。"
+      "explanation": "Lazy スキャンはメモリ確保の前に射影プッシュダウンと述語プッシュダウンを適用します。"
     },
     {
-      "question": "Polars 1.xでRAMを超える `LazyFrame` をストリーミング実行する正しいAPIは？",
+      "question": "Polars 1.x で RAM を超える `LazyFrame` クエリをストリーミング実行する正しい方法は？",
       "options": [
-        "`lf.collect(engine=\"streaming\")` または `lf.sink_parquet(...)`。",
+        "`lf.collect(engine=\"streaming\")`（またはディスクへ直接書き出す `lf.sink_parquet(...)`）。",
         "`lf.to_pandas(chunksize=1000)`。",
         "`pl.enable_streaming_global()`。",
         "`lf.collect(parallel=False)`。"
       ],
       "correctAnswer": 0,
-      "explanation": "Polars 1.xでは `engine=\"streaming\"` や `sink_parquet()` を使います。"
+      "explanation": "Polars 1.x では `streaming=True` が `collect(engine=\"streaming\")` と `sink_parquet()` などの直接ストリーミングシンクに置き換わりました。"
     }
   ]
 } />

@@ -1,7 +1,7 @@
 ---
 title: "BigQuery + Cloud Run (2026): Xây dựng Pipeline Nhập dữ liệu Serverless chuẩn Production"
 date: '2026-09-25'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 summary: "Xây dựng pipeline nhập dữ liệu serverless trên GCP với Pub/Sub, FastAPI trên Cloud Run và BigQuery Storage Write API (Protobuf AppendRowsStream, phân vùng, Terraform v2 và chi phí 2026)."
 tags: ["gcp", "bigquery", "cloud-run", "serverless", "terraform", "fastapi", "data-pipeline", "python"]
 draft: false
@@ -10,9 +10,9 @@ category: Tech
 images: ['/static/images/bigquery-and-cloud-run-production-data-pipeline.webp']
 ---
 
-Đẩy sự kiện trực tiếp từ webhook vào BigQuery bằng API cũ `tabledata.insertAll` sẽ sớm gặp rắc rối khi lưu lượng tăng đột biến: chi phí cao gấp đôi, khử trùng lặp `insertId` chỉ ở mức best-effort, và sự kiện dễ rơi mất khi container gặp lỗi mạng.
+Đẩy sự kiện trực tiếp từ HTTP webhook vào BigQuery bằng API cũ `tabledata.insertAll` chỉ chạy ổn cho đến đợt tăng tải đầu tiên: hóa đơn tăng vọt, cơ chế khử trùng lặp `insertId` chỉ ở mức best-effort, và cold start của Cloud Run làm rơi sự kiện mỗi khi luồng ghi phía sau bị nghẽn.
 
-Kiến trúc production chuẩn trên Google Cloud kết hợp **Pub/Sub** (đệm tải + dead-letter queue), **FastAPI trên Cloud Run** (xác thực OIDC từ Pub/Sub) và **BigQuery Storage Write API** (gRPC + Protobuf) ghi vào bảng **đã phân vùng và phân cụm**.
+Kiến trúc production chuẩn trên Google Cloud kết hợp **Pub/Sub** (đệm tải + dead-letter queue), một **service FastAPI trên Cloud Run**, và **BigQuery Storage Write API** (gRPC + Protobuf) ghi vào bảng **đã phân vùng và phân cụm**. Dưới đây là kiến trúc chi tiết, mã Python Protobuf chạy được (đính chính hiểu nhầm phổ biến về `JsonStreamWriter` chỉ có ở Java), cấu hình Terraform v2 và bảng tính chi phí năm 2026.
 
 <AudioPlayer src="/static/audio/bigquery-and-cloud-run-production-data-pipeline-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
@@ -31,25 +31,35 @@ flowchart LR
     BQ --> Down["Analytics, dbt, Looker"]
 ```
 
-*(Mẹo: nếu thông điệp đã khớp sẵn schema và không cần xác thực chữ ký webhook hay làm giàu dữ liệu, hãy dùng **Pub/Sub BigQuery Subscription** ghi thẳng vào BigQuery để bỏ hẳn tầng Cloud Run.)*
+Đặt **Pub/Sub** trước Cloud Run giúp tách biệt đỉnh tải đầu vào khỏi thông lượng ghi của BigQuery: nếu service đang triển khai bản mới hoặc gặp lỗi gRPC tạm thời, Pub/Sub tự động thử lại theo cơ chế exponential backoff và đẩy các bản tin lỗi vào dead-letter topic sau `max_delivery_attempts`.
+
+*(Mẹo: nếu sự kiện không cần làm giàu dữ liệu hay xác thực chữ ký webhook, một **Pub/Sub BigQuery Subscription** gốc có thể ghi thẳng từ Pub/Sub vào BigQuery mà không cần viết code Cloud Run. Hãy giữ Cloud Run khi bạn cần xác minh chữ ký HMAC, làm giàu bản ghi hoặc kiểm tra schema bằng Pydantic.)*
 
 <BigQueryCostCalculator />
 
 ## 2. BigQuery Storage Write API: Các loại Stream thật & Thực tế Python SDK
 
-BigQuery Storage Write API có **4 chế độ stream thật** (không tồn tại quy ước đặt tên `_append_`):
-- **`_default` stream:** Có sẵn trên mọi bảng (`.../streams/_default`), ngữ nghĩa at-least-once, lý tưởng cho Cloud Run stateless tải cao.
-- **`COMMITTED`:** Tạo qua `create_write_stream`, hỗ trợ exactly-once theo `offset` và thấy dữ liệu ngay.
-- **`BUFFERED`:** Tạo qua `create_write_stream`, chỉ hiển thị sau khi gọi `flush_rows()`.
-- **`PENDING`:** Ghi nguyên tử toàn bộ lô bằng `finalize_write_stream()` + `batch_commit_write_streams()` (**chỉ gọi commit khi `try` thành công, tuyệt đối không đặt trong `finally:`**).
+BigQuery Storage Write API thay thế `tabledata.insertAll` cũ với chi phí nhập liệu thấp hơn (`$0.025 / GB` sau **hạn mức miễn phí 2 TB/tháng**, so với `$0.05 / GB` của streaming cũ), thông lượng cao hơn và hỗ trợ tiến hóa schema.
 
-Lưu ý quan trọng: lớp `JsonStreamWriter` chỉ có ở **Java SDK**, không có trong thư viện Python `google-cloud-bigquery-storage`. Trên Python, hãy tuần tự hóa bản ghi bằng **Protobuf (`proto2`)** và gửi qua **`writer.AppendRowsStream`**:
+Hãy nắm rõ **4 chế độ stream thật** (không tồn tại quy ước đặt tên `_append_`):
+
+| Chế độ Stream | Cách tạo | Đảm bảo gửi nhận | Phù hợp nhất cho |
+| :--- | :--- | :--- | :--- |
+| **`_default` stream** | Có sẵn trên mọi bảng (`.../streams/_default`) | At-least-once | Service Cloud Run stateless tải cao (không tốn quota tạo stream) |
+| **`COMMITTED`** | `create_write_stream(type=COMMITTED)` | Exactly-once *trong một stream* qua `offset` tường minh | Writer có trạng thái chạy dài cần thấy dữ liệu ngay + khử trùng theo offset |
+| **`BUFFERED`** | `create_write_stream(type=BUFFERED)` | Exactly-once với `flush_rows()` tường minh | Pipeline streaming commit theo checkpoint (vd: Dataflow/Beam) |
+| **`PENDING`** | `create_write_stream(type=PENDING)` | Nguyên tử toàn bộ qua `finalize_write_stream()` + `batch_commit_write_streams()` | Micro-batch / batch load thay thế GCS load job |
+
+### Cảnh giác với hiểu nhầm `JsonStreamWriter` trên Python
+
+`JsonStreamWriter` chỉ tồn tại trong **Java** BigQuery Storage SDK, **không** có trong gói Python `google-cloud-bigquery-storage`. Trên Python, bạn cần tuần tự hóa bản ghi bằng **Protobuf (`proto2`)** và gửi qua **`writer.AppendRowsStream`** với `types.ProtoSchema` + `types.ProtoRows`:
 
 ```python
+# bq_writer.py (API thực tế của google-cloud-bigquery-storage trên Python)
 from google.cloud import bigquery_storage_v1
 from google.cloud.bigquery_storage_v1 import types, writer
 from google.protobuf import descriptor_pb2
-import event_pb2
+import event_pb2  # Biên dịch từ event.proto (syntax = "proto2")
 
 class BigQueryDefaultStreamWriter:
     def __init__(self, project_id: str, dataset_id: str, table_id: str):
@@ -57,6 +67,7 @@ class BigQueryDefaultStreamWriter:
         table_path = self.client.table_path(project_id, dataset_id, table_id)
         self.stream_name = f"{table_path}/streams/_default"
 
+        # Tạo ProtoSchema một lần từ descriptor proto2 đã biên dịch
         proto_descriptor = descriptor_pb2.DescriptorProto()
         event_pb2.EventRecord.DESCRIPTOR.CopyToProto(proto_descriptor)
 
@@ -71,20 +82,217 @@ class BigQueryDefaultStreamWriter:
         proto_rows = types.ProtoRows()
         for rec in records:
             proto_rows.serialized_rows.append(rec.SerializeToString())
-        req = types.AppendRowsRequest(proto_rows=types.AppendRowsRequest.ProtoData(rows=proto_rows))
-        resp = self._stream.send(req).result(timeout=30)
-        if resp.row_errors:
-            raise RuntimeError(f"BigQuery row errors: {resp.row_errors}")
+
+        req = types.AppendRowsRequest()
+        req.proto_rows = types.AppendRowsRequest.ProtoData(rows=proto_rows)
+
+        future = self._stream.send(req)
+        response = future.result(timeout=30)
+        if response.row_errors:
+            raise RuntimeError(f"BigQuery row errors: {response.row_errors}")
 
     def close(self) -> None:
         self._stream.close()
 ```
 
-## 3. Phân vùng, Phân cụm, Terraform v2 & Chi phí GCP 2026
+Nếu bạn dùng luồng **`PENDING`** cho micro-batch nguyên tử thay vì `_default`, hãy chỉ gọi `finalize_write_stream()` và `batch_commit_write_streams()` **bên trong nhánh thành công của `try:`**, tuyệt đối không đặt trong `finally:`; nếu không, một lô ghi dở dang hoặc bị lỗi vẫn sẽ bị commit khi phát sinh ngoại lệ.
 
-- Luôn đặt `PARTITION BY DATE(event_timestamp)`, `CLUSTER BY tenant_id, event_type` và `require_partition_filter = TRUE` để chặn các câu lệnh `SELECT *` quét toàn bảng.
-- Khởi tạo `BigQueryDefaultStreamWriter` trong `lifespan` của FastAPI, gọi `await asyncio.to_thread(bq_writer.append_batch, ...)` để không chặn event loop, và dùng `google_cloud_run_v2_service` kết hợp `oidc_token` trên Pub/Sub push subscription (không mở `allUsers`).
-- **Chi phí tham khảo (US multi-region):** Storage Write API **miễn phí 2 TB/tháng đầu**, sau đó **$0.025 / GB**; lưu trữ active logical **$0.02 / GiB-tháng**; truy vấn on-demand **$6.25 / TiB** (miễn phí 1 TiB/tháng đầu). Với 500 GB sự kiện/tháng, phí nạp qua Storage Write API là **$0**.
+## 3. Phân vùng, Phân cụm & Bộ lọc Bắt buộc
+
+Bảng BigQuery không phân vùng có thể biến một câu lệnh `SELECT *` vô hại thành hóa đơn quét toàn bảng lên đến $500. Hãy phân vùng theo ngày sự kiện (`DAY`), phân cụm theo các khóa lọc/join chính (tối đa 4 cột theo thứ tự ưu tiên lọc), và bật `require_partition_filter = TRUE`:
+
+```sql
+CREATE TABLE `my-project.analytics.events` (
+  event_id STRING NOT NULL,
+  event_timestamp TIMESTAMP NOT NULL,
+  tenant_id STRING NOT NULL,
+  event_type STRING NOT NULL,
+  user_id INT64,
+  payload JSON
+)
+PARTITION BY DATE(event_timestamp)
+CLUSTER BY tenant_id, event_type
+OPTIONS (
+  partition_expiration_days = 365,
+  require_partition_filter = TRUE
+);
+```
+
+## 4. Service FastAPI Receiver trên Cloud Run
+
+Khởi tạo gRPC `BigQueryDefaultStreamWriter` một lần duy nhất trong hook `lifespan` của FastAPI, xác thực payload đầu vào bằng Pydantic v2, đẩy lệnh gọi đồng bộ `.result()` của gRPC sang thread pool qua `asyncio.to_thread()` (giúp event loop luôn phản hồi mượt), và trả về HTTP `400` cho payload sai định dạng vĩnh viễn so với `500` cho lỗi BigQuery tạm thời để Pub/Sub biết khi nào cần retry:
+
+```python
+# main.py
+import asyncio
+import base64
+import json
+import os
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, ValidationError
+import event_pb2
+from bq_writer import BigQueryDefaultStreamWriter
+
+bq_writer: BigQueryDefaultStreamWriter | None = None
+
+class PubSubMessage(BaseModel):
+    data: str
+    messageId: str
+
+class PubSubEnvelope(BaseModel):
+    message: PubSubMessage
+
+class EventPayload(BaseModel):
+    event_id: str
+    event_timestamp_us: int
+    tenant_id: str
+    event_type: str
+    payload_json: str
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    global bq_writer
+    bq_writer = BigQueryDefaultStreamWriter(
+        os.environ["GCP_PROJECT_ID"],
+        os.environ["BQ_DATASET"],
+        os.environ["BQ_TABLE"],
+    )
+    try:
+        yield
+    finally:
+        if bq_writer is not None:
+            bq_writer.close()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.post("/pubsub/ingest", status_code=204)
+async def ingest_pubsub(envelope: PubSubEnvelope):
+    try:
+        raw = base64.b64decode(envelope.message.data).decode("utf-8")
+        event = EventPayload.model_validate(json.loads(raw))
+    except (ValueError, ValidationError) as exc:
+        # Ghi log và loại bỏ bản tin lỗi định dạng (hoặc chuyển sang DLQ)
+        raise HTTPException(status_code=400, detail=f"Invalid payload: {exc}")
+
+    record = event_pb2.EventRecord(
+        event_id=event.event_id,
+        event_timestamp=event.event_timestamp_us,
+        tenant_id=event.tenant_id,
+        event_type=event.event_type,
+        payload=event.payload_json,
+    )
+    assert bq_writer is not None
+    await asyncio.to_thread(bq_writer.append_batch, [record])
+```
+
+Chạy Cloud Run với **1 worker Uvicorn mỗi container**, `max_instance_request_concurrency = 40-80`, và `min_instance_count = 1` trên các endpoint nhạy độ trễ để tránh cold start khi lưu lượng tăng đột biến.
+
+## 5. Hạ tầng Terraform (`google_cloud_run_v2_service` + BigQuery + Pub/Sub DLQ)
+
+```hcl
+resource "google_bigquery_table" "events" {
+  dataset_id          = google_bigquery_dataset.analytics.dataset_id
+  table_id            = "events"
+  deletion_protection = true
+
+  time_partitioning {
+    type          = "DAY"
+    field         = "event_timestamp"
+    expiration_ms = 365 * 24 * 60 * 60 * 1000
+  }
+
+  require_partition_filter = true
+  clustering               = ["tenant_id", "event_type"]
+}
+
+resource "google_cloud_run_v2_service" "ingest" {
+  name     = "bq-event-ingest"
+  location = var.region
+  ingress  = "INGRESS_TRAFFIC_ALL" # Bắt buộc cho Pub/Sub push trực tiếp; khóa IAM qua roles/run.invoker + oidc_token
+
+  template {
+    service_account                  = google_service_account.ingest.email
+    max_instance_request_concurrency = 60
+
+    scaling {
+      min_instance_count = 1
+      max_instance_count = 50
+    }
+
+    containers {
+      image = var.container_image
+      env {
+        name  = "GCP_PROJECT_ID"
+        value = var.project_id
+      }
+      env {
+        name  = "BQ_DATASET"
+        value = google_bigquery_dataset.analytics.dataset_id
+      }
+      env {
+        name  = "BQ_TABLE"
+        value = google_bigquery_table.events.table_id
+      }
+      resources {
+        limits = { cpu = "1", memory = "512Mi" }
+      }
+    }
+  }
+}
+
+resource "google_cloud_run_v2_service_iam_member" "pubsub_invoker" {
+  project  = google_cloud_run_v2_service.ingest.project
+  location = google_cloud_run_v2_service.ingest.location
+  name     = google_cloud_run_v2_service.ingest.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${google_service_account.pubsub_invoker.email}"
+}
+
+resource "google_pubsub_subscription" "events_push" {
+  name  = "events-to-cloud-run"
+  topic = google_pubsub_topic.events.name
+
+  push_config {
+    push_endpoint = "${google_cloud_run_v2_service.ingest.uri}/pubsub/ingest"
+    oidc_token {
+      service_account_email = google_service_account.pubsub_invoker.email
+    }
+  }
+
+  dead_letter_policy {
+    dead_letter_topic     = google_pubsub_topic.events_dlq.id
+    max_delivery_attempts = 5
+  }
+
+  retry_policy {
+    minimum_backoff = "10s"
+    maximum_backoff = "600s"
+  }
+}
+```
+
+Lưu ý cách kết hợp `ingress = "INGRESS_TRAFFIC_ALL"` với `oidc_token` và `google_cloud_run_v2_service_iam_member`: yêu cầu Pub/Sub push trực tiếp sẽ bị chặn bởi `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER` (nếu bắt buộc giới hạn lưu lượng hoàn toàn trong VPC nội bộ, hãy chuyển sang Pub/Sub Pull subscription chạy bên trong VPC). Tuyệt đối không cấp `roles/run.invoker` cho `allUsers` trên endpoint nhập liệu; chỉ cho phép service account invoker của Pub/Sub gọi vào.
+
+## 6. Bảng tính Chi phí GCP Thực tế 2026 (US Multi-Region)
+
+Mức giá niêm yết tham khảo trên GCP (luôn kiểm tra lại theo region triển khai):
+- **BigQuery Storage Write API:** Miễn phí **2 TB / tháng đầu tiên**, sau đó **$0.025 / GB**.
+- **Lưu trữ BigQuery:** Active logical **$0.02 / GiB-tháng** (lưu trữ dài hạn sau 90 ngày không chỉnh sửa: **$0.01 / GiB-tháng**; gói physical storage thường tiết kiệm 30-60% cho log sự kiện JSON dễ nén).
+- **Truy vấn On-Demand BigQuery:** **$6.25 / TiB** dữ liệu quét (miễn phí 1 TiB/tháng đầu).
+- **Pub/Sub:** **$40 / TiB** gửi/nhận (miễn phí 10 GiB/tháng đầu).
+- **Cloud Run:** Hạn mức miễn phí + tính phí theo từng 100ms vCPU/GiB-giây.
+
+Với **500 GB / tháng** dữ liệu sự kiện (~1 KB/sự kiện, 500 triệu sự kiện/tháng), phí nạp qua Storage Write API là **$0** (nằm trong hạn mức miễn phí 2 TB), lưu trữ active logical khoảng ~$10/tháng, và tổng Pub/Sub + Cloud Run giữ ở mức dưới ~$60-120/tháng tùy mức gộp lô và khối lượng truy vấn.
+
+## 7. Các Lỗi Vận hành Dễ Gọi Trực Lúc 3 Giờ Sáng
+
+| Chế độ lỗi | Dấu hiệu | Cách phòng tránh / Khắc phục |
+| :--- | :--- | :--- |
+| **Lệch schema** | `row_errors` / `INVALID_ARGUMENT` từ `AppendRowsStream` | Thêm cột mới ở dạng `NULLABLE` trên BigQuery trước khi phát hành producer mới; chuyển bản ghi lỗi sang DLQ |
+| **Trùng lặp bản ghi trên `_default` stream** | Retry sau timeout chèn sự kiện hai lần | Gắn `event_id` xác định và khử trùng lặp ở tầng dbt/view phía sau (`QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_timestamp DESC) = 1`) |
+| **Đứt luồng gRPC** | `Unavailable` / `Stream closed` sau thời gian nhàn rỗi | Tạo lại `AppendRowsStream` khi gặp lỗi gRPC không phục hồi được và trả về HTTP 500 để Pub/Sub thử lại sạch sẽ |
+| **Truy vấn phân tích quét toàn bảng** | Hóa đơn truy vấn BigQuery bất ngờ vọt lên $500 | Bắt buộc `require_partition_filter = TRUE` và đặt hạn mức `maximum_bytes_billed` theo người dùng/dự án |
 
 ## Câu hỏi thường gặp
 
@@ -94,9 +302,14 @@ class BigQueryDefaultStreamWriter:
     Không. `JsonStreamWriter` chỉ có trong Java SDK. Với Python, hãy tuần tự hóa dữ liệu bằng `proto2` Protobuf (`ProtoSchema` + `ProtoRows`) và ghi qua `writer.AppendRowsStream`.
   </Answer>
 
+  <Question>Khi nào nên dùng Pub/Sub BigQuery Subscription thay vì Cloud Run?</Question>
+  <Answer>
+    Hãy dùng trực tiếp Pub/Sub BigQuery Subscription khi bản tin đã khớp sẵn schema bảng và không cần xác thực chữ ký tùy chỉnh, làm giàu dữ liệu hay biến đổi payload; cách này loại bỏ hoàn toàn chi phí tính toán và bảo trì Cloud Run.
+  </Answer>
+
   <Question>Làm sao khử trùng lặp khi ghi bằng `_default` stream?</Question>
   <Answer>
-    Coi `_default` là at-least-once: lưu `event_id` duy nhất và khử trùng lặp ở tầng bảng tinh chế/dbt bằng `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_timestamp DESC) = 1`.
+    Coi `_default` là at-least-once: lưu `event_id` duy nhất cùng mốc thời gian `ingested_at` trên mỗi dòng và khử trùng lặp ở tầng SQL/dbt tinh chế (hoặc materialized view) bằng `QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY event_timestamp DESC) = 1`.
   </Answer>
 </FAQ>
 

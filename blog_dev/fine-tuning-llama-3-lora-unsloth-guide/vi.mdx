@@ -2,7 +2,7 @@
 title: "Fine-Tuning Llama 3.1 với QLoRA & Unsloth (2026): Masking Loss & Xuất GGUF"
 images: ['/static/images/fine-tuning-llama-3-lora-unsloth-guide.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["ai", "ai-tools"]
 draft: false
 summary: "Hướng dẫn fine-tune Llama 3.1 8B bằng QLoRA, Unsloth và TRL SFTConfig: tính tham số theo GQA, train_on_responses_only masking loss và xuất GGUF cho Ollama / vLLM."
@@ -12,7 +12,7 @@ category: Tech
 
 Trước khi thuê GPU để fine-tune Llama 3.1 8B, hãy xác định đúng bài toán: **nếu mô hình cần dữ liệu thay đổi liên tục, hãy dùng RAG**; fine-tuning dùng để định hình *hành vi, định dạng JSON/tool, giọng điệu và quy ước miền chuyên sâu*, không phải để nhồi kiến thức thời gian thực.
 
-Với một GPU NVIDIA 12-24 GB VRAM, **QLoRA + Unsloth** hạ mức VRAM từ hơn 80 GB (full fine-tuning FP16 + AdamW) xuống ~7-10 GB và tăng tốc gấp ~2 lần nhờ kernel Triton hợp nhất.
+Khi bạn thực sự cần điều chỉnh hành vi theo miền trên một GPU NVIDIA 12-24 GB VRAM, **QLoRA + Unsloth** hạ mức VRAM từ hơn 80 GB (full fine-tuning FP16 + AdamW) xuống ~7-10 GB và tăng tốc gấp ~2 lần nhờ kernel Triton hợp nhất. Dưới đây là pipeline hoạt động chuẩn năm 2026 dùng TRL `SFTConfig` hiện đại, masking loss chỉ trên phần trả lời assistant và xuất GGUF hợp lệ.
 
 <AudioPlayer src="/static/audio/fine-tuning-llama-3-lora-unsloth-guide-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
@@ -20,42 +20,91 @@ Với một GPU NVIDIA 12-24 GB VRAM, **QLoRA + Unsloth** hạ mức VRAM từ h
 
 ## 1. Tại sao QLoRA chạy được 8B trên GPU phổ thông?
 
-QLoRA đóng băng trọng số gốc ở chuẩn 4-bit NormalFloat (`nf4`, ~5.5 GB) và chỉ huấn luyện các ma trận adapter hạng thấp trên 7 lớp tuyến tính (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`). Lưu ý Llama 3 / 3.1 8B dùng **Grouped Query Attention (GQA)** (32 head Q, 8 head KV nên chiều đầu ra của `k_proj`/`v_proj` là `1024`, không phải `4096`), cho tổng cộng **41,943,040 tham số huấn luyện (~0.52%)** ở `r=16`.
+Full fine-tuning một mô hình 8B ở FP16/BF16 cần lưu ~16 GB trọng số, ~16 GB gradient và ~32-48 GB trạng thái optimizer AdamW ngay cả trước khi tính activation. **QLoRA** đóng băng trọng số gốc ở chuẩn 4-bit NormalFloat (`nf4`, ~5.5 GB) và chỉ huấn luyện các ma trận adapter hạng thấp (`A` và `B`) trên tất cả 7 lớp tuyến tính (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`).
 
 ![Kiến trúc QLoRA 4-Bit](/static/images/fine-tuning-llama-3-lora-unsloth-guide-qlora-architecture.jpg)
 
-## 2. Nạp Llama 3.1 8B với Unsloth & Masking Loss bằng `train_on_responses_only`
+Một chi tiết kiến trúc rất hay bị tính nhầm trên Llama 3 / 3.1 8B: mô hình dùng **Grouped Query Attention (GQA)** (32 query head, 8 KV head), nên `k_proj` và `v_proj` chiếu xuống `1024` thay vì `4096`:
+
+```python
+def estimate_llama3_8b_lora_params(rank: int = 16, num_layers: int = 32) -> int:
+    # Llama 3 / 3.1 8B dimensions: hidden=4096, kv=1024 (GQA 8 heads), mlp=14336
+    projections = [
+        (4096, 4096),   # q_proj
+        (4096, 1024),   # k_proj (GQA)
+        (4096, 1024),   # v_proj (GQA)
+        (4096, 4096),   # o_proj
+        (4096, 14336),  # gate_proj
+        (4096, 14336),  # up_proj
+        (14336, 4096),  # down_proj
+    ]
+    per_layer = sum((in_dim + out_dim) * rank for in_dim, out_dim in projections)
+    return per_layer * num_layers
+
+trainable = estimate_llama3_8b_lora_params(rank=16)
+print(f"Trainable LoRA params (r=16, all linear layers): {trainable:,} (~{trainable / 8.03e9 * 100:.2f}%)")
+# -> 41,943,040 (~0.52% of 8.03B base parameters)
+```
+
+## 2. Nạp Llama 3.1 8B với Unsloth Triton Kernels
+
+Unsloth hợp nhất RoPE, RMSNorm, cross-entropy và lan truyền ngược LoRA thành kernel Triton đồng thời đẩy activation checkpoint thông minh với `use_gradient_checkpointing="unsloth"`:
 
 ![Unsloth Custom Triton Kernels](/static/images/fine-tuning-llama-3-lora-unsloth-guide-unsloth-kernels.jpg)
 
-![Chuẩn bị tập dữ liệu & Loss Masking](/static/images/fine-tuning-llama-3-lora-unsloth-guide-dataset-formatting.jpg)
-
-Với TRL hiện đại, dùng `SFTConfig` + `processing_class=tokenizer` và bọc `train_on_responses_only()` để gán nhãn `-100` cho phần system/user, chỉ tính loss trên câu trả lời của assistant:
-
 ```python
-from trl import SFTConfig, SFTTrainer
-from unsloth import FastLanguageModel, is_bfloat16_supported
-from unsloth.chat_templates import train_on_responses_only
+from unsloth import FastLanguageModel
 
 MAX_SEQ_LENGTH = 2048
 
 model, tokenizer = FastLanguageModel.from_pretrained(
     model_name="unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit",
     max_seq_length=MAX_SEQ_LENGTH,
-    dtype=None,
+    dtype=None,         # Auto-picks BF16 on Ampere/Hopper, FP16 on Turing
     load_in_4bit=True,
 )
 
 model = FastLanguageModel.get_peft_model(
     model,
     r=16,
-    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    target_modules=[
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+    ],
     lora_alpha=16,
-    lora_dropout=0,
+    lora_dropout=0,     # 0 enables Unsloth fast patching
     bias="none",
     use_gradient_checkpointing="unsloth",
     random_state=3407,
 )
+```
+
+## 3. Định dạng Dataset & Masking Loss chỉ trên Câu trả lời
+
+Định dạng hội thoại theo chat template của Llama 3 (`<|start_header_id|>`, `<|end_header_id|>`, `<|eot_id|>`) mới chỉ là một nửa công việc. Nếu bạn huấn luyện trên toàn bộ chuỗi mà không che token prompt, mô hình sẽ lãng phí bước cập nhật gradient để học thuộc lòng system prompt và câu hỏi người dùng.
+
+![Chuẩn bị tập dữ liệu & Loss Masking](/static/images/fine-tuning-llama-3-lora-unsloth-guide-dataset-formatting.jpg)
+
+Hãy dùng `tokenizer.apply_chat_template()` kết hợp bộ bọc **`train_on_responses_only`** của Unsloth để hàm loss (gán ignore index `-100`) chỉ tính **duy nhất trên lượt trả lời của assistant**:
+
+```python
+from trl import SFTConfig, SFTTrainer
+from unsloth import is_bfloat16_supported
+from unsloth.chat_templates import train_on_responses_only
+
+def format_batch(examples: dict) -> dict:
+    texts = [
+        tokenizer.apply_chat_template(
+            convo,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        for convo in examples["conversations"]
+    ]
+    return {"text": texts}
+
+train_dataset = raw_train_dataset.map(format_batch, batched=True)
+eval_dataset = raw_eval_dataset.map(format_batch, batched=True)
 
 trainer = SFTTrainer(
     model=model,
@@ -67,37 +116,56 @@ trainer = SFTTrainer(
         dataset_text_field="text",
         max_length=MAX_SEQ_LENGTH,
         per_device_train_batch_size=2,
-        gradient_accumulation_steps=8,
+        gradient_accumulation_steps=8, # Effective batch size = 16
+        warmup_steps=10,
         num_train_epochs=2,
         learning_rate=2e-4,
         fp16=not is_bfloat16_supported(),
         bf16=is_bfloat16_supported(),
         optim="adamw_8bit",
+        weight_decay=0.01,
         lr_scheduler_type="cosine",
         eval_strategy="steps",
         eval_steps=50,
+        logging_steps=10,
+        seed=3407,
     ),
 )
 
+# Mask system + user tokens (-100) so only assistant tokens contribute to loss
 trainer = train_on_responses_only(
     trainer,
     instruction_part="<|start_header_id|>user<|end_header_id|>\n\n",
     response_part="<|start_header_id|>assistant<|end_header_id|>\n\n",
 )
+
 trainer.train()
 ```
 
-## 3. Tinh chỉnh Siêu tham số & Xuất GGUF / Safetensors
+## 4. Nguyên tắc Tinh chỉnh Siêu tham số
 
 ![Tinh chỉnh Siêu tham số LoRA](/static/images/fine-tuning-llama-3-lora-unsloth-guide-hyperparameter-tuning.jpg)
 
+- **Gắn adapter lên cả 7 lớp tuyến tính ở `r=16`:** Luôn vượt trội so với chỉ gắn trên attention (`q_proj`, `v_proj`) ở `r=64`.
+- **Giữ `lora_alpha = r` (hoặc `2 * r`) và `lr = 2e-4`:** Theo dõi sát `eval_loss`; với 500-2.000 mẫu sạch, overfitting thường bắt đầu sau 2-3 epoch (khi `train_loss` tiếp tục giảm còn `eval_loss` quay đầu tăng).
+- **Dữ liệu sạch hiệu quả hơn tăng rank:** Loại bỏ các prompt gần trùng lặp và đảm bảo không có rò rỉ giữa tập train/eval trước khi tinh chỉnh siêu tham số.
+
+## 5. Xuất GGUF (Ollama) hoặc Merged Safetensors (vLLM)
+
 ![Xuất GGUF & Triển khai Ollama](/static/images/fine-tuning-llama-3-lora-unsloth-guide-gguf-export.jpg)
 
-- **Ollama cục bộ:** `model.save_pretrained_gguf("llama31-domain-gguf", tokenizer, quantization_method="q4_k_m")`.
-- **vLLM production:** `model.save_pretrained_merged("out-merged", tokenizer, save_method="merged_16bit")` hoặc nạp nhiều adapter với `--enable-lora`.
+Chọn định dạng xuất dựa theo engine phục vụ:
+- **Chạy cục bộ / Ollama (`GGUF`):** Dùng `model.save_pretrained_gguf("out-gguf", tokenizer, quantization_method="q4_k_m")`.
+- **Phục vụ GPU production (`vLLM`):** Xuất Safetensors 16-bit đã gộp (`model.save_pretrained_merged("out-merged", tokenizer, save_method="merged_16bit")`) hoặc nạp động nhiều adapter LoRA nhẹ qua vLLM `--enable-lora`.
 
 ```python
 from pathlib import Path
+
+model.save_pretrained_gguf(
+    "llama31-domain-gguf",
+    tokenizer,
+    quantization_method="q4_k_m",
+)
 
 modelfile = "\n".join([
     "FROM ./llama31-domain-gguf/unsloth.Q4_K_M.gguf",
@@ -107,9 +175,16 @@ modelfile = "\n".join([
 Path("Modelfile").write_text(modelfile + "\n", encoding="utf-8")
 ```
 
+Sau đó đăng ký và chạy thử cục bộ: `ollama create llama31-domain -f Modelfile && ollama run llama31-domain`.
+
 ## Câu hỏi thường gặp
 
 <FAQ>
+  <Question>Cần bao nhiêu GPU VRAM để fine-tune Llama 3.1 8B bằng Unsloth?</Question>
+  <Answer>
+    Với QLoRA 4-bit, `adamw_8bit` và `use_gradient_checkpointing="unsloth"`, mô hình 8B ở `max_length=2048` chạy thoải mái trong 10-12 GB VRAM (và vẫn chạy được trên GPU 8 GB nếu giảm batch size hoặc độ dài ngữ cảnh).
+  </Answer>
+
   <Question>Unsloth có chạy trên MacBook Apple Silicon không?</Question>
   <Answer>
     Không. Unsloth yêu cầu GPU NVIDIA CUDA/Triton. Trên Apple Silicon, hãy dùng `mlx-lm` (`mlx_lm.lora`).

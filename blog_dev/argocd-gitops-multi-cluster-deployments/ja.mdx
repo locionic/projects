@@ -2,7 +2,7 @@
 title: "ArgoCD GitOpsマルチクラスタデプロイ実践（2026）: ApplicationSets・RollingSync・Sync Waves"
 images: ['/static/images/argocd-gitops-multi-cluster-deployments.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["devops", "kubernetes"]
 draft: false
 summary: "ArgoCDによるマルチクラスタGitOps設計: Hub-and-Spoke構成、GoテンプレートApplicationSet、RollingSync段階適用、正しいSync Waves、Kustomize v5オーバーレイ。"
@@ -44,9 +44,40 @@ flowchart TD
     Hub -->|同期| S3["Spoke: prod-eu-west"]
 ```
 
-Spokeクラスタは `argocd` ネームスペースのSecretとして登録し、`environment` や `region` ラベルを付与します。静的な長寿命トークンではなく、`awsAuthConfig` やWorkload Identityなどの短寿命認証を使うのが安全です。
+各クラスタSecretにルーティング用ラベル（`environment`, `region`, `tier`）を直接付与しておくと、ApplicationSets が新しいクラスタを自動で検出します。
 
-## 2. `goTemplate: true` と `RollingSync` を使ったApplicationSet
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: spoke-prod-us-east-1
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: cluster
+    environment: production
+    region: us-east-1
+type: Opaque
+stringData:
+  name: prod-us-east-1
+  server: https://api.prod-useast1.k8s.example.com:6443
+  config: |
+    {
+      "awsAuthConfig": {
+        "clusterName": "prod-us-east-1",
+        "roleARN": "arn:aws:iam::123456789012:role/argocd-hub-spoke-deployer"
+      },
+      "tlsClientConfig": {
+        "insecure": false,
+        "caData": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t..."
+      }
+    }
+```
+
+クラウドプロバイダーが対応している場合は、静的な長寿命サービスアカウントトークンではなく、短寿命のクラウド IAM/OIDC 認証（`awsAuthConfig`、GKE Workload Identity、Azure Workload Identity）を優先してください。
+
+## 2. ApplicationSets と `RollingSync` による動的フリート配信
+
+20 個の `Application` マニフェストをコピペする代わりに、`goTemplate: true` と **Cluster ジェネレーター**を使った 1 つの `ApplicationSet` を定義します。`strategy.type: RollingSync` を追加することで、本番リージョンを更新する前にステージングクラスタの同期とヘルスチェック通過を保証できます。
 
 ![ApplicationSet Controller and Cluster Generators](/static/images/argocd-gitops-multi-cluster-deployments-applicationset.jpg)
 
@@ -102,7 +133,11 @@ spec:
           - ServerSideApply=true
 ```
 
-## 3. Sync Waves・`PreSync` フック・Kustomize v5 オーバーレイ
+`goTemplateOptions: ["missingkey=error"]` に注目してください。誰かが `region` ラベルなしでクラスタを登録しても、`overlays/production-<no value>` のような壊れたパスを生成せず即座にエラーで検知できます。
+
+## 3. Sync Waves とフックによるマイグレーション順序制御
+
+デフォルトでは ArgoCD はマニフェストを並列適用します。新しいアプリケーション Pod を起動する前にデータベーススキーマのマイグレーションを確実に完了させるには、`PreSync`（または負のウェーブの `Sync`）フックに `BeforeHookCreation` クリーンアップを組み合わせ、再試行時に既存の `Job` 名と衝突しないようにします。
 
 ![Sync Waves and Deployment Phase Hooks](/static/images/argocd-gitops-multi-cluster-deployments-sync-waves.jpg)
 
@@ -149,11 +184,16 @@ spec:
             - containerPort: 8080
 ```
 
-Kustomize v5以降では非推奨の `patchesStrategicMerge` ではなく `patches:` を使い、シークレットは **External Secrets Operator (ESO)** または **SOPS + age** で管理します。
+`PreSync` マイグレーション Job が失敗した場合、ArgoCD は `payment-api` に触れる前に同期を中断します。これにより既存の正常バージョンが稼働し続け、失敗した Job の Pod ログもデバッグ用に保持されます（`BeforeHookCreation` は次回の同期試行までログを残します）。
+
+## 4. Kustomize v5 オーバーレイ（`patchesStrategicMerge` の置き換え）
+
+共通の Deployment/Service マニフェストは `base/` に置き、環境ごとの差分（レプリカ数、Ingress ホスト名、ConfigMap）だけを `overlays/` に配置します。Kustomize v5 以降では、非推奨の `patchesStrategicMerge:` ではなく統合された `patches:` フィールドを使います。
 
 ![Kustomize and Helm Environment Overlays](/static/images/argocd-gitops-multi-cluster-deployments-kustomize-overlays.jpg)
 
 ```yaml
+# overlays/production-us-east-1/kustomization.yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
@@ -163,7 +203,22 @@ resources:
 patches:
   - path: replica_patch.yaml
   - path: ingress_patch.yaml
+
+configMapGenerator:
+  - name: app-config
+    behavior: merge
+    literals:
+      - REGION=us-east-1
+      - LOG_LEVEL=warn
 ```
+
+シークレットについては、生の `Secret` マニフェストを決して Git にコミットしないでください。AWS Secrets Manager や HashiCorp Vault を参照する **External Secrets Operator (ESO)** 管理の `ExternalSecret` オブジェクトをコミットするか、**Mozilla SOPS + age** で暗号化します。
+
+## 5. スケーリングと耐障害性の注意点
+
+- **Hub 障害でも Spoke は停止しない：** ArgoCD はインラインプロキシではなく非同期のリコンサイラーです。Hub クラスタがダウンしても、各 Spoke 上の既存 Pod や Ingress トラフィックは通常通り稼働し続け、Hub 復旧後に同期が再開されます。
+- **Spoke API サーバーの過負荷を防ぐ：** 数十クラスタを管理する場合は、Application Controller をシャーディングし（`--sharding-algorithm round-robin`）、`--status-processors` と `--operation-processors` を調整した上で、全クラスタ一斉同期ではなく `RollingSync`（`maxUpdate`）を使用します。
+- **`AppProject` RBAC で影響範囲を限定する：** 本番の ApplicationSets を `project: default` のままにしないでください。チーム単位の `AppProject` を定義し、許可する `sourceRepos`、ターゲットの `destinations`、クラスタスコープのリソース種別を制限します。
 
 ## よくある質問
 
@@ -176,6 +231,11 @@ patches:
   <Question>`prune` と `selfHeal` の違いは？</Question>
   <Answer>
     `prune: true` はGitから削除されたマニフェストに対応するリソースをクラスタからも削除します。`selfHeal: true` は `kubectl edit` などの手動変更をGit定義へ自動差し戻しします。
+  </Answer>
+
+  <Question>マルチクラスタGitOpsには App-of-Apps と ApplicationSets のどちらを使うべきですか？</Question>
+  <Answer>
+    動的なマルチクラスタフリートや段階的な `RollingSync` ロールアウトには、Cluster または Matrix ジェネレーターを備えた `ApplicationSets` を推奨します。App-of-Apps は、ApplicationSet マニフェスト自体をインストールするための小規模で静的なブートストラップルートとして使うのが適切です。
   </Answer>
 </FAQ>
 

@@ -2,7 +2,7 @@
 title: "Llama 3.1のQLoRAファインチューニング実践（Unsloth 2026）: 応答限定LossマスクとGGUF出力"
 images: ['/static/images/fine-tuning-llama-3-lora-unsloth-guide.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["ai", "ai-tools"]
 draft: false
 summary: "UnslothとTRL SFTConfigによるLlama 3.1 8BのQLoRA実践: GQAを考慮したパラメータ計算、train_on_responses_onlyによるLossマスク、Ollama/vLLM向け出力。"
@@ -12,50 +12,99 @@ category: Tech
 
 Llama 3.1 8BのファインチューニングにGPUを借りる前に、まず目的を切り分けてください。**最新事実の注入が目的ならRAG** を使うべきで、ファインチューニングは*応答スタイル・厳密なJSON出力・ツール呼び出し形式・ドメイン固有の振る舞い*を変えるための手法です。
 
-単一の12〜24 GB NVIDIA GPUで適応させる場合、**QLoRA + Unsloth** によりフル学習時の80 GB超から約7〜10 GBまでVRAMを削減しつつ、融合Tritonカーネルで約2倍高速に学習できます。
+単一の12〜24 GB NVIDIA GPUでドメイン適応を行いたい場合、**QLoRA + Unsloth** によりフル学習時（FP16 + AdamW）の80 GB超から約7〜10 GBまでVRAMを削減しつつ、融合Tritonカーネルで約2倍高速に学習できます。以下では現行のTRL `SFTConfig`、アシスタント応答限定のLossマスク、正しいGGUF出力までの一貫パイプラインを示します。
 
 <AudioPlayer src="/static/audio/fine-tuning-llama-3-lora-unsloth-guide-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
 ---
 
-## 1. QLoRAがコンシューマーGPUで動く理由とGQAパラメータ数
+## 1. QLoRAがコンシューマーGPUで8Bモデルを動かせる理由
+
+8BモデルをFP16/BF16でフル学習すると、アクティベーションを含める前でも重み約16 GB、勾配約16 GB、AdamWオプティマイザ状態約32〜48 GBを消費します。**QLoRA** はベース重みを4-bit NormalFloat（`nf4`、約5.5 GB）で固定し、全7種の線形射影層（`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`）に小さな低ランクアダプター行列（`A` と `B`）のみを学習させます。
 
 ![QLoRA 4-Bit Quantization](/static/images/fine-tuning-llama-3-lora-unsloth-guide-qlora-architecture.jpg)
 
-QLoRAはベース重みを4-bit NormalFloat（`nf4`、約5.5 GB）で固定し、全7種の線形層（`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`）に低ランクアダプターのみを学習させます。Llama 3.1 8Bは **GQA（Grouped Query Attention）** を採用しているため `k_proj` / `v_proj` の出力次元は `1024` となり、`r=16` 時の学習パラメータ数は約 **41.9M（全体の0.52%）** です。
+Llama 3 / 3.1 8Bでよく誤算される設計上のポイントが **Grouped Query Attention（GQA）**（Query 32ヘッド、KV 8ヘッド）です。このため `k_proj` と `v_proj` の出力次元は `4096` ではなく `1024` になります。
 
-## 2. Unsloth + TRL `SFTConfig` + `train_on_responses_only`
+```python
+def estimate_llama3_8b_lora_params(rank: int = 16, num_layers: int = 32) -> int:
+    # Llama 3 / 3.1 8B dimensions: hidden=4096, kv=1024 (GQA 8 heads), mlp=14336
+    projections = [
+        (4096, 4096),   # q_proj
+        (4096, 1024),   # k_proj (GQA)
+        (4096, 1024),   # v_proj (GQA)
+        (4096, 4096),   # o_proj
+        (4096, 14336),  # gate_proj
+        (4096, 14336),  # up_proj
+        (14336, 4096),  # down_proj
+    ]
+    per_layer = sum((in_dim + out_dim) * rank for in_dim, out_dim in projections)
+    return per_layer * num_layers
+
+trainable = estimate_llama3_8b_lora_params(rank=16)
+print(f"Trainable LoRA params (r=16, all linear layers): {trainable:,} (~{trainable / 8.03e9 * 100:.2f}%)")
+# -> 41,943,040 (~0.52% of 8.03B base parameters)
+```
+
+## 2. Unsloth TritonカーネルでLlama 3.1 8Bを読み込む
+
+UnslothはRoPE、RMSNorm、クロスエントロピー、LoRA逆伝播をTritonカーネルへ融合し、`use_gradient_checkpointing="unsloth"` によってチェックポイントのアクティベーションを賢くオフロードします。
 
 ![Unsloth Custom Triton Kernels](/static/images/fine-tuning-llama-3-lora-unsloth-guide-unsloth-kernels.jpg)
 
-![Dataset Prep & Loss Masking](/static/images/fine-tuning-llama-3-lora-unsloth-guide-dataset-formatting.jpg)
-
-現行TRLでは `SFTConfig` と `processing_class=tokenizer` を用い、さらに `train_on_responses_only` でシステム・ユーザー部分のトークンを `-100` でマスクしてアシスタント応答のみにLossを掛けます。
-
 ```python
-from trl import SFTConfig, SFTTrainer
-from unsloth import FastLanguageModel, is_bfloat16_supported
-from unsloth.chat_templates import train_on_responses_only
+from unsloth import FastLanguageModel
 
 MAX_SEQ_LENGTH = 2048
 
 model, tokenizer = FastLanguageModel.from_pretrained(
     model_name="unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit",
     max_seq_length=MAX_SEQ_LENGTH,
-    dtype=None,
+    dtype=None,         # Auto-picks BF16 on Ampere/Hopper, FP16 on Turing
     load_in_4bit=True,
 )
 
 model = FastLanguageModel.get_peft_model(
     model,
     r=16,
-    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    target_modules=[
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj",
+    ],
     lora_alpha=16,
-    lora_dropout=0,
+    lora_dropout=0,     # 0 enables Unsloth fast patching
     bias="none",
     use_gradient_checkpointing="unsloth",
     random_state=3407,
 )
+```
+
+## 3. データセット整形と応答限定Lossマスキング
+
+Llama 3のチャットテンプレート（`<|start_header_id|>`, `<|end_header_id|>`, `<|eot_id|>`）で会話を整形するだけでは不十分です。プロンプト部分のトークンをマスクせずに全系列で学習すると、システムプロンプトやユーザー質問の暗記に勾配ステップを浪費してしまいます。
+
+![Dataset Prep & Loss Masking](/static/images/fine-tuning-llama-3-lora-unsloth-guide-dataset-formatting.jpg)
+
+`tokenizer.apply_chat_template()` とUnslothの **`train_on_responses_only`** ラッパーを組み合わせ、Loss（無視インデックス `-100`）が **アシスタント応答ターンのみ** で計算されるようにします。
+
+```python
+from trl import SFTConfig, SFTTrainer
+from unsloth import is_bfloat16_supported
+from unsloth.chat_templates import train_on_responses_only
+
+def format_batch(examples: dict) -> dict:
+    texts = [
+        tokenizer.apply_chat_template(
+            convo,
+            tokenize=False,
+            add_generation_prompt=False,
+        )
+        for convo in examples["conversations"]
+    ]
+    return {"text": texts}
+
+train_dataset = raw_train_dataset.map(format_batch, batched=True)
+eval_dataset = raw_eval_dataset.map(format_batch, batched=True)
 
 trainer = SFTTrainer(
     model=model,
@@ -67,37 +116,56 @@ trainer = SFTTrainer(
         dataset_text_field="text",
         max_length=MAX_SEQ_LENGTH,
         per_device_train_batch_size=2,
-        gradient_accumulation_steps=8,
+        gradient_accumulation_steps=8, # Effective batch size = 16
+        warmup_steps=10,
         num_train_epochs=2,
         learning_rate=2e-4,
         fp16=not is_bfloat16_supported(),
         bf16=is_bfloat16_supported(),
         optim="adamw_8bit",
+        weight_decay=0.01,
         lr_scheduler_type="cosine",
         eval_strategy="steps",
         eval_steps=50,
+        logging_steps=10,
+        seed=3407,
     ),
 )
 
+# Mask system + user tokens (-100) so only assistant tokens contribute to loss
 trainer = train_on_responses_only(
     trainer,
     instruction_part="<|start_header_id|>user<|end_header_id|>\n\n",
     response_part="<|start_header_id|>assistant<|end_header_id|>\n\n",
 )
+
 trainer.train()
 ```
 
-## 3. ハイパーパラメータとGGUF / Safetensors出力
+## 4. ハイパーパラメータ調整の経験則
 
 ![LoRA Hyperparameter Tuning](/static/images/fine-tuning-llama-3-lora-unsloth-guide-hyperparameter-tuning.jpg)
 
+- **`r=16` で全7線形層を対象にする:** Attention層のみ（`q_proj`, `v_proj`）を `r=64` にするより一貫して高精度になります。
+- **`lora_alpha = r`（または `2 * r`）と `lr = 2e-4` を基準にする:** `eval_loss` を必ず監視してください。500〜2,000件のクリーンなデータでは2〜3エポック以降に過学習（`train_loss` 低下中に `eval_loss` 上昇）が始まりやすいです。
+- **ランク拡大よりデータ品質を優先する:** ハイパーパラメータをいじる前に、類似プロンプトの重複排除とtrain/eval間のリーク有無の確認を済ませましょう。
+
+## 5. GGUF（Ollama）またはマージ済みSafetensors（vLLM）への出力
+
 ![GGUF Export & Ollama Deployment](/static/images/fine-tuning-llama-3-lora-unsloth-guide-gguf-export.jpg)
 
-- **ローカル / Ollama:** `model.save_pretrained_gguf("llama31-domain-gguf", tokenizer, quantization_method="q4_k_m")`
-- **本番vLLM配信:** `model.save_pretrained_merged("out-merged", tokenizer, save_method="merged_16bit")` または `--enable-lora` でマルチLoRA配信。
+推論エンジンに合わせて出力形式を選びます。
+- **ローカル / Ollama（`GGUF`）:** `model.save_pretrained_gguf("out-gguf", tokenizer, quantization_method="q4_k_m")` を使用。
+- **本番GPU配信（`vLLM`）:** マージ済み16-bit Safetensors（`model.save_pretrained_merged("out-merged", tokenizer, save_method="merged_16bit")`）を出力するか、vLLMの `--enable-lora` で複数の軽量LoRAアダプターを動的配信します。
 
 ```python
 from pathlib import Path
+
+model.save_pretrained_gguf(
+    "llama31-domain-gguf",
+    tokenizer,
+    quantization_method="q4_k_m",
+)
 
 modelfile = "\n".join([
     "FROM ./llama31-domain-gguf/unsloth.Q4_K_M.gguf",
@@ -107,9 +175,16 @@ modelfile = "\n".join([
 Path("Modelfile").write_text(modelfile + "\n", encoding="utf-8")
 ```
 
+最後にローカルで登録・動作確認します: `ollama create llama31-domain -f Modelfile && ollama run llama31-domain`。
+
 ## よくある質問
 
 <FAQ>
+  <Question>UnslothでLlama 3.1 8BをファインチューニングするにはVRAMがどれくらい必要ですか？</Question>
+  <Answer>
+    4-bit QLoRA、`adamw_8bit`、`use_gradient_checkpointing="unsloth"` の組み合わせなら、`max_length=2048` の8Bモデルでも10〜12 GBのVRAMに余裕を持って収まります（バッチサイズや系列長を絞れば8 GB GPUでも動作可能です）。
+  </Answer>
+
   <Question>Apple SiliconのMacでUnslothは使えますか？</Question>
   <Answer>
     いいえ。UnslothはNVIDIA CUDAとTritonカーネルに依存します。Apple Siliconでは `mlx-lm`（`mlx_lm.lora`）を使ってください。

@@ -2,21 +2,25 @@
 title: "TypeScript 5.8+ Stage 3 デコレータ実践: reflect-metadata不要の設計"
 images: ['/static/images/typescript-5-8-decorators-metaprogramming-runtimes.webp']
 date: '2026-10-02'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["typescript", "javascript", "architecture", "frontend", "backend"]
 category: Tech
 draft: false
 featured: true
 proficiencyLevel: "Advanced"
 programmingLanguage: "TypeScript"
-summary: "TypeScript 5.8+のTC39 Stage 3デコレータ解説: メソッド計測、WeakMapによるポリフィル不要バリデーション、旧DIコンテナを避けるべき理由。"
+summary: "TypeScript 5.8+のTC39 Stage 3デコレータ解説: メソッド計測、WeakMapによるポリフィル不要バリデーション、accessorデコレータ、旧DIコンテナを避けるべき理由。"
 ---
 
-TypeScript 5.8+ は **TC39 Stage 3 デコレータ** をネイティブサポートし、従来の `experimentalDecorators` + `emitDecoratorMetadata` + `reflect-metadata` 前提の設計を置き換えます。最大の変更点は**グローバルなメタデータ表が標準で存在しない**ことで、旧実装の `Reflect.defineMetadata` をそのまま持ち込むと実行時エラーになります。
+TypeScript 5.8+ は **TC39 Stage 3 デコレータ** をネイティブサポートし、旧来の `experimentalDecorators` + `emitDecoratorMetadata` + `reflect-metadata` スタックを置き換えます。最大のアーキテクチャ変更は明快です。**Stage 3 デコレータにはグローバルな実行時メタデータテーブルがありません**。NestJSやInversifyから `Reflect.defineMetadata` をそのまま移植しようとすると、実行時にクラッシュするかStage 3が取り除いたリフレクション由来のバグを引き戻すことになります。
+
+ここではStage 3デコレータの実際の仕組み、`WeakMap` を使ったポリフィル不要のバリデーション実装、`accessor` デコレータで読み書きを綺麗にフックする方法、そして通常の関数合成がデコレータに勝る場面を解説します。
 
 <AudioPlayer src="/static/audio/typescript-5-8-decorators-metaprogramming-runtimes-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
-## 1. `tsconfig.json` の設定
+## 1. コンパイラ設定（`tsconfig.json`）
+
+旧フラグを無効化し、TypeScriptが標準のStage 3デコレータヘルパーを出力するようにします。
 
 ```json
 {
@@ -32,12 +36,50 @@ TypeScript 5.8+ は **TC39 Stage 3 デコレータ** をネイティブサポー
 }
 ```
 
-## 2. `WeakMap` を使ったポリフィル不要の検証パターン
+## 2. デコレータシグネチャと実行順序
 
-`reflect-metadata` に頼る代わりに、コンストラクタをキーにした `WeakMap<object, FieldRule[]>` で検証ルールを保持できます。
+すべてのStage 3デコレータは `(value, context)` を受け取ります。
+- **クラスデコレータ:** `(target, context: ClassDecoratorContext)` -> 置換コンストラクタを返すか、クラス定義後に走る `context.addInitializer` を登録できます。
+- **メソッドデコレータ:** `(method, context: ClassMethodDecoratorContext)` -> ラップした新しい関数を返せます。
+- **フィールドデコレータ:** `(undefined, context: ClassFieldDecoratorContext)` -> `value` として `undefined` を受け取り、`(initialValue) => nextValue` の変換関数を返したり、インスタンスのフィールド初期化後に走る `context.addInitializer` を登録できます。
+- **Auto-accessor（`accessor`）:** `(target, context: ClassAccessorDecoratorContext)` -> `get`/`set` をラップし、`context.addInitializer` を登録できます。
+
+## 3. パターンA: メソッド計測とエラーログ
+
+```typescript
+type AnyMethod = (this: unknown, ...args: unknown[]) => unknown;
+
+function timed<This, Args extends unknown[], Return>(
+  target: (this: This, ...args: Args) => Return,
+  context: ClassMethodDecoratorContext<This, (this: This, ...args: Args) => Return>
+) {
+  const label = String(context.name);
+  return function (this: This, ...args: Args): Return {
+    const start = performance.now();
+    try {
+      return target.apply(this, args);
+    } finally {
+      const elapsedMs = (performance.now() - start).toFixed(2);
+      console.debug(`[${label}] ${elapsedMs}ms`);
+    }
+  };
+}
+
+class BillingService {
+  @timed
+  computeInvoiceTotal(cents: number, taxBps: number): number {
+    return cents + Math.round((cents * taxBps) / 10_000);
+  }
+}
+```
+
+## 4. パターンB: `WeakMap` によるポリフィル不要の実行時バリデーション
+
+`Reflect.defineMetadata`（`reflect-metadata` が必須でプロトタイプを書き換える）の代わりに、モジュールスコープの `WeakMap<object, FieldRule[]>` にクラス単位のルールを保持します。キーがクラスコンストラクタであるため適切にGCされ、ミニファイ時にも名前衝突やリークを起こしません。
 
 ```typescript
 type Rule<T> = (value: T) => string | null;
+
 interface FieldRule {
   key: string | symbol;
   check: Rule<unknown>;
@@ -47,54 +89,141 @@ const classRules = new WeakMap<object, FieldRule[]>();
 
 function minLength(min: number): Rule<string> {
   return (value) =>
-    typeof value === 'string' && value.length >= min ? null : `${min}文字以上が必要です`;
+    typeof value === 'string' && value.length >= min
+      ? null
+      : `must be at least ${min} characters`;
 }
 
 function validateField<This extends object, V>(rule: Rule<V>) {
-  return function (_value: undefined, context: ClassFieldDecoratorContext<This, V>) {
+  return function (
+    _value: undefined,
+    context: ClassFieldDecoratorContext<This, V>
+  ) {
     context.addInitializer(function (this: This) {
-      const rules = classRules.get(this.constructor) ?? [];
-      rules.push({ key: context.name, check: rule as Rule<unknown> });
-      classRules.set(this.constructor, rules);
+      const ctor = this.constructor;
+      const existing = classRules.get(ctor) ?? [];
+      existing.push({ key: context.name, check: rule as Rule<unknown> });
+      classRules.set(ctor, existing);
     });
   };
 }
+
+function assertValid(instance: object): void {
+  const rules = classRules.get(instance.constructor) ?? [];
+  const errors: string[] = [];
+  for (const { key, check } of rules) {
+    const val = (instance as Record<string | symbol, unknown>)[key];
+    const err = check(val);
+    if (err) errors.push(`${String(key)}: ${err}`);
+  }
+  if (errors.length > 0) {
+    throw new Error(`Validation failed -> ${errors.join('; ')}`);
+  }
+}
+
+class CreateUserCommand {
+  @validateField(minLength(3))
+  handle = 'ab';
+}
+
+const cmd = new CreateUserCommand();
+// assertValid(cmd) は次を送出: Validation failed -> handle: must be at least 3 characters
 ```
 
-DIについては、Stage 3ではコンストラクタ引数デコレータが廃止されているため、明示的なファクトリ関数や引数注入の方がテストしやすくなります。
+## 5. パターンC: Auto-Accessor（`accessor`）と `Symbol.metadata`
+
+通常のフィールドデコレータは初期値を1回変換できますが、その後の代入はフックできません。Stage 3 では **`accessor`** キーワードを導入し、プライベートバッキングスロットと getter/setter ペアを自動生成することで、`Object.defineProperty` に触れずに読み書きをラップできます。
+
+```typescript
+function clamp(min: number, max: number) {
+  return function <This>(
+    target: ClassAccessorDecoratorTarget<This, number>,
+    _context: ClassAccessorDecoratorContext<This, number>
+  ): ClassAccessorDecoratorResult<This, number> {
+    return {
+      get() {
+        return target.get.call(this);
+      },
+      set(nextValue: number) {
+        const bounded = Math.min(max, Math.max(min, nextValue));
+        target.set.call(this, bounded);
+      },
+      init(initialValue: number) {
+        return Math.min(max, Math.max(min, initialValue));
+      },
+    };
+  };
+}
+
+class AudioChannel {
+  @clamp(0, 100)
+  accessor volume = 120; // 初期化時点で即座に 100 へ丸められる
+}
+
+const channel = new AudioChannel();
+channel.volume = -15; // 0 へ丸められる
+```
+
+TypeScript 5.2+ では `context.metadata` も利用でき、デコレーション完了後に `MyClass[Symbol.metadata]` へオブジェクトが付与されます。ただし利用前に2点注意してください。
+- 旧 `emitDecoratorMetadata` とは異なり、TypeScript の型情報が自動出力されることはありません。
+- 古い Node やブラウザランタイムで `MyClass[Symbol.metadata]` を直接読む場合は、起動時に `Symbol.metadata ??= Symbol('Symbol.metadata')` を補う必要があります。
+
+## 6. Stage 3 で旧DIコンテナが不自然になる理由
+
+旧来の `experimentalDecorators` では、フレームワークが `emitDecoratorMetadata` に頼ってコンストラクタ引数の型を実行時に読み取っていました。Stage 3では引数デコレータが廃止され自動型メタデータも出力されないため、`@Inject()` フィールドデコレータよりも明示的なコンストラクタ引数やファクトリ関数（例: `createBillingService({ db, clock })`）の方がほぼ常にクリーンで単体テストもしやすくなります。
+
+| アプローチ | 実行時オーバーヘッド | バンドル影響 | 型安全性 | 最適な用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| **旧 `experimentalDecorators`** | 高（`reflect-metadata` グローバル表） | +7〜10 KB ポリフィル + メタデータ出力 | 脆弱（ジェネリクス消去・循環参照） | 既存の NestJS / TypeORM 資産のみ |
+| **Stage 3 デコレータ + `WeakMap`** | 低（クラス単位のクロージャ/ラッパー） | 極小 TS ヘルパー、ポリフィル不要 | エンドツーエンドで厳密なジェネリクス | 横断的ロギング、トレーシング、`accessor` 不変条件 |
+| **通常関数 & スキーマ（Zod/Valibot）** | 最小 | Tree-shake 可能 | 完全な型推論と静的絞り込み | 依存注入、API入力検証、ドメインロジック |
 
 ## 知識を確認する（インタラクティブクイズ）
 
 <Quiz questions={
   [
     {
-      "question": "`experimentalDecorators: false` の環境でStage 3デコレータ内に `Reflect.defineMetadata` を呼ぶと何が起きやすいですか？",
+      "question": "`experimentalDecorators: false` だけを設定した環境でStage 3デコレータ内に `Reflect.defineMetadata` を呼ぶと実行時エラーになる理由は？",
       "options": [
-        "グローバルAPIの呼び出し自体が禁止される。",
-        "Stage 3は `reflect-metadata` や `emitDecoratorMetadata` を前提とせず、標準ECMAScriptに `Reflect.defineMetadata` がないため実行時エラーになる。",
-        "`tsc` が `Reflect` を削除する。",
-        "メソッドデコレータでしか使えない。"
+        "Stage 3デコレータはあらゆるグローバルオブジェクト呼び出しを禁止しているため。",
+        "Stage 3デコレータは `reflect-metadata` や `emitDecoratorMetadata` を同梱しておらず、`Reflect.defineMetadata` は標準ECMAScriptの一部ではないため。",
+        "TypeScript 5.8が `tsc` 時に `Reflect` 呼び出しを削除するため。",
+        "メソッドデコレータしか `Reflect` にアクセスできないため。"
       ],
       "correctAnswer": 1,
-      "explanation": "標準Stage 3ではクロージャや `WeakMap` を使う設計が基本です。"
+      "explanation": "標準Stage 3デコレータはグローバルなメタデータリフレクションを避けます。`reflect-metadata` の代わりにクロージャやコンストラクタをキーとする `WeakMap` を使ってください。"
     },
     {
-      "question": "Stage 3のフィールドデコレータで第1引数 `value` に渡される値は？",
+      "question": "Stage 3のフィールドデコレータが第1引数 `value` として受け取る値は何ですか？",
       "options": [
         "フィールドの初期値。",
         "`undefined`。",
         "`PropertyDescriptor`。",
-        "クラスインスタンス。"
+        "外側のクラスインスタンス。"
       ],
       "correctAnswer": 1,
-      "explanation": "フィールドデコレータは `value` に `undefined` を受け取り、必要なら `(initialValue) => nextValue` を返して初期値を変換します。"
+      "explanation": "フィールドデコレータは `value` に `undefined` を受け取り、初期値を変換するための初期化関数 `(initialValue) => nextValue` を返すことができます。"
     }
   ]
 } />
 
+## よくある質問
+
+<FAQ>
+  <Question>Stage 3デコレータはコンストラクタ引数デコレータをサポートしていますか？</Question>
+  <Answer>
+    いいえ。引数デコレータはStage 3で廃止されました。DIには明示的なコンストラクタ依存注入やファクトリ関数を優先してください。
+  </Answer>
+
+  <Question>新規のTypeScriptコードでは `WeakMap` と `reflect-metadata` のどちらを使うべきですか？</Question>
+  <Answer>
+    旧 `emitDecoratorMetadata` フラグに依存しないよう、通常の関数、Zod/Valibotスキーマ、または `WeakMap` ベースのStage 3デコレータを推奨します。
+  </Answer>
+</FAQ>
+
 ## こちらもおすすめ
 
+- [本番PythonのためのMypy Strictモード実践パターン](/ja/blog/advanced-mypy-strict-type-checking)
 - [Vite + ESLint 9 Flat Config + Prettier + Husky 実践セットアップ（React 2026）](/ja/blog/vite-eslint-prettier-setup)
 - [Intersection Observer vs getBoundingClientRect 深掘り解説](/ja/blog/intersection-observer-vs-getboundingclientrect)
 - [React 19でのSVG最適化・バンドル削減ガイド](/ja/blog/mastering-svg-in-react-performance-theming)
-- [Next.js Metadata & Open Graph 完全攻略](/ja/blog/nextjs-metadata-seo-open-graph-guide)

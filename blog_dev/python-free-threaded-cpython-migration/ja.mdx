@@ -2,7 +2,7 @@
 title: "フリースレッドCPython 3.13/3.14移行ガイド（2026）: No-GIL監査とスレッド安全性"
 images: ['/static/images/python-free-threaded-cpython-migration.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["python", "performance", "concurrency"]
 draft: false
 summary: "フリースレッドCPython（3.13t/3.14t）への安全な移行手順: バイアス参照カウント、mimalloc、Py_mod_gilによるC拡張監査、Pure Pythonの競合対策。"
@@ -10,57 +10,162 @@ authors: ['default']
 category: Tech
 ---
 
-フリースレッドCPython（PEP 703で **Python 3.13t** に実験導入、PEP 779で **Python 3.14t** から正式サポート）により、単一プロセス内の複数OSスレッドがGILの直列化なしでPythonバイトコードを並列実行できるようになりました。
+フリースレッドCPython（PEP 703により **Python 3.13t** で実験導入され、PEP 779により **Python 3.14t** で正式サポートへ昇格）を使うと、単一プロセス内の複数OSスレッドがGlobal Interpreter Lock（GIL）なしで複数CPUコアにわたりPythonバイトコードを並列実行できます。
 
-本番導入前に押さえるべき落とし穴は2つあります。**`Py_MOD_GIL_NOT_USED` を宣言していないC拡張を1つでもimportするとGILが自動的に再有効化されること**と、**GILに暗黙依存していたPure Pythonのコードでデータ競合が顕在化すること**です。
+本番環境で `PYTHON_GIL=0` を有効にする前に、実用上の落とし穴が2つあります。**`Py_MOD_GIL_NOT_USED` を宣言していない古いC拡張が1つでもあるとimport時にGILが静かに再有効化されること**、そして**GILによるバイトコード直列化に暗黙依存していたPure Pythonコードで実際のデータ競合が発生し始めること**です。ここでは内部構造と安全なコードベース監査手順を解説します。
 
 <AudioPlayer src="/static/audio/python-free-threaded-cpython-migration-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
 ---
 
-## 1. `--disable-gil` 内部の変更点とランタイム確認
+## 1. 内部で実際に何が変わるのか（`--disable-gil`）
 
 ![Free Threaded Architecture](/static/images/python-free-threaded-cpython-migration-architecture.jpg)
 
-- **バイアス参照カウントと不死化（Immortalization）:** 生成スレッドからの更新は非アトミックなローカルカウンタで高速処理し、他スレッドからのみアトミック更新へフォールバック。
-- **`mimalloc` アロケータ:** `pymalloc` の代わりにスレッドセーフな `mimalloc` を採用し、アロケータのロック競合を回避。
-- **Stop-the-world 循環GC:** 常時グローバルロックを握るのではなく、安全点で短時間スレッドを停止して回収。
+GILの撤廃にあたり、CPythonの3つの中核サブシステムが再設計されました。
+- **バイアス参照カウント + 不死化（Immortalization）:** 生成スレッドからのみ変更されるオブジェクトは非アトミックなスレッドローカルカウンタ（`ob_ref_local`）を更新し、キャッシュラインのバウンスを回避します。別スレッドからの更新時のみ `ob_ref_shared` へのアトミック操作へフォールバックし、静的シングルトン（`None`、`True`、小整数）は不死化されます。
+- **`mimalloc` アロケータ:** フリースレッドビルドでは `pymalloc` をMicrosoft製のスレッドセーフな **`mimalloc`** アロケータへ置き換え、各スレッドにロックフリーなローカルヒープを与えることで、`dict`/`list` の並行読み取り中でも安全にメモリ回収できるようにします。
+- **Stop-the-world 循環GC:** 循環ガベージコレクションは常時グローバルロックを握るのではなく、安全な eval-breaker 地点でPythonスレッドを短時間だけ一時停止させます。
+
+ビルド対応状況と実行時GIL状態の両方を正確に確認しましょう（注意: `sys.getswitchinterval()` はスレッド数ではなく秒単位の切り替え間隔です。稼働スレッド数には `threading.active_count()` を使います）:
 
 ```python
-import sys, sysconfig, threading
+import sys
+import sysconfig
+import threading
+from typing import Any
 
-def inspect_free_threaded_runtime() -> dict:
+def inspect_free_threaded_runtime() -> dict[str, Any]:
+    build_supports_nogil = sysconfig.get_config_var("Py_GIL_DISABLED") == 1
+    gil_active = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
     return {
         "python_version": sys.version.split()[0],
-        "free_threaded_build": sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
-        "gil_active": sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True,
+        "free_threaded_build": build_supports_nogil,
+        "gil_active": gil_active,
         "active_threads": threading.active_count(),
     }
+
+print(inspect_free_threaded_runtime())
 ```
 
-## 2. C拡張の監査とPure Pythonの競合対策
+シングルスレッド性能とのトレードオフに注意してください。フリースレッドビルドにはバイアス参照カウントやオブジェクト単位ロックに伴う軽微なシングルスレッドオーバーヘッド（3.14tで約5〜15%、3.13tではさらに高め）があります。移行対象はシングルスレッドのCLIツールではなく、**CPUバウンドなマルチスレッドサービスや共有メモリ型ML・データ処理ワーカー**に絞りましょう。
+
+## 2. C拡張の監査（`Py_MOD_GIL_NOT_USED` とクリティカルセクション）
 
 ![C Extension Compatibility](/static/images/python-free-threaded-cpython-migration-c-extensions.jpg)
 
+フリースレッド対応を明示的にオプトインしていないC拡張をimportすると、CPythonは `RuntimeWarning` を出力し、**プロセス全体でGILを再有効化**します（`PYTHON_GIL=0` を強制した場合は、スレッド非安全なCコードがクラッシュする恐れがあります）。
+
+C拡張をフリースレッド安全にする手順は次の通りです。
+1. マルチフェーズモジュール初期化（PEP 489）で `Py_mod_gil` に `Py_MOD_GIL_NOT_USED` を宣言するか、シングルフェーズ初期化で `PyUnstable_Module_SetGIL(mod, Py_MOD_GIL_NOT_USED)` を呼び出す。
+2. 変更可能なグローバルC静的変数を廃止し、モジュール単位の状態（`PyModule_GetState`）へ移行する。
+3. 共有される可変C構造体をCPythonの **`Py_BEGIN_CRITICAL_SECTION(obj)`** / `Py_END_CRITICAL_SECTION()` マクロで保護する（Pythonコールバックの再入時にロックを一時中断することでデッドロックを自動回避）。
+
+```c
+#include <Python.h>
+
+static struct PyModuleDef_Slot analytics_slots[] = {
+#ifdef Py_GIL_DISABLED
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, NULL}
+};
+
+static struct PyModuleDef analytics_module = {
+    PyModuleDef_HEAD_INIT,
+    .m_name = "custom_analytics",
+    .m_size = 0,
+    .m_slots = analytics_slots,
+};
+
+PyMODINIT_FUNC PyInit_custom_analytics(void) {
+    return PyModuleDef_Init(&analytics_module);
+}
+```
+
+```c
+void update_cached_value(PyObject *self, PyObject *new_value) {
+    Py_BEGIN_CRITICAL_SECTION(self);
+    CustomState *state = (CustomState *)self;
+    PyObject *old = state->cached_value;
+    state->cached_value = Py_NewRef(new_value);
+    Py_XDECREF(old);
+    Py_END_CRITICAL_SECTION();
+}
+```
+
+まず依存ツリーを確認しましょう。CIで `python3.14t -W error::RuntimeWarning -c "import your_app"` を実行すれば、暗黙にGILへフォールバックする拡張が混入した瞬間にビルドを落とせます。自社のC/C++/Rust（`PyO3`）拡張については、テストスイートを **ThreadSanitizer (TSan)** 下で実行してください。
+
+## 3. Pure Python のデータ競合を修正する
+
 ![Thread Safety Mechanisms](/static/images/python-free-threaded-cpython-migration-thread-safety.jpg)
 
-- C拡張では `{Py_mod_gil, Py_MOD_GIL_NOT_USED}` を宣言し、グローバル静的変数を `PyModule_GetState()` へ移行、共有構造体は `Py_BEGIN_CRITICAL_SECTION(self)` で保護して **ThreadSanitizer (TSan)** で検証します。
-- CIで `python3.14t -W error::RuntimeWarning -c "import your_app"` を実行すると、GILを再有効化する依存パッケージを即座に検知できます。
-- Pure Pythonでは、`dict` や `list` 自体は内部ロックでクラッシュしないものの、`counts[k] = counts.get(k, 0) + 1` のような複合Read-Modify-Writeは `threading.Lock` または `threading.local()` による集計が必要です。
+組み込みコンテナ（`dict`、`list`、`set`）は内部でオブジェクト単位のクリティカルセクションを持つため、単一操作（`d[k] = v`、`lst.append(x)`）でインタプリタのメモリが破壊されることはありません。しかし、**複合的な Read-Modify-Write ロジック**（`counts[k] = counts.get(k, 0) + 1`、遅延シングルトン初期化、チェック後のキャッシュ更新）はもはや偶然直列化されなくなります:
+
+```python
+import threading
+
+class ThreadSafeCounter:
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def increment(self, key: str) -> None:
+        with self._lock:
+            self._counts[key] = self._counts.get(key, 0) + 1
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._counts)
+```
+
+ホットループでのロック競合を避けるには、`threading.local()` でスレッドごとのローカルカウンタに集計する（または `ThreadPoolExecutor` ワーカーへ重複しないスライスを渡す）設計にし、最後に1回だけ結果をマージします。
+
+## 4. 切り替え前にマルチコアスケーリングをベンチマークする
 
 ![Free-Threaded Scaling Benchmarks](/static/images/python-free-threaded-cpython-migration-benchmarks.jpg)
+
+本格導入を決める前に、必ず実ワークロードを標準CPythonと `python3.14t`（`PYTHON_GIL=1` 対 `PYTHON_GIL=0`）で `1, 2, 4, 8` スレッドにわたりベンチマークしてください:
+
+```python
+import math
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def cpu_chunk(n: int) -> float:
+    total = 0.0
+    for i in range(1, n):
+        total += math.sqrt(i)
+    return total
+
+def bench(workers: int, work_per_task: int = 2_000_000) -> float:
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(cpu_chunk, [work_per_task] * workers))
+    return time.perf_counter() - t0
+
+for w in (1, 2, 4, 8):
+    print(f"workers={w} | wall={bench(w):.3f}s")
+```
+
+GILが有効な場合、実経過時間（wall-clock time）は `workers` 数に対してほぼ線形に伸びます（4ワーカーで4倍の作業を行うと約4倍の時間がかかります）。4コア以上の物理コアを持つ真のフリースレッド環境では、4ワーカーが4倍の総作業量を1ワーカーとほぼ同じ経過時間で完了します。
 
 ## よくある質問
 
 <FAQ>
-  <Question>フリースレッドCPythonにするとシングルスレッドの処理も速くなりますか？</Question>
+  <Question>フリースレッドCPythonにするとシングルスレッドのPythonスクリプトも自動的に速くなりますか？</Question>
   <Answer>
-    いいえ。シングルスレッドではバイアス参照カウントやオブジェクト単位ロックのオーバーヘッドで約5〜15%遅くなる傾向があります。CPU負荷の高い処理をマルチスレッド並列化する用途で効果を発揮します。
+    いいえ。シングルスレッドのスクリプトは、バイアス参照カウントやオブジェクト単位ロックのオーバーヘッドによりフリースレッドビルドではわずかに遅くなります。フリースレッドが効果を発揮するのは、CPUバウンドなPython処理を複数スレッドで並列実行する場合です。
   </Answer>
 
-  <Question>フリースレッド版で `asyncio` は不要になりますか？</Question>
+  <Question>フリースレッド非対応のサードパーティC拡張をimportするとどうなりますか？</Question>
   <Answer>
-    いいえ。高並行ネットワークI/Oには引き続き `asyncio` が最適で、従来 `ProcessPoolExecutor` が必要だったCPUバウンド処理を `ThreadPoolExecutor` で共有メモリのまま並列化するのが有効な使い分けです。
+    デフォルトではCPythonが `RuntimeWarning` を出力し、メモリ安全性を守るために実行中プロセスのGILを再有効化します。import後に `sys._is_gil_enabled()` を確認するか、CIで `-W error::RuntimeWarning` を使って検知できます。
+  </Answer>
+
+  <Question>フリースレッドCPythonでは `asyncio` をスレッドに置き換えるべきですか？</Question>
+  <Answer>
+    いいえ。高並行ネットワークI/O（わずかなメモリ消費で数千ソケットを捌く用途）には引き続き `asyncio` を使い、これまで `ProcessPoolExecutor` とpickleシリアライズが必要だったCPUバウンド処理にフリースレッド版の `ThreadPoolExecutor` ワーカーを使うのが適切です。
   </Answer>
 </FAQ>
 
@@ -69,26 +174,26 @@ def inspect_free_threaded_runtime() -> dict:
 <Quiz questions={
   [
     {
-      "question": "`python3.14t` で実行しているのにCPUが1コアしか使われず `sys._is_gil_enabled()` が `True` を返します。最も可能性が高い原因は？",
+      "question": "`python3.14t`（`--disable-gil`）にアプリをデプロイしたのにCPU使用率が1コア100%に張り付いたままで、`sys._is_gil_enabled()` が `True` を返します。最も可能性の高い原因は？",
       "options": [
-        "`ThreadPoolExecutor` が常にGILを再有効化するため。",
-        "`Py_MOD_GIL_NOT_USED` を宣言していないC拡張がimportされ、CPythonが安全のためGILを再有効化した。",
-        "`mimalloc` が1コア専用のため。",
-        "`sys.setswitchinterval(0)` を呼び忘れたため。"
+        "`ThreadPoolExecutor` が常にGILを強制再有効化するため。",
+        "importしたC拡張が `Py_MOD_GIL_NOT_USED` を宣言しておらず、CPythonがimport時に自動でGILを再有効化したため。",
+        "`mimalloc` が1CPUコアしかサポートしないため。",
+        "`sys.setswitchinterval(0)` を設定し忘れたため。"
       ],
       "correctAnswer": 1,
-      "explanation": "未対応のC拡張を読み込むとメモリ破壊を防ぐためプロセス全体でGILが再有効化されます。"
+      "explanation": "CPythonはメモリ破壊を防ぐため、フリースレッドへオプトインしていないC拡張をimportした時点でGILを再有効化します。"
     },
     {
-      "question": "`dict` に内部ロックがあるにもかかわらず、`counts[k] = counts.get(k, 0) + 1` がスレッド安全でない理由は？",
+      "question": "フリースレッドCPythonで `dict` に内部オブジェクトロックがあるにもかかわらず、`counts[k] = counts.get(k, 0) + 1` がスレッド間で安全でない理由は？",
       "options": [
-        "`dict.get()` が廃止されたため。",
-        "内部ロックは単一操作のメモリ整合性を守るだけで、複数ステップのRead-Modify-Write全体の原子性は保証しないため。",
-        "整数型がミュータブルになったため。",
-        "`ThreadPoolExecutor` 内から辞書を参照できないため。"
+        "`dict.get()` はPython 3.13+で非推奨になったため。",
+        "`dict` の内部ロックは単一操作のメモリ破壊を防ぐだけで、別々のバイトコード命令にまたがる複数ステップの Read-Modify-Write は保護しないため。",
+        "フリースレッドCPythonでは整数がミュータブルなため。",
+        "`ThreadPoolExecutor` から辞書にアクセスできないため。"
       ],
       "correctAnswer": 1,
-      "explanation": "読み取りと書き戻しの間に別スレッドが割り込むとインクリメントが欠落します。"
+      "explanation": "2つのスレッドが書き込み前に同じ古いカウント値を読み取り、`threading.Lock` やスレッドローカル集計を使わない限りインクリメントが欠落します。"
     }
   ]
 } />

@@ -1,7 +1,7 @@
 ---
 title: "カスタムReact Hookのパフォーマンス最適化パターン（2026）: 安定Ref・セレクタ・useSyncExternalStore"
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["react", "hooks", "performance", "typescript"]
 draft: false
 summary: "React 18/19のカスタムHookで不要な再レンダーを防ぐ実践パターン: useSyncExternalStoreによる購読範囲の最小化、Refによるコールバック安定化、rAFバッチ処理。"
@@ -10,21 +10,24 @@ authors: ['default']
 category: Tech
 ---
 
-Reactアプリが重くなる主因の多くはReact本体ではなく、ツリー上位で呼ばれる共通カスタムHook（`useWindowSize` や `useScrollPosition`）が毎回新しいオブジェクトを返したり、1秒間に60回以上 `setState` を発火したりしていることにあります。
+Reactアプリが重くなる主因の多くはReact本体ではなく、ツリー上位で呼ばれる共通カスタムHook（`useWindowSize`、`useScrollPosition`、`useAuth`）が毎回新しいインラインオブジェクトを返したり、1秒間に60回以上 `setState` を発火したりしていることにあります。
 
-React 19 Compilerを導入していても、**購読粒度を絞る設計**・**タイマーをリセットしないRefコールバック**・**`requestAnimationFrame`＋`passive` リスナー**の3つは引き続き重要です。
+いたるところに `useMemo` を書く前に（特にReact 19 Compilerを導入しているなら）、自動メモ化があっても依然として効く3つのHook設計パターンに集中しましょう。**購読粒度を絞るセレクタ契約**、**Refで裏打ちした安定したEffectコールバック**、そして **`useSyncExternalStore` と `requestAnimationFrame` 間引きによる外部購読** です。
 
 <AudioPlayer src="/static/audio/custom-react-hook-performance-patterns-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
 ---
 
-## 1. 購読範囲を最小化する（`setState` に `useCallback` は不要）
+## 1. 返り値の粒度を最小化する（`setState` に `useCallback` は不要）
 
 ![Custom Hook Object Reference Cascade Re-renders](/static/images/custom-react-hook-performance-patterns-section1.jpg)
 
-`useState` のセッターと `useReducer` の `dispatch` はReactが参照の安定性を保証しているため、`useCallback` で包む必要はありません。画面幅そのものではなくブレークポイント判定だけが必要なら、`useSyncExternalStore` ベースの `useMediaQuery` に絞り込みます。
+次の2ルールでカスタムHookの参照変動の9割は解消します。
+1. **`useState` と `useReducer` のセッターはReactが参照の安定性を保証**しているため、生のセッターを `useCallback` で包む必要はありません。
+2. **利用側が必要なスライスだけを購読する。** `useWindowSize()` から `{ width, height, isMobile }` を返すと、`isMobile` しか見ないコンポーネントまで1ピクセルのリサイズごとに再レンダーされます。代わりに真偽値を返すメディアクエリHookやセレクタ引数を用意します。
 
 ```tsx
+// hooks/useMediaQuery.ts (SSR-safe with useSyncExternalStore)
 import { useCallback, useSyncExternalStore } from 'react';
 
 export function useMediaQuery(query: string): boolean {
@@ -37,23 +40,54 @@ export function useMediaQuery(query: string): boolean {
     [query]
   );
 
-  return useSyncExternalStore(
-    subscribe,
-    () => window.matchMedia(query).matches,
-    () => false // Next.js SSR時のハイドレーション不一致を防止
-  );
+  const getSnapshot = () => window.matchMedia(query).matches;
+  const getServerSnapshot = () => false; // Next.js SSR時のハイドレーション不一致を防止
+
+  return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
 ```
 
-## 2. Refによる安定コールバックと `requestAnimationFrame` 間引き
+`React.memo` 化された子コンポーネントへ複合オブジェクトを返す必要がある場合（かつReact Compiler未使用の場合）は返り値を `useMemo` でメモ化し、タイマー型には `ReturnType<typeof setTimeout>` を使うとブラウザ専用・Node混在のどちらのTypeScript設定でもきれいにコンパイルできます。
+
+## 2. タイマーや購読をリセットせずにEffectコールバックを安定化する
 
 ![Ref-based Callback Stabilization Pattern](/static/images/custom-react-hook-performance-patterns-section2.jpg)
 
-![Profiling Hooks and rAF Batching](/static/images/custom-react-hook-performance-patterns-section3.jpg)
+親コンポーネントが `useInterval(onTick, 5000)` へインラインの `onTick={() => saveDraft(text)}` を渡しているとき、`onTick` を `useEffect` の依存配列に入れるとキー入力のたびにインターバルが破棄・再作成されてしまいます。
 
-`setInterval` 等へ渡すコールバックは `useRef`（React 19.2+なら `useEffectEvent`）で最新値を参照し、`scroll` リスナーには `{ passive: true }` と `requestAnimationFrame` を組み合わせます。
+React 19.2以降では **`useEffectEvent`** がこれを標準で解決します。React 18 / 19.0 / 19.1をサポートする場合は、最新のコールバックを `useRef` に保持し `useEffect` 内で更新します（Next.jsのSSR環境で警告を避けるため `useLayoutEffect` ではなく `useEffect` を使用します）。
 
 ```tsx
+// hooks/useInterval.ts
+import { useEffect, useRef } from 'react';
+
+export function useInterval(callback: () => void, delayMs: number | null) {
+  const callbackRef = useRef(callback);
+
+  useEffect(() => {
+    callbackRef.current = callback;
+  }, [callback]);
+
+  useEffect(() => {
+    if (delayMs === null) return;
+    const id: ReturnType<typeof setInterval> = setInterval(() => {
+      callbackRef.current();
+    }, delayMs);
+    return () => clearInterval(id);
+  }, [delayMs]); // `callback` の参照が変わってもインターバルはリセットされない
+}
+```
+
+Refで安定化したコールバックはレンダー中には呼ばず、必ずEffect・タイマー・DOMイベントハンドラ内でのみ呼び出してください。
+
+## 3. 高頻度イベントを `requestAnimationFrame` でまとめる
+
+![Profiling Hooks and rAF Batching](/static/images/custom-react-hook-performance-patterns-section3.jpg)
+
+高リフレッシュレート画面では `mousemove`、`scroll`、`touch` イベントが毎秒120回以上発火します。イベントごとに `setState` を呼ぶと同じ16.7msフレーム内で冗長な再レンダーが積まれます。更新を **1アニメーションフレームあたり最大1回** に集約し、アンマウント時に未実行フレームをキャンセルします。
+
+```tsx
+// hooks/useScrollY.ts
 import { useEffect, useState } from 'react';
 
 export function useScrollY(): number {
@@ -61,6 +95,7 @@ export function useScrollY(): number {
 
   useEffect(() => {
     let rafId: number | null = null;
+
     const onScroll = () => {
       if (rafId !== null) return;
       rafId = window.requestAnimationFrame(() => {
@@ -68,6 +103,7 @@ export function useScrollY(): number {
         rafId = null;
       });
     };
+
     window.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       window.removeEventListener('scroll', onScroll);
@@ -79,6 +115,14 @@ export function useScrollY(): number {
 }
 ```
 
+`scroll` や `touchmove` リスナーには必ず `{ passive: true }` を渡し、ブラウザのコンポジターがJavaScriptの完了を待たず滑らかにスクロールできるようにします。
+
+## 4. 最適化する前にプロファイルを取る
+
+**React DevTools Profiler** を開き、*"Record why each component rendered"* を有効にして確認します。
+- 親の再レンダーに連動しただけで処理時間が `< 0.5 ms` のコンポーネントはそのまま放置して構いません。
+- 高頻度Hook（scroll、resize、WebSocketティック）が500行のテーブル全体を再レンダーしている場合は、Hookを必要とする末端コンポーネントへ下ろすか、プリミティブセレクタ付き `useSyncExternalStore` へ切り替えるか、60 FPSアニメーション向けにDOM Refを直接更新します。
+
 ## よくある質問
 
 <FAQ>
@@ -89,7 +133,12 @@ export function useScrollY(): number {
 
   <Question>Next.jsで `useSyncExternalStore` の第3引数 `getServerSnapshot` が必須な理由は？</Question>
   <Answer>
-    サーバーには `window.matchMedia` 等のブラウザAPIが無いため、決定的なサーバー初期値を返さないとSSRエラーやハイドレーション不一致が起きます。
+    サーバーには `window.matchMedia` 等のブラウザAPIが無いため、`getServerSnapshot` を省略するとSSR時にエラーが発生します。決定的なフォールバック値を返すことでSSRクラッシュとハイドレーション不一致を防げます。
+  </Answer>
+
+  <Question>React 19 Compilerを使えばカスタムHookの設計は気にしなくてよくなりますか？</Question>
+  <Answer>
+    いいえ。React Compilerは値やコールバックを自動メモ化しますが、スクロール時にHookが毎秒120回 `setState` を呼ぶことや、真偽値1つしか要らないサブツリー全体が巨大な状態オブジェクトを購読してしまう問題までは防げません。
   </Answer>
 </FAQ>
 

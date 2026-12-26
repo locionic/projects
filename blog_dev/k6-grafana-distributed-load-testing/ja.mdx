@@ -10,9 +10,9 @@ authors: ['default']
 category: Tech
 ---
 
-手元のノートPCから `curl` や単純ループを回す負荷テストでは、本番障害の2大要因を見落とします。**負荷生成側が先にポート・CPU枯渇すること**と、サーバー遅延に引きずられて送信レートが落ちる **Coordinated Omission** です。
+`curl` や手元のノートPC単体のループでAPIをテストすると、本番障害を引き起こす2大要因が見えなくなります。**クライアント側負荷生成器の飽和**（バックエンドが汗をかく前にPCのエフェメラルポートやCPUが尽きる）と **Coordinated Omission**（サーバーが遅くなるとクローズドモデルのVUループも減速し、p99の崩壊を覆い隠してしまう）です。
 
-**Grafana k6** はGo製＋軽量JSランタイム **Goja**（V8や重いJVMスレッドではない）を採用し、Kubernetes上の **`k6-operator`（`kind: TestRun`）** で水平分散、Prometheus Remote WriteとW3C `traceparent` によるトレース相関まで一貫して構築できます。
+**Grafana k6** はこの両方を解決します。Go言語＋組み込みJavaScriptランタイム **Goja**（重いV8やJVMスレッドではない）で構築されており、1ノードあたり数千Virtual Users（VU）を実行でき、**`k6-operator` の `TestRun` CRD** でKubernetes上に水平分散、Prometheus/MimirへRemote Writeでリアルタイム送信、W3C `traceparent` ヘッダーでGrafana Tempoへ直接トレース連携できます。
 
 <AudioPlayer src="/static/audio/k6-grafana-distributed-load-testing-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -20,26 +20,40 @@ category: Tech
 
 ---
 
-## 1. オープンモデル（`ramping-arrival-rate`）と `exec` 指定
+## 1. オープンモデル対クローズドモデル（と正しい `exec` ルーティング）
 
 ![Distributed Load Testing Architecture](/static/images/k6-grafana-distributed-load-testing-distributed-architecture.jpg)
 
 ![Scenarios and Threshold Configs](/static/images/k6-grafana-distributed-load-testing-scenarios-thresholds.jpg)
 
-複数シナリオを定義する際は必ず各シナリオに `exec` を明示し（省略するとすべて `default` 関数を実行してしまいます）、大きなテストデータは `SharedArray` で共有メモリに1回だけ展開します。
+| Executor | モデル | 制御対象 | 最適なユースケース |
+| :--- | :--- | :--- | :--- |
+| `constant-vus` / `ramping-vus` | クローズドモデル | アクティブなVU数 | ソークテスト・定常ベースライン計測 |
+| `constant-arrival-rate` | **オープンモデル** | 応答時間に依存しない固定イテレーション/秒 | 実APIスループットのSLA検証 |
+| `ramping-arrival-rate` | **オープンモデル** | 増減するRPSカーブ | トラフィックスパイク・フラッシュセール負荷 |
+
+複数シナリオのスクリプトで頻発する落とし穴があります。各シナリオで `exec` を省略すると、**すべてのシナリオが `export default function()` を実行してしまい**、閲覧と決済トラフィックが混ざってしまいます。必ず `exec` で専用export関数を紐づけましょう。
 
 ```javascript
+// load-test.js
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 import { Rate } from 'k6/metrics';
 import { SharedArray } from 'k6/data';
 
 const checkoutFailures = new Rate('checkout_failure_rate');
+
+// VUごとではなく共有Goメモリ上に1回だけパースする
 const users = new SharedArray('users', () => JSON.parse(open('./data/users.json')));
 
 export const options = {
   scenarios: {
-    catalog_browsing: { executor: 'constant-vus', exec: 'browseCatalog', vus: 100, duration: '3m' },
+    catalog_browsing: {
+      executor: 'constant-vus',
+      exec: 'browseCatalog',
+      vus: 100,
+      duration: '3m',
+    },
     checkout_spike: {
       executor: 'ramping-arrival-rate',
       exec: 'runCheckout',
@@ -47,7 +61,10 @@ export const options = {
       timeUnit: '1s',
       preAllocatedVUs: 50,
       maxVUs: 300,
-      stages: [{ duration: '1m', target: 50 }, { duration: '2m', target: 200 }],
+      stages: [
+        { duration: '1m', target: 50 },
+        { duration: '2m', target: 200 },
+      ],
     },
   },
   thresholds: {
@@ -64,34 +81,116 @@ export function browseCatalog() {
 
 export function runCheckout() {
   const user = users[__VU % users.length];
-  const res = http.post('https://api.example.com/v1/checkout', JSON.stringify({ userId: user.id }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  checkoutFailures.add(!check(res, { 'checkout 201': (r) => r.status === 201 }));
+  const res = http.post(
+    'https://api.example.com/v1/checkout',
+    JSON.stringify({ userId: user.id, cartId: 'cart_9912' }),
+    { headers: { 'Content-Type': 'application/json' } }
+  );
+  const ok = check(res, { 'checkout 201': (r) => r.status === 201 });
+  checkoutFailures.add(!ok);
 }
 ```
 
-## 2. `TestRun` 分散実行・Prometheus Remote Write・`traceparent`
+## 2. Kubernetes上での分散実行（`k6-operator` `TestRun`）
+
+単一ノードのNICやエフェメラルポートが飽和したら、旧 `kind: K6` CRDを置き換えた現行 **`kind: TestRun`** CRD（`k6-operator`）を使ってKubernetes Pod群へ分散実行します。
+
+```yaml
+apiVersion: k6.io/v1alpha1
+kind: TestRun
+metadata:
+  name: checkout-spike-run
+  namespace: load-testing
+spec:
+  parallelism: 4
+  script:
+    configMap:
+      name: k6-test-scripts
+      file: load-test.js
+  arguments: --out experimental-prometheus-rw --tag testid=checkout-spike-4091
+  runner:
+    env:
+      - name: K6_PROMETHEUS_RW_SERVER_URL
+        value: http://prometheus.monitoring.svc:9090/api/v1/write
+      - name: K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM
+        value: "true"
+    resources:
+      requests:
+        cpu: "1"
+        memory: "1Gi"
+      limits:
+        cpu: "2"
+        memory: "2Gi"
+```
+
+## 3. Prometheus＆Grafanaへのメトリクス送信（環境変数名とメトリクス名に注意）
 
 ![Prometheus Grafana Metrics Pipeline](/static/images/k6-grafana-distributed-load-testing-prometheus-grafana.jpg)
 
+コピペしたスクリプトが壊れやすい2つの注意点：
+1. 環境変数名は **`K6_PROMETHEUS_RW_SERVER_URL`**（`K6_PROMETHEUS_REMOTE_URL` ではない）。
+2. Prometheus側は `--web.enable-remote-write-receiver` を付けて起動する必要がある（`K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM=true` を使う場合は `--enable-feature=native-histograms` も必須）。
+
+```bash
+K6_PROMETHEUS_RW_SERVER_URL="http://localhost:9090/api/v1/write" \
+K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM="true" \
+k6 run -o experimental-prometheus-rw --tag testid="build-4091" load-test.js
+```
+
+```promql
+# 1. HTTPステータス別の1秒あたりリクエスト数
+sum by (status) (rate(k6_http_reqs_total[30s]))
+
+# 2. k6ネイティブヒストグラムからp95レイテンシを算出（秒単位なのでms化のため1000倍）
+histogram_quantile(0.95, sum by (scenario) (rate(k6_http_req_duration_seconds[1m]))) * 1000
+
+# 3. 稼働中のVirtual Users数（メトリクス名は k6_vus であり k6_vus_active ではない）
+sum(k6_vus)
+```
+
+## 4. OpenTelemetry（`traceparent`）で遅延リクエストを相関分析する
+
 ![Latency Profiling and Diagnostics](/static/images/k6-grafana-distributed-load-testing-latency-profiling.jpg)
 
-- Kubernetesでは旧 `kind: K6` ではなく現行の **`kind: TestRun`**（`k6.io/v1alpha1`）を使用します。
-- Prometheus Remote Writeの正しい環境変数名は **`K6_PROMETHEUS_RW_SERVER_URL`**、稼働VUメトリクスは `k6_vus` です。`K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM="true"` を有効にするとGrafanaで `histogram_quantile` を高精度に描画できます。
-- 分散トレーシング連携には `crypto.randomBytes(16)` / `crypto.randomBytes(8)` が返す `ArrayBuffer` を `Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('')` で16進文字列へ変換してW3C `traceparent` を生成します（`k6/encoding` はBase64専用で `hexEncode` はありません）。
+高負荷時にp99レイテンシが跳ねたとき、メトリクスは*いつ*起きたかを教え、分散トレースは*どのSQLクエリや下流ロック*が原因かを突き止めます。暗号論的に安全な乱数（`Math.random()` ではなく `k6/crypto` の `randomBytes`）でW3C `traceparent` ヘッダーを伝播させ、遅いk6リクエストをGrafana TempoやJaegerへ直接表示させます。
+
+```javascript
+import http from 'k6/http';
+import crypto from 'k6/crypto';
+
+function toHex(buffer) {
+  return Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function makeTraceparent() {
+  const traceId = toHex(crypto.randomBytes(16));
+  const spanId = toHex(crypto.randomBytes(8));
+  return `00-${traceId}-${spanId}-01`;
+}
+
+export default function () {
+  http.get('https://api.example.com/v1/orders/recent', {
+    headers: { traceparent: makeTraceparent() },
+  });
+}
+```
 
 ## よくある質問
 
 <FAQ>
-  <Question>k6がJMeterより省メモリで高負荷を出せる理由は？</Question>
+  <Question>k6がNode.jsやJMeterより仮想ユーザーあたりのメモリ消費が少ない理由は？</Question>
   <Answer>
-    Goのgoroutineと軽量なGoja JSランタイムで仮想ユーザーを実行するため、OSスレッドを大量生成するツールより大幅に少ないRAMで動作します。
+    k6はGoで書かれており、OSスレッド（JMeter）や重いフルブラウザ・Nodeランタイムではなく、軽量なgoroutineと組み込みGoja JSランタイム上で各VUを実行します。大きなJSON/CSVデータには `SharedArray` を併用し、共有メモリ上で1回だけパースしてください。
   </Answer>
 
-  <Question>SLO違反時にCIビルドを自動失敗させるには？</Question>
+  <Question>`ramping-arrival-rate` のテストで設定より低いRPSしか出ないのはなぜですか？</Question>
   <Answer>
-    `options.thresholds` を定義しておけば、閾値違反時に `k6 run` が非ゼロの終了コード（`99`）を返してCIジョブを自動失敗させます。
+    k6ログに `"Insufficient VUs, reached maxVUs"`（`dropped_iterations`）が出ていないか確認してください。対象サーバーが遅くなるとオープンモデルでは目標到着率を維持するためにより多くの同時VUが必要になります。`maxVUs` を引き上げるか `k6-operator` の `parallelism` を増やしてください。
+  </Answer>
+
+  <Question>k6のレイテンシがSLOを超えたときにCIビルドを自動失敗させるには？</Question>
+  <Answer>
+    `options` に `thresholds`（例: `'http_req_duration': ['p(95)<250']`、`'http_req_failed': ['rate<0.01']`）を定義します。いずれかの閾値に違反すると `k6 run` は非ゼロ終了コード（`99`）で終了し、CIジョブが自動で失敗します。
   </Answer>
 </FAQ>
 
@@ -100,26 +199,26 @@ export function runCheckout() {
 <Quiz questions={
   [
     {
-      "question": "遅延悪化時にも200 RPSを捌けるか検証する際、`ramping-vus` より `ramping-arrival-rate` が適している理由は？",
+      "question": "遅延スパイク下でもAPIが200 RPSを維持できるか検証する際、`ramping-vus` ではなく `ramping-arrival-rate` を使うべき理由は？",
       "options": [
-        "`ramping-vus` はPOSTリクエスト非対応だから。",
-        "`ramping-arrival-rate` は応答時間に関係なく設定RPSで送信し続けるオープンモデルであり、Coordinated Omissionを防げるため。",
-        "`thresholds` を自動無効化するため。",
-        "`ramping-vus` はKubernetes非対応だから。"
+        "`ramping-vus` はHTTP POSTリクエストをサポートしていないため。",
+        "`ramping-arrival-rate` はバックエンド遅延が増えても200イテレーション/秒を送り続けるオープンモデルExecutorであり、Coordinated Omissionを防げるため。",
+        "`ramping-arrival-rate` は `thresholds` を自動無効化するため。",
+        "`ramping-vus` はKubernetes上で実行できないため。"
       ],
       "correctAnswer": 1,
-      "explanation": "クローズドモデルのVUループはサーバー遅延に連動して送信ペースが落ち、キュー滞留を過小評価します。"
+      "explanation": "クローズドモデルのVUループではサーバー応答が遅れると次のリクエスト送信頻度も落ちてしまい、キュー滞留が覆い隠されます。"
     },
     {
-      "question": "複数シナリオを持つk6スクリプトで各シナリオに `exec` を指定し忘れるとどうなりますか？",
+      "question": "`catalog_browsing` と `checkout_spike` を持つマルチシナリオk6スクリプトで、各シナリオに `exec` プロパティを設定し忘れるとどうなりますか？",
       "options": [
-        "起動時に構文エラーで停止する。",
-        "全シナリオが `export default function()` を実行してしまい、シナリオ別にワークロードが分離されない。",
-        "最初のシナリオのみ実行される。",
-        "export関数がアルファベット順に全実行される。"
+        "k6が起動を拒否し構文エラーを出力する。",
+        "両シナリオとも `export default function()` を呼び出してしまい、各シナリオを専用関数へ分離できずワークロードが混在する。",
+        "最初のシナリオだけが実行される。",
+        "k6がすべてのexport関数をアルファベット順に自動実行する。"
       ],
       "correctAnswer": 1,
-      "explanation": "各シナリオの `exec` に対象のexport関数名を明示する必要があります。"
+      "explanation": "各シナリオに `exec: 'browseCatalog'` や `exec: 'runCheckout'` を明示し、トラフィックプロファイルごとに専用export関数へルーティングします。"
     }
   ]
 } />

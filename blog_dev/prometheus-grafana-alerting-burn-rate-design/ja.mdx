@@ -2,7 +2,7 @@
 title: "Prometheus＆Grafana バーンレートアラート設計（2026）: マルチウィンドウSLOルールとAlertmanager"
 images: ['/static/images/prometheus-grafana-alerting-burn-rate-design.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["prometheus", "grafana", "devops"]
 draft: false
 summary: "CPU閾値アラートの疲弊を解消するマルチウィンドウ・マルチバーンレート設計: 正確なPromQLレコーディングルール、Alertmanager v2、残エラーバジェット計算式。"
@@ -10,9 +10,9 @@ authors: ['default']
 category: Tech
 ---
 
-レイテンシもエラー率も正常なのに「CPUが2分間85%を超えた」だけで午前3時にオンコールが鳴る環境は、確実にチームを疲弊させます。静的なリソース閾値は誤報を増やす一方で、静かにSLAを削る緩やかな5xx劣化を見逃しがちです。
+レイテンシもエラー率も正常なのに「CPUが2分間85%を超えた」だけで午前3時にオンコールが鳴る環境は、確実にチームを疲弊させます。静的なリソース閾値は無害なスパイクで誤報を増やす一方で、静かにSLAを削る緩やかな5xx劣化を見逃しがちです。
 
-解決策はGoogle SRE Workbookの **マルチウィンドウ・マルチバーンレート（MWMBR）** に基づき、ユーザー影響のある症状だけでアラートを出すことです。
+解決策はGoogle SRE Workbookの **マルチウィンドウ・マルチバーンレート（MWMBR）** に基づき、ユーザー影響のある症状だけでアラートを出すことです。30日間のエラーバジェットがSLOを脅かす速度で消費されており、*かつ* 障害が現在も継続している場合だけPrometheusが呼び出します。
 
 <AudioPlayer src="/static/audio/prometheus-grafana-alerting-burn-rate-design-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -22,11 +22,20 @@ category: Tech
 
 ## 1. SLI・SLO・エラーバジェットの基本式
 
+- **SLI（Service Level Indicator）:** 全イベントに対する正常イベントの比率（例: 非5xx HTTPレスポンス、または `300ms` 未満のリクエスト）。
+- **SLO（Service Level Objective）:** ローリングウィンドウ上の目標達成率（例: 30日間で `99.9%`）。
+- **エラーバジェット:** `1 - SLO`。30日間 `99.9%` のSLOなら許容エラーバジェットは `0.1%`（`0.001`）です。1,000万リクエストに対して最大10,000件の失敗までSLO違反せずに吸収できます。
+
 ![SLI SLO Error Budget Fundamentals](/static/images/prometheus-grafana-alerting-burn-rate-design-sli-slo.jpg)
 
-30日間の可用性SLOが `99.9%` なら、許容エラーバジェットは `0.1%`（`0.001`）です。バーンレート `1x` は30日ちょうどで使い切る速度、`14.4x` は **1時間で2%** を消費する速度、`6x` は **6時間で5%** を消費する速度を意味します。
+**バーンレート** は30日ベースラインに対してバジェットをどれだけの速度で消費しているかを示します。
+- **バーンレート 1x:** ちょうど30日で30日分バジェットの100%を消費する速度（エラー率 = `0.001`）。
+- **バーンレート 14.4x:** **1時間で** 30日バジェットの **2%** を消費する速度（約50時間で全バジェット枯渇）。
+- **バーンレート 6x:** **6時間で** 30日バジェットの **5%** を消費する速度。
 
 ## 2. マルチウィンドウ設計で誤報と復旧遅延を同時に防ぐ
+
+短い単一ウィンドウ（5m）は瞬間的なスパイクで誤鳴動し、長い単一ウィンドウ（6h）は障害復旧後も何時間もアラートが鳴り続けます。**長ウィンドウ**（実質的なバジェット消費を証明）と **短ウィンドウ = 長ウィンドウの1/12**（現在も障害が継続中であることを証明）を組み合わせることで、実障害では素早く検知し、復旧後は数分で自動解消できます。
 
 ![Multi-Window Multi-Burn-Rate Architecture](/static/images/prometheus-grafana-alerting-burn-rate-design-multi-window.jpg)
 
@@ -34,15 +43,16 @@ category: Tech
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Page（急消費）** | 1時間で2% | `1h` | `5m` | `14.4x` | PagerDuty（即時呼び出し） |
 | **Page（中消費）** | 6時間で5% | `6h` | `30m` | `6.0x` | PagerDuty |
-| **Ticket（緩消費）** | 3日で10% | `3d` | `6h` | `1.0x` | Jira / Slack（翌営業日対応） |
+| **Ticket（緩消費）** | 3日で10% | `3d` | `6h` | `1.0x` | Ticket / Slack（翌営業日対応） |
 
 ## 3. 本番PromQLレコーディングルールとアラートルール
 
-5xxが0件の健全時に分子シリーズが消えないよう、`or vector(0)` を入れておきます。
+評価のたびに生カウンタを再スキャンしないよう、各ウィンドウをレコーディングルールで事前計算します。分子に `or vector(0)` を入れている点に注目してください。これがないと **5xxが0件の健全なサービス** では分子シリーズ自体が消え、比率が `0` ではなく空になってしまいます。
 
 ![PromQL Alerting Rule Definitions](/static/images/prometheus-grafana-alerting-burn-rate-design-promql-rules.jpg)
 
 ```yaml
+# slo-rules.yml
 groups:
   - name: api_sli_recording_rules
     rules:
@@ -72,6 +82,7 @@ groups:
 
   - name: api_slo_burn_rate_alerts
     rules:
+      # 99.9% availability SLO => error budget = 0.001
       - alert: APIErrorBudgetBurnCritical
         expr: |
           (
@@ -92,18 +103,86 @@ groups:
         annotations:
           summary: "{{ $labels.job }} burning 30d error budget rapidly"
           description: "Error ratio {{ $value | humanizePercentage }} exceeds multi-window burn threshold for 99.9% SLO."
+
+      - alert: APIErrorBudgetBurnTicket
+        expr: |
+          job:http_error_ratio:rate6h > (1.0 * 0.001)
+          and
+          job:http_error_ratio:rate30m > (1.0 * 0.001)
+        for: 15m
+        labels:
+          severity: warning
+          slo: availability
+        annotations:
+          summary: "{{ $labels.job }} slow error budget burn"
+          description: "Sustained error ratio {{ $value | humanizePercentage }} will exhaust the 30-day budget if left unresolved."
 ```
 
-## 4. Alertmanager（Events API v2）とGrafana残バジェット式
+**レイテンシSLO**（例: 95%のリクエストが `200ms` 未満）では、ヒストグラムバケットから異常イベント比率を算出します。
+`1 - (sum by (job) (rate(http_request_duration_seconds_bucket{le="0.2"}[5m])) / sum by (job) (rate(http_request_duration_seconds_count[5m])))`。
+
+## 4. Alertmanagerのルーティングと抑制（Inhibition）
+
+旧v1の `service_key` ではなく **PagerDuty Events API v2**（`routing_key` / `routing_key_file`）を使い、`inhibit_rules` を入れて上流ノードやネットワーク障害時に配下のSLOページング嵐を抑制します。
 
 ![Alertmanager Routing and Severity Controls](/static/images/prometheus-grafana-alerting-burn-rate-design-alertmanager.jpg)
 
+```yaml
+# alertmanager.yml
+global:
+  resolve_timeout: 5m
+
+route:
+  group_by: ['alertname', 'cluster', 'job']
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  receiver: 'slack-default'
+  routes:
+    - matchers:
+        - severity = critical
+      receiver: 'pagerduty-oncall'
+      continue: true
+    - matchers:
+        - severity = warning
+      receiver: 'slack-warnings'
+
+inhibit_rules:
+  - source_matchers:
+      - alertname = ClusterIngressDown
+    target_matchers:
+      - alertname = APIErrorBudgetBurnCritical
+    equal: ['cluster']
+
+receivers:
+  - name: 'slack-default'
+    slack_configs:
+      - channel: '#devops-alerts'
+        send_resolved: true
+        text: |
+          Alert: {{ .CommonAnnotations.summary }}
+          Description: {{ .CommonAnnotations.description }}
+
+  - name: 'pagerduty-oncall'
+    pagerduty_configs:
+      - routing_key_file: /etc/alertmanager/secrets/pagerduty_routing_key
+        severity: 'critical'
+
+  - name: 'slack-warnings'
+    slack_configs:
+      - channel: '#sre-warning-tickets'
+        send_resolved: true
+```
+
+## 5. Grafanaの残エラーバジェットパネル（括弧の位置に注意）
+
+ダッシュボードでよくある誤りは `(1 - error_rate)` を `0.001` で割ってしまい、健全なサービスで `100,000%` と表示されるケースです。まず **エラー率** をバジェット（`0.001`）で正規化してから `1` から引きます。
+
 ![Grafana Alert Dashboard and SLO Visuals](/static/images/prometheus-grafana-alerting-burn-rate-design-grafana-dashboard.jpg)
 
-PagerDuty Events API v2では旧 `service_key` ではなく `routing_key`（または `routing_key_file`）を使います。Grafanaの残エラーバジェットパネルは括弧を間違えやすいため、まずエラー率をバジェット（`0.001`）で割ってから `1` から引きます。
-
 ```promql
-# SLO 99.9%（バジェット0.001）の30日間残エラーバジェット（%）
+# SLO 99.9%（バジェット0.001）の正しい30日間残エラーバジェット（%）
+# error_rate = 0 で 100、error_rate = 0.001 で 0、枯渇時は負値
 (
   1 - (
     (sum(increase(http_requests_total{status=~"5.."}[30d])) / sum(increase(http_requests_total[30d])))
@@ -112,17 +191,24 @@ PagerDuty Events API v2では旧 `service_key` ではなく `routing_key`（ま�
 ) * 100
 ```
 
+Statパネルの閾値は `< 0`（赤）、`0 - 20`（黄）、`> 20`（緑）に設定します。バジェットがマイナスに転じたら、30日ローリングウィンドウが回復するまで非緊急リリースを凍結し、信頼性改善を最優先にします。
+
 ## よくある質問
 
 <FAQ>
   <Question>低トラフィックなAPIでバーンレートアラートが誤発火する場合は？</Question>
   <Answer>
-    リクエスト数が少ないと1件の500エラーで比率が跳ね上がります。サービス単位でSLIを集約するか、最小トラフィック条件（`sum(rate(http_requests_total[1h])) > 1`）や外形監視プローブを併用してください。
+    リクエスト数が少ないサービス（例: 1時間あたり10リクエスト）は分散が大きく、1件の500エラーでエラー率が10%に達します。より上位のサービス層でSLIを集約するか、最小トラフィック条件（`sum(rate(http_requests_total[1h])) > 1`）を追加するか、外形監視ブラックボックスプローブを併用してください。
   </Answer>
 
   <Question>SLOアラートはPrometheusとGrafana Unified Alertingのどちらに置くべきですか？</Question>
   <Answer>
-    オンコール通知を担う重要SLOルールはTSDB近傍のPrometheus/Mimirルールファイル（Git管理）に置き、Grafanaはダッシュボードと複数データソース横断のチーム向け通知に使う構成が堅牢です。
+    オンコール通知を担う重要SLOルールは高可用性とレコーディングルール評価の安定性のためTSDB近傍のPrometheus/Mimirルールファイル（Git管理）に置き、Grafana Unified Alertingは複数データソース横断のチーム向け通知と可視化ダッシュボードに使う構成が堅牢です。
+  </Answer>
+
+  <Question>計画メンテナンス中にバーンレートアラートを一時停止するにはどうすればよいですか？</Question>
+  <Answer>
+    ルールファイルを無効化するのではなく、Alertmanager UIまたはデプロイパイプラインから `amtool silence add` を使い、`job` と `cluster` でスコープを絞ったSilenceを作成してください。
   </Answer>
 </FAQ>
 

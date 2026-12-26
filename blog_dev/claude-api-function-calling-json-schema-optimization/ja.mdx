@@ -2,15 +2,17 @@
 title: "Claude APIツール呼び出し＆JSON Schema最適化（2026）: Pydantic v2・Prompt Caching・厳格検証"
 images: ['/static/images/claude-api-function-calling-json-schema-optimization.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["ai", "json-schema", "anthropic", "ai-tools"]
 draft: false
-summary: "2026年版のClaude API関数呼び出し設計: deepcopyによるPydantic v2スキーマ圧縮、ツール定義のPrompt Caching、4種のtool_choice、tool_resultによる自己修復ループ。"
+summary: "2026年版のClaude API本番ツール呼び出し設計: deepcopyによるPydantic v2スキーマ圧縮、静的ツール定義へのPrompt Caching、4種のtool_choiceモード、tool_result自己修復ループ。"
 authors: ['default']
 category: Tech
 ---
 
-OpenAPIから自動生成した30個のツールスキーマをそのままClaude Messages APIへ渡すと、毎ターン数千入力トークンを浪費するだけでなく引数ハルシネーションも増えます。本番で効く打ち手は **Pydantic v2での厳格モデル定義**・**再帰deepcopyによるスキーマ圧縮**・**静的ツール定義へのPrompt Caching**・**`tool_result` による検証エラーフィードバック** の4点です。
+OpenAPI から自動生成した30個の生ツールスキーマをそのまま Claude Messages API へ渡すと、毎ターン数千の入力トークンを静かに浪費し、本来防げるはずの引数ハルシネーションを引き起こします。ツール定義は Claude のコンテキストプレフィックスに注入されるため、肥大化した `title`、冗長な `$defs`、曖昧な説明文はコストとレイテンシを押し上げるだけでなく、ツール選択精度も低下させます。
+
+本番環境でこれを解決する具体的な4つの施策は、**厳格な Pydantic v2 モデル**（`extra="forbid"`、`Enum`、フラットなフィールド）、**安全な deep-copy によるスキーマ圧縮**、**静的ツールプレフィックスへの Anthropic Prompt Caching（`cache_control`）**、そして検証失敗時の **明示的な `tool_result` エラーリカバリ** です。
 
 <AudioPlayer src="/static/audio/claude-api-function-calling-json-schema-optimization-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -18,18 +20,15 @@ OpenAPIから自動生成した30個のツールスキーマをそのままClaud
 
 ---
 
-## 1. Pydantic v2スキーマ設計と再帰deepcopy圧縮
+## 1. Pydantic v2 による厳格なツールスキーマ設計
+
+Claude はツール名、パラメータ名、`enum` の値、簡潔な `description` 文字列を細かく読み取ります。フラットなパラメータ構造（ネストは最大2階層）、明示的な `Literal` / `Enum` 制約、そして未知のフィールドが下流クエリへすり抜けず即座に検証エラーになる `extra="forbid"` を徹底しましょう。
 
 ![Strict JSON Schema Design](/static/images/claude-api-function-calling-json-schema-optimization-schema-design.jpg)
 
-![Schema Validation Pipeline](/static/images/claude-api-function-calling-json-schema-optimization-validation-pipeline.jpg)
-
-`ConfigDict(extra="forbid")` と `Enum` で制約を明示し、`anyOf` や `$defs`、配列 `items` 内の冗長な `"title"` まで `copy.deepcopy` 上で再帰削除します。
-
 ```python
-import copy
 from enum import Enum
-from typing import Any, Optional
+from typing import Optional
 from pydantic import BaseModel, ConfigDict, Field
 
 class AccountScope(str, Enum):
@@ -40,70 +39,150 @@ class AccountScope(str, Enum):
 class UserLookupInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    user_id: str = Field(..., description="USR-12345形式のユーザーID。", pattern=r"^USR-\d{5}$")
-    scope: AccountScope = Field(default=AccountScope.PROFILE, description="取得するデータ範囲。")
-    limit: Optional[int] = Field(default=10, ge=1, le=100, description="最大件数 (1-100)。")
+    user_id: str = Field(
+        ...,
+        description="User ID in USR-12345 format.",
+        pattern=r"^USR-\d{5}$",
+    )
+    scope: AccountScope = Field(
+        default=AccountScope.PROFILE,
+        description="Data slice to return; request 'billing' only when explicitly asked.",
+    )
+    limit: Optional[int] = Field(
+        default=10,
+        ge=1,
+        le=100,
+        description="Max records to return (1-100).",
+    )
+```
+
+## 2. Deep-Copy スキーマ圧縮（`anyOf`・`items`・`$defs` 対応）
+
+Pydantic の `model_json_schema()` は、すべてのプロパティ、ネストされたオブジェクト、`$defs` エントリに自動生成された `"title"` キーを埋め込みます。浅い `.copy()` では元の辞書を書き換えてしまううえ、`Optional[...]` に対して出力される `anyOf` や配列の `items` を見落とします。必ず **deep copy** 上で再帰的に `"title"` を除去してください。
+
+![Schema Validation Pipeline](/static/images/claude-api-function-calling-json-schema-optimization-validation-pipeline.jpg)
+
+```python
+import copy
+from typing import Any
 
 def minify_schema_for_claude(raw_schema: dict[str, Any]) -> dict[str, Any]:
     def _clean(node: Any) -> Any:
         if isinstance(node, dict):
-            return {k: _clean(v) for k, v in node.items() if k != "title"}
+            cleaned = {}
+            for key, value in node.items():
+                if key == "title":
+                    continue
+                cleaned[key] = _clean(value)
+            return cleaned
         if isinstance(node, list):
             return [_clean(item) for item in node]
         return node
+
     return _clean(copy.deepcopy(raw_schema))
+
+tool_schema = minify_schema_for_claude(UserLookupInput.model_json_schema())
 ```
 
-## 2. 4種の `tool_choice` とPrompt Caching
+## 3. `tool_choice` モードと並列ツール呼び出しの制御
 
 ![Tool Choice & Parallel Execution](/static/images/claude-api-function-calling-json-schema-optimization-tool-choice.jpg)
 
+Anthropic の Messages API は4種類の `tool_choice` モードと並列呼び出し制御をサポートしています。
+
+| `tool_choice` | 挙動 | 最適なユースケース |
+| :--- | :--- | :--- |
+| `{"type": "auto"}` *(既定)* | テキスト応答かツール呼び出しかを Claude が自律判断 | 一般チャットやマルチステップエージェント |
+| `{"type": "any"}` | 提供されたツールのうち少なくとも1つを必ず実行 | アクション実行が必須のルーターステップ |
+| `{"type": "tool", "name": "..."}` | 指定した単一ツールのみを強制実行 | 決定論的な構造化データ抽出 |
+| `{"type": "none"}` | このターンでのツール呼び出しを禁止 | ツール予算消費後の最終回答生成ターン |
+
+共有状態を厳密な順序で更新するツール（例: 元帳から引き落とした後に領収書を発行する）では、`tool_choice` 内に `"disable_parallel_tool_use": True` を指定してください。
+
+## 4. 静的ツール定義に対する Prompt Caching
+
 ![Token & Latency Optimization](/static/images/claude-api-function-calling-json-schema-optimization-token-efficiency.jpg)
 
-`tool_choice` には `auto`・`any`・`tool`・`none` の4モードがあり、順序厳守の更新処理では `disable_parallel_tool_use: True` を併用します。Prompt Cachingは **`tools` → `system` → `messages`** のプレフィックス一致で効くため、静的ツール配列の末尾に `"cache_control": {"type": "ephemeral"}` を置き、リクエスト間で配列順を変えないことが鉄則です。
+Anthropic は **`tools` -> `system` -> `messages`** の厳密な順序でプレフィックスをキャッシュします。静的な `tools` 配列の **最後** のツール（および静的な `system` プロンプト）に `"cache_control": {"type": "ephemeral"}` を設定すると、繰り返しターンでツール定義全体を通常入力トークン単価のほんの一部でキャッシュから読み出せます。
 
 ```python
 import anthropic
 
 client = anthropic.Anthropic()
-tool_schema = minify_schema_for_claude(UserLookupInput.model_json_schema())
 
 TOOLS = [
     {
         "name": "lookup_user",
-        "description": "USR-XXXXX形式で単一ユーザー情報を取得する。",
+        "description": "Fetch a single user record by USR-XXXXX ID.",
         "input_schema": tool_schema,
-        "cache_control": {"type": "ephemeral"},
+        "cache_control": {"type": "ephemeral"}, # 静的ツール末尾にキャッシュ境界を設定
     }
 ]
 
 response = client.messages.create(
     model="claude-sonnet-4-20250514",
     max_tokens=1024,
-    system=[{"type": "text", "text": "You are a concise internal support assistant.", "cache_control": {"type": "ephemeral"}}],
+    system=[
+        {
+            "type": "text",
+            "text": "You are a concise internal support assistant.",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ],
     tools=TOOLS,
     messages=[{"role": "user", "content": "Check billing status for USR-00412"}],
 )
+
+# テレメトリで Prompt Caching が有効か確認
 print(response.usage.cache_creation_input_tokens, response.usage.cache_read_input_tokens)
 ```
 
-## 3. `tool_result`（`is_error=True`）による安全な再試行
+ツールの順序と説明文はリクエスト間で完全に固定してください。配列を動的に並び替えたり説明文にタイムスタンプを埋め込んだりすると、毎回キャッシュプレフィックスが無効化されます。
+
+## 5. 検証ゲートウェイと自己修復 `tool_result` ループ
 
 ![Structured Error Recovery](/static/images/claude-api-function-calling-json-schema-optimization-error-handling.jpg)
 
-`UserLookupInput.model_validate(block.input)` が失敗したら、DBや外部APIへ流さずに `is_error: True` の `tool_result` で簡潔なエラー内容を返し、上限付き（例: 最大2回）でClaudeに引数を修正させます。
+`tool_use.input` をそのまま SQL や決済 SDK に渡してはいけません。まず Pydantic v2 で検証し、失敗した場合は `"is_error": True` を付けた `tool_result` ブロックで構造化エラーを返すことで、次のターンで Claude 自身に引数を修正させます（リトライ上限は2回程度に制限）。
+
+```python
+from pydantic import ValidationError
+
+def handle_tool_block(block) -> dict:
+    try:
+        args = UserLookupInput.model_validate(block.input)
+    except ValidationError as exc:
+        return {
+            "type": "tool_result",
+            "tool_use_id": block.id,
+            "is_error": True,
+            "content": f"Invalid arguments: {exc.errors(include_url=False)}",
+        }
+
+    result = fetch_user_from_db(args.user_id, scope=args.scope, limit=args.limit)
+    return {
+        "type": "tool_result",
+        "tool_use_id": block.id,
+        "content": result.model_dump_json(),
+    }
+```
 
 ## よくある質問
 
 <FAQ>
-  <Question>Claudeがサーバー上のPython関数を直接実行するのですか？</Question>
+  <Question>Claude がサーバー上の Python 関数を直接実行するのですか？</Question>
   <Answer>
-    いいえ。Claudeは `tool_use` JSONブロックを返すだけで、検証と実行、そして `tool_result` の返却はすべてアプリ側で行います。
+    いいえ。Claude は `tool_use` JSON ブロック（`id`、`name`、`input`）を出力するだけです。アプリケーション側でペイロードを検証し、ローカル関数や API 呼び出しを安全に実行したうえで `tool_result` メッセージを返します。
   </Answer>
 
-  <Question>Prompt Cachingのヒット率が0になる主な原因は？</Question>
+  <Question>1回の Claude リクエストで何個までツールを送るべきですか？</Question>
   <Answer>
-    `tools` や `system` 内にタイムスタンプやユーザー別IDを埋め込んでいる、ツール配列の順序が毎回変わる、またはプレフィックスが最小キャッシュ長に届いていないケースが大半です。
+    アクティブなツール一覧はスリムに保ってください（理想は1ターンあたり15〜20個未満）。50個以上のツールがある場合はワークフローステップ単位でグループ化・ルーティングしつつ、各ステップ内の静的ツール定義は固定して Prompt Caching が効く状態を維持します。
+  </Answer>
+
+  <Question>Prompt Caching のヒット率が突然ゼロになった原因は？</Question>
+  <Answer>
+    よくある原因は、`system` や `tools` の中に動的なタイムスタンプやユーザー別 ID を含めていること、ターン間で `tools` リストの並び順が変わっていること、またはキャッシュ対象のプレフィックス長がモデルの最小キャッシュトークン閾値を下回っていることです。
   </Answer>
 </FAQ>
 
@@ -112,26 +191,26 @@ print(response.usage.cache_creation_input_tokens, response.usage.cache_read_inpu
 <Quiz questions={
   [
     {
-      "question": "Anthropic Messages APIでリクエストごとに `tools` 配列の順番が変わるとPrompt Cachingが効かなくなる理由は？",
+      "question": "Anthropic Messages APIでリクエストごとに `tools` 配列を動的にシャッフルするとPrompt Cachingが壊れる理由は？",
       "options": [
-        "ツール名がアルファベット順でないとJSON Schemaが解釈できないため。",
-        "Prompt Cachingは `tools` → `system` → `messages` の厳密なプレフィックス一致で判定されるため、順序変更でキャッシュミスになる。",
-        "`cache_control` はツール1個限定のため。",
-        "Pydanticの `extra=\"forbid\"` が無効になるため。"
+        "ClaudeがJSON Schemaを解析するにはツールがアルファベット順である必要があるため。",
+        "Prompt Cachingは厳密なトークンプレフィックス（`tools` -> `system` -> `messages`）で一致判定するため、順序や文言が変わるとプレフィックスハッシュが変わりキャッシュミスになる。",
+        "`cache_control` はツールが1個だけのときにしか動作しないため。",
+        "ツールをシャッフルするとPydanticの `extra=\"forbid\"` が自動無効化されるため。"
       ],
       "correctAnswer": 1,
-      "explanation": "プレフィックスがバイト単位で一致して初めてキャッシュヒットするため、静的ツール定義の順序と文言を固定する必要があります。"
+      "explanation": "Anthropic の Prompt Caching はプレフィックス基準です。`cache_read_input_tokens` を安定ヒットさせるには `tools` と `system` をバイト単位で同一に保ちます。"
     },
     {
-      "question": "Claudeが返した `tool_use` 引数がPydantic v2検証に失敗した際の最適な対処は？",
+      "question": "Claudeが出力した `tool_use` ペイロードがPydantic v2検証に失敗したときの最もクリーンな回復方法は？",
       "options": [
-        "検証を飛ばしてそのままDBへ渡す。",
-        "簡潔な検証エラーを `is_error: true` の `tool_result` で返し、上限回数内でClaudeに自己修正させる。",
-        "Anthropic SDKクライアントを再起動する。",
-        "全モデルから `extra=\"forbid\"` を削除する。"
+        "未検証の辞書をそのままデータベースクエリへ渡す。",
+        "簡潔なPydantic検証エラーを含む `is_error: true` の `tool_result` ブロックを返し、上限リトライ回数内でClaudeに自己修正させる。",
+        "Anthropic Python SDKクライアントを再起動する。",
+        "全Pydanticモデルから `extra=\"forbid\"` を削除する。"
       ],
       "correctAnswer": 1,
-      "explanation": "エラー理由を `tool_result` で返すことで、下流システムを守りつつ引数だけ安全に修正させられます。"
+      "explanation": "簡潔な検証エラーを `tool_result`（`is_error=True`）で返すことで、下流システムを不正入力から守りつつ Claude に引数を修正させられます。"
     }
   ]
 } />

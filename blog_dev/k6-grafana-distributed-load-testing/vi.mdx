@@ -10,9 +10,9 @@ authors: ['default']
 category: Tech
 ---
 
-Chạy vòng lặp tải thử trên một laptop rất dễ che giấu hai lỗi lớn trên production: **máy sinh tải tự nghẽn cổng/CPU trước server** và **coordinated omission** (khi server chậm, vòng lặp VU đóng cũng tự giảm nhịp gửi).
+Kiểm thử API bằng `curl` hoặc vòng lặp trên một chiếc laptop duy nhất che giấu đúng hai chế độ lỗi thường đánh sập production: **bão hòa máy sinh tải phía client** (laptop cạn cổng ephemeral hoặc CPU trước khi backend kịp nóng máy) và **coordinated omission** (vòng lặp VU mô hình đóng tự chậm lại khi server phản hồi chậm, che mờ hiện tượng p99 sụp đổ).
 
-**Grafana k6** viết bằng Go kết hợp runtime JavaScript **Goja** gọn nhẹ (không dùng V8 hay thread JVM nặng), chạy phân tán trên Kubernetes qua **`k6-operator` (`kind: TestRun`)**, đẩy metric trực tiếp vào Prometheus qua Remote Write và gắn header W3C `traceparent` để lần theo request chậm trong Grafana Tempo.
+**Grafana k6** giải quyết cả hai. Viết bằng Go với runtime JavaScript nhúng **Goja** (không dùng thread V8/JVM nặng nề), k6 chạy hàng nghìn Virtual Users (VU) trên mỗi node, mở rộng ngang trên Kubernetes qua **`k6-operator` `TestRun` CRDs**, đẩy metric trực tiếp sang Prometheus/Mimir qua Remote Write và truyền header W3C `traceparent` thẳng vào Grafana Tempo.
 
 <AudioPlayer src="/static/audio/k6-grafana-distributed-load-testing-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
@@ -20,26 +20,40 @@ Chạy vòng lặp tải thử trên một laptop rất dễ che giấu hai lỗ
 
 ---
 
-## 1. Scenario Open-Model (`ramping-arrival-rate`) & Phân tuyến `exec`
+## 1. Scenario Open-Model vs. Closed-Model (và phân tuyến `exec` chuẩn)
 
 ![Kiến trúc Kiểm thử Tải Phân tán](/static/images/k6-grafana-distributed-load-testing-distributed-architecture.jpg)
 
 ![Cấu hình Scenarios và Thresholds](/static/images/k6-grafana-distributed-load-testing-scenarios-thresholds.jpg)
 
-Luôn khai báo `exec` riêng cho từng scenario (nếu bỏ qua, mọi scenario đều chạy `export default function()`), và dùng `SharedArray` để parse file fixture JSON một lần trong bộ nhớ dùng chung:
+| Executor | Mô hình | Thứ nó điều khiển | Ngữ cảnh tốt nhất |
+| :--- | :--- | :--- | :--- |
+| `constant-vus` / `ramping-vus` | Closed model | Số lượng VU đang hoạt động | Soak test & đường cơ sở tải ổn định |
+| `constant-arrival-rate` | **Open model** | Tốc độ vòng lặp/giây cố định bất kể thời gian phản hồi | Kiểm thử SLA thông lượng API thực tế |
+| `ramping-arrival-rate` | **Open model** | Đường cong tăng giảm RPS | Đột biến lưu lượng & tải flash-sale |
+
+Có một lỗi tinh vi trong k6 thường xuyên làm hỏng các script đa kịch bản: nếu bạn bỏ sót `exec` trên từng scenario, **mọi scenario đều chạy `export default function()`**, trộn lẫn lưu lượng duyệt hàng và thanh toán với nhau. Hãy gắn mỗi scenario với hàm export riêng bằng `exec`:
 
 ```javascript
+// load-test.js
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 import { Rate } from 'k6/metrics';
 import { SharedArray } from 'k6/data';
 
 const checkoutFailures = new Rate('checkout_failure_rate');
+
+// Parse một lần trong bộ nhớ Go dùng chung thay vì mỗi VU parse lại
 const users = new SharedArray('users', () => JSON.parse(open('./data/users.json')));
 
 export const options = {
   scenarios: {
-    catalog_browsing: { executor: 'constant-vus', exec: 'browseCatalog', vus: 100, duration: '3m' },
+    catalog_browsing: {
+      executor: 'constant-vus',
+      exec: 'browseCatalog',
+      vus: 100,
+      duration: '3m',
+    },
     checkout_spike: {
       executor: 'ramping-arrival-rate',
       exec: 'runCheckout',
@@ -47,7 +61,10 @@ export const options = {
       timeUnit: '1s',
       preAllocatedVUs: 50,
       maxVUs: 300,
-      stages: [{ duration: '1m', target: 50 }, { duration: '2m', target: 200 }],
+      stages: [
+        { duration: '1m', target: 50 },
+        { duration: '2m', target: 200 },
+      ],
     },
   },
   thresholds: {
@@ -64,34 +81,116 @@ export function browseCatalog() {
 
 export function runCheckout() {
   const user = users[__VU % users.length];
-  const res = http.post('https://api.example.com/v1/checkout', JSON.stringify({ userId: user.id }), {
-    headers: { 'Content-Type': 'application/json' },
-  });
-  checkoutFailures.add(!check(res, { 'checkout 201': (r) => r.status === 201 }));
+  const res = http.post(
+    'https://api.example.com/v1/checkout',
+    JSON.stringify({ userId: user.id, cartId: 'cart_9912' }),
+    { headers: { 'Content-Type': 'application/json' } }
+  );
+  const ok = check(res, { 'checkout 201': (r) => r.status === 201 });
+  checkoutFailures.add(!ok);
 }
 ```
 
-## 2. Chạy phân tán `TestRun`, Prometheus Remote Write & `traceparent`
+## 2. Chạy phân tán trên Kubernetes (`k6-operator` `TestRun`)
+
+Khi một node đơn lẻ chạm trần card mạng hoặc cổng ephemeral, hãy phân tán script trên nhiều pod Kubernetes bằng CRD hiện hành **`kind: TestRun`** của `k6-operator` (thay thế cho CRD `kind: K6` cũ):
+
+```yaml
+apiVersion: k6.io/v1alpha1
+kind: TestRun
+metadata:
+  name: checkout-spike-run
+  namespace: load-testing
+spec:
+  parallelism: 4
+  script:
+    configMap:
+      name: k6-test-scripts
+      file: load-test.js
+  arguments: --out experimental-prometheus-rw --tag testid=checkout-spike-4091
+  runner:
+    env:
+      - name: K6_PROMETHEUS_RW_SERVER_URL
+        value: http://prometheus.monitoring.svc:9090/api/v1/write
+      - name: K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM
+        value: "true"
+    resources:
+      requests:
+        cpu: "1"
+        memory: "1Gi"
+      limits:
+        cpu: "2"
+        memory: "2Gi"
+```
+
+## 3. Đẩy Metric sang Prometheus & Grafana (Lưu ý tên biến môi trường & tên Metric)
 
 ![Pipeline Metric Prometheus & Grafana](/static/images/k6-grafana-distributed-load-testing-prometheus-grafana.jpg)
 
+Hai chi tiết về k6 Prometheus Remote Write rất hay làm hỏng các script copy-paste:
+1. Tên biến môi trường đúng là **`K6_PROMETHEUS_RW_SERVER_URL`** (không phải `K6_PROMETHEUS_REMOTE_URL`).
+2. Prometheus phải được khởi chạy kèm `--web.enable-remote-write-receiver` (và `--enable-feature=native-histograms` nếu bạn bật `K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM=true`).
+
+```bash
+K6_PROMETHEUS_RW_SERVER_URL="http://localhost:9090/api/v1/write" \
+K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM="true" \
+k6 run -o experimental-prometheus-rw --tag testid="build-4091" load-test.js
+```
+
+```promql
+# 1. Số request mỗi giây theo mã trạng thái HTTP
+sum by (status) (rate(k6_http_reqs_total[30s]))
+
+# 2. Độ trễ p95 từ native histogram của k6 (đơn vị giây; nhân 1000 để ra ms)
+histogram_quantile(0.95, sum by (scenario) (rate(k6_http_req_duration_seconds[1m]))) * 1000
+
+# 3. Số Virtual User đang hoạt động (tên metric là k6_vus, không phải k6_vus_active)
+sum(k6_vus)
+```
+
+## 4. Liên kết Request chậm với OpenTelemetry (`traceparent`)
+
 ![Chẩn đoán Độ trễ bằng Tracing](/static/images/k6-grafana-distributed-load-testing-latency-profiling.jpg)
 
-- Trên Kubernetes, dùng CRD hiện hành **`kind: TestRun`** (`k6.io/v1alpha1`) thay cho `kind: K6` cũ.
-- Khi đẩy metric sang Prometheus, tên biến môi trường đúng là **`K6_PROMETHEUS_RW_SERVER_URL`** (bật `--web.enable-remote-write-receiver` trên Prometheus), metric số VU đang chạy là `k6_vus`, và bật `K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM="true"` để tính `histogram_quantile` chính xác trên Grafana.
-- Sinh `traceparent` bằng `crypto.randomBytes(16)` và `crypto.randomBytes(8)` (thay vì `Math.random()`), rồi chuyển `ArrayBuffer` sang chuỗi hex bằng `Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('')` (vì `k6/encoding` chỉ hỗ trợ Base64, không có `hexEncode`) để khớp trace trực tiếp trong Tempo/Jaeger.
+Khi độ trễ p99 tăng vọt dưới tải cao, metric chỉ cho biết *khi nào* chuyện đó xảy ra; còn distributed trace cho biết *truy vấn SQL nào hoặc khóa downstream nào* là thủ phạm. Hãy gắn header W3C `traceparent` ngẫu nhiên chuẩn mật mã (dùng `randomBytes` của `k6/crypto`, không dùng `Math.random()`) để các request k6 chậm hiện thẳng trong Grafana Tempo hoặc Jaeger:
+
+```javascript
+import http from 'k6/http';
+import crypto from 'k6/crypto';
+
+function toHex(buffer) {
+  return Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function makeTraceparent() {
+  const traceId = toHex(crypto.randomBytes(16));
+  const spanId = toHex(crypto.randomBytes(8));
+  return `00-${traceId}-${spanId}-01`;
+}
+
+export default function () {
+  http.get('https://api.example.com/v1/orders/recent', {
+    headers: { traceparent: makeTraceparent() },
+  });
+}
+```
 
 ## Câu hỏi thường gặp
 
 <FAQ>
-  <Question>Tại sao k6 nhẹ RAM hơn nhiều so với JMeter?</Question>
+  <Question>Tại sao k6 tốn ít bộ nhớ trên mỗi virtual user hơn Node.js hoặc JMeter?</Question>
   <Answer>
-    k6 viết bằng Go, chạy mỗi VU trên goroutine cùng JS runtime Goja gọn nhẹ thay vì mở thread OS nặng cho từng người dùng ảo như JMeter.
+    k6 được viết bằng Go và chạy mỗi Virtual User trên một goroutine siêu nhẹ với runtime JS Goja nhúng thay vì mở thread hệ điều hành (JMeter) hay runtime trình duyệt/Node nặng nề. Kết hợp với `SharedArray` cho các file fixture JSON/CSV lớn để dữ liệu chỉ được parse một lần trong bộ nhớ dùng chung.
   </Answer>
 
-  <Question>Làm sao để CI tự báo fail khi độ trễ k6 vượt SLO?</Question>
+  <Question>Tại sao bài test `ramping-arrival-rate` của tôi đạt RPS thấp hơn mức cấu hình?</Question>
   <Answer>
-    Khai báo `thresholds` trong `options`; khi bất kỳ ngưỡng nào không đạt, `k6 run` tự thoát với mã lỗi khác 0 (`99`) làm dừng pipeline CI.
+    Hãy kiểm tra log k6 xem có thông báo `"Insufficient VUs, reached maxVUs"` (`dropped_iterations`) hay không. Khi server đích chậm đi, open-model executor cần nhiều VU đồng thời hơn để giữ đúng tốc độ gửi mục tiêu; hãy tăng `maxVUs` hoặc tăng `parallelism` trong `k6-operator`.
+  </Answer>
+
+  <Question>Làm sao để CI build tự báo fail khi độ trễ k6 vượt SLO?</Question>
+  <Answer>
+    Định nghĩa `thresholds` trong `options` (ví dụ `'http_req_duration': ['p(95)<250']`, `'http_req_failed': ['rate<0.01']`). Bất cứ khi nào có ngưỡng bị vi phạm, `k6 run` sẽ thoát với mã lỗi khác 0 (`99`), tự động làm fail job CI.
   </Answer>
 </FAQ>
 
@@ -100,26 +199,26 @@ export function runCheckout() {
 <Quiz questions={
   [
     {
-      "question": "Tại sao nên dùng `ramping-arrival-rate` thay cho `ramping-vus` khi kiểm tra API có chịu nổi 200 RPS lúc độ trễ tăng cao?",
+      "question": "Tại sao nên dùng `ramping-arrival-rate` thay cho `ramping-vus` khi kiểm tra API có giữ vững 200 RPS khi độ trễ tăng đột biến hay không?",
       "options": [
-        "`ramping-vus` không hỗ trợ HTTP POST.",
-        "`ramping-arrival-rate` là open-model giữ đúng nhịp 200 lượt/giây bất kể server phản hồi chậm, tránh hiện tượng coordinated omission.",
-        "`ramping-arrival-rate` tự tắt `thresholds`.",
-        "`ramping-vus` không chạy được trên Kubernetes."
+        "`ramping-vus` không hỗ trợ request HTTP POST.",
+        "`ramping-arrival-rate` là open-model executor tiếp tục phát 200 vòng lặp/giây ngay cả khi độ trễ backend tăng, tránh hiện tượng coordinated omission.",
+        "`ramping-arrival-rate` tự động tắt `thresholds`.",
+        "`ramping-vus` không thể chạy trên Kubernetes."
       ],
       "correctAnswer": 1,
-      "explanation": "Vòng lặp VU đóng tự chậm lại khi server chậm, che giấu tình trạng dồn hàng đợi thật."
+      "explanation": "Trong vòng lặp VU mô hình đóng, server phản hồi chậm sẽ làm chậm nhịp VU gửi request mới, vô tình che giấu tình trạng ùn ứ hàng đợi."
     },
     {
-      "question": "Trong script k6 có hai scenario `catalog_browsing` và `checkout_spike`, chuyện gì xảy ra nếu quên đặt thuộc tính `exec`?",
+      "question": "Trong một script k6 đa kịch bản có `catalog_browsing` và `checkout_spike`, chuyện gì xảy ra nếu bạn quên đặt thuộc tính `exec` cho từng scenario?",
       "options": [
-        "k6 báo lỗi cú pháp ngay lúc khởi động.",
-        "Cả hai scenario đều gọi `export default function()`, làm trộn lẫn lưu lượng thay vì tách riêng từng luồng.",
-        "Chỉ scenario đầu tiên chạy.",
-        "k6 tự chạy mọi hàm theo thứ tự bảng chữ cái."
+        "k6 từ chối khởi chạy và báo lỗi cú pháp.",
+        "Cả hai scenario đều gọi `export default function()`, trộn lẫn hai tải công việc thay vì cô lập mỗi scenario vào hàm riêng.",
+        "Chỉ scenario đầu tiên được thực thi.",
+        "k6 tự chạy mọi hàm export theo thứ tự bảng chữ cái."
       ],
       "correctAnswer": 1,
-      "explanation": "Cần khai báo `exec` rõ ràng cho từng scenario để gán đúng hàm export tương ứng."
+      "explanation": "Hãy đặt `exec: 'browseCatalog'` và `exec: 'runCheckout'` trên từng scenario để k6 định tuyến mỗi hồ sơ tải tới đúng hàm export của nó."
     }
   ]
 } />

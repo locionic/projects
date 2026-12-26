@@ -1,7 +1,7 @@
 ---
 title: "Node.jsマイクロサービスのPact V4コントラクトテスト（2026）: Provider Statesとcan-i-deploy"
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["testing", "nodejs", "microservices"]
 draft: false
 featured: true
@@ -11,19 +11,22 @@ authors: ['default']
 category: Tech
 ---
 
-APIの互換性確認のためだけに12個のマイクロサービスを共有ステージングへ立ち上げる運用は遅くて不安定です。**Pact V4のコンシューマ駆動契約テスト**なら、コンシューマが実際に使うフィールドだけをローカルモックに対して契約化し、プロバイダが `stateHandlers` で独立検証した結果を **Pact Broker** と `can-i-deploy` でデプロイゲートに組み込めます。
+`OrderService` が `CheckoutWeb` の期待通り `{ id, status }` を返し続けているか確認するだけのために、共有ステージング環境へ12個のマイクロサービスを立ち上げる運用は遅く、コストが高く、慢性的に不安定です。誰かがステージングDBをリセットすれば無関係な理由でテストが落ち、チームは赤いビルドのままマージする癖がついてしまいます。
+
+**Pact V4によるコンシューマ駆動コントラクトテスト**はその密結合を断ち切ります。コンシューマはローカルのPactモックサーバーに対して依存するフィールドだけを定義し、生成した契約を **Pact Broker** に公開します。プロバイダ側は決定論的な **Provider Stateハンドラ** を使って自身のコード上で契約をローカル再生し、`can-i-deploy` が本番ロールアウト前のゲートとして機能します。
 
 <AudioPlayer src="/static/audio/contract-testing-pact-nodejs-microservices-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
 ---
 
-## 1. Pact V4 Fluent API によるコンシューマ契約テスト
+## 1. Pact V4 実際の Fluent API によるコンシューマ契約テスト
 
 ![Consumer-Driven Contract Testing Architecture](/static/images/contract-testing-pact-nodejs-microservices-consumer-driven.jpg)
 
-`@pact-foundation/pact` v12+ の `PactV4` では、V3形式のオブジェクト引数ではなく同期的なFluentビルダーチェーン＋ `.executeTest(...)` を使用します。
+`@pact-foundation/pact` v12+（`PactV4`）への移行でよくある誤りは、`provider.addInteraction({...})` にV3形式の設定オブジェクトを渡してしまうことです。**`PactV4` は同期的なFluentビルダーチェーン**を採用し、末尾を `.executeTest(async (mockServer) => ...)` で閉じます。
 
 ```typescript
+// tests/contracts/user-service.pact.test.ts
 import path from 'node:path';
 import { PactV4, MatchersV3 } from '@pact-foundation/pact';
 import { fetchUserProfile } from '../../src/clients/userClient';
@@ -42,10 +45,12 @@ describe('UserService HTTP Contract', () => {
       .addInteraction()
       .given('user 101 exists')
       .uponReceiving('a request for user profile 101')
-      .withRequest('GET', '/api/v1/users/101', (b) => b.headers({ Accept: 'application/json' }))
-      .willRespondWith(200, (b) => {
-        b.headers({ 'Content-Type': 'application/json' });
-        b.jsonBody({
+      .withRequest('GET', '/api/v1/users/101', (builder) => {
+        builder.headers({ Accept: 'application/json' });
+      })
+      .willRespondWith(200, (builder) => {
+        builder.headers({ 'Content-Type': 'application/json' });
+        builder.jsonBody({
           id: integer(101),
           name: string('Jane Doe'),
           email: regex(/^[^@]+@[^@]+\.[^@]+$/, 'jane.doe@example.com'),
@@ -55,36 +60,144 @@ describe('UserService HTTP Contract', () => {
       .executeTest(async (mockServer) => {
         const user = await fetchUserProfile(mockServer.url, 101);
         expect(user.id).toBe(101);
+        expect(user.role).toBe('admin');
       });
   });
 });
 ```
 
-KafkaやSQS等の非同期イベントでは旧 `MessageConsumerPact` ではなく `provider.addAsynchronousInteraction()` を使います。
+### 非同期イベント契約（`addMessageInteraction` / `addAsynchronousInteraction`）
 
-## 2. 柔軟なMatcher・Provider検証・`can-i-deploy`
+`PactV4` でKafka/RabbitMQ/SQSイベントを扱う場合は、旧来の `MessageConsumerPact` クラスではなく `addAsynchronousInteraction()` を使用します。
+
+```typescript
+// tests/contracts/order-events.pact.test.ts
+import path from 'node:path';
+import { PactV4, MatchersV3, synchronousBodyHandler } from '@pact-foundation/pact';
+import { parseOrderCreatedEvent } from '../../src/events/orderConsumer';
+
+const provider = new PactV4({
+  consumer: 'NotificationService',
+  provider: 'OrderEventProducer',
+  dir: path.resolve(process.cwd(), 'pacts'),
+});
+
+describe('OrderCreated Async Contract', () => {
+  it('consumes a valid OrderCreated payload', async () => {
+    await provider
+      .addAsynchronousInteraction()
+      .given('order ORD-4004 was created')
+      .expectsToReceive('an OrderCreated event')
+      .withJSONContent({
+        orderId: MatchersV3.regex(/^ORD-\d{4,}$/, 'ORD-4004'),
+        amount: MatchersV3.decimal(149.99),
+        customerEmail: MatchersV3.string('customer@example.com'),
+      })
+      .executeTest(synchronousBodyHandler((payload) => {
+        const event = parseOrderCreatedEvent(payload);
+        expect(event.orderId).toBe('ORD-4004');
+      }));
+  });
+});
+```
+
+## 2. 壊れにくいMatcherの設計（過剰仕様を避ける）
 
 ![Consumer Expectations Matching Engine](/static/images/contract-testing-pact-nodejs-microservices-consumer-expectations.jpg)
 
+コンシューマテストでは **ポステルの法則** に従います。
+- **固定のフィクスチャ値ではなく型・パターンを検証する:** `MatchersV3.eachLike()`、`integer()`、`decimal()`、`regex()` を使い、DBのIDやタイムスタンプが変わってもプロバイダ検証が壊れないようにします。
+- **コンシューマが実際に読むフィールドだけを含める:** `UserService` が18フィールドを返していても `OrderWebClient` が `id`・`email`・`role` しか使わないなら、残り15フィールドは契約に含めずプロバイダが自由に進化できるようにします。
+
+## 3. プロバイダ検証と State Handlers
+
 ![Provider Verification Workflow](/static/images/contract-testing-pact-nodejs-microservices-provider-verification.jpg)
+
+プロバイダ側では、ローカル起動したExpress/Fastify/NestJSインスタンス（テストDBまたはリポジトリスタブ接続）に対して `Verifier` を実行し、すべての `.given('...')` 状態文字列を `stateHandlers` コールバックへ紐づけます。
+
+```typescript
+// tests/contracts/provider.verify.test.ts
+import { Verifier } from '@pact-foundation/pact';
+import { createServer } from '../../src/app';
+import { seedUser, resetTestDb } from '../helpers/db';
+
+describe('UserService Provider Verification', () => {
+  it('honors all published consumer contracts', async () => {
+    const server = await createServer();
+    await server.listen({ port: 0 });
+    const address = server.server.address();
+    const port = typeof address === 'object' && address ? address.port : 3001;
+
+    try {
+      await new Verifier({
+        provider: 'UserService',
+        providerBaseUrl: `http://127.0.0.1:${port}`,
+        pactBrokerUrl: process.env.PACT_BROKER_BASE_URL!,
+        pactBrokerToken: process.env.PACT_BROKER_TOKEN,
+        consumerVersionSelectors: [
+          { mainBranch: true },
+          { deployedOrReleased: true },
+        ],
+        publishVerificationResult: Boolean(process.env.CI),
+        providerVersion: process.env.GIT_SHA ?? 'local-dev',
+        providerVersionBranch: process.env.GIT_BRANCH ?? 'local',
+        stateHandlers: {
+          'user 101 exists': async () => {
+            await resetTestDb();
+            await seedUser({ id: 101, name: 'Jane Doe', email: 'jane@example.com', role: 'admin' });
+          },
+        },
+      }).verifyProvider();
+    } finally {
+      await server.close();
+    }
+  });
+});
+```
+
+## 4. Pact Broker と `can-i-deploy` CIゲート
 
 ![Pact Broker and can-i-deploy CI Gate](/static/images/contract-testing-pact-nodejs-microservices-pact-broker-can-i-deploy.jpg)
 
-- コンシューマが実際に読むフィールドのみを `eachLike` や `regex` などの型Matcherで定義し、過剰制約を避けます。
-- プロバイダ側では `Verifier` に `consumerVersionSelectors: [{ mainBranch: true }, { deployedOrReleased: true }]` と `stateHandlers` を渡してローカル検証します。
-- CIのリリース直前に `pact-broker can-i-deploy --pacticipant UserService --version "$GITHUB_SHA" --to-environment production` を実行し、本番稼働中コンシューマとの互換性を保証してから `record-deployment` を記録します。
+サービスの新バージョンを本番へデプロイする前に、`pact-broker can-i-deploy` でPact Brokerの検証マトリクスを照会します。
+
+```bash
+# 1. コンシューマCIがgit SHAとブランチ付きでpactを公開
+pact-broker publish ./pacts \
+  --consumer-app-version "$GITHUB_SHA" \
+  --branch "$GITHUB_REF_NAME"
+
+# 2. デプロイ前ゲートで対象環境との検証済み互換性をチェック
+pact-broker can-i-deploy \
+  --pacticipant UserService \
+  --version "$GITHUB_SHA" \
+  --to-environment production
+
+# 3. ロールアウト成功直後にデプロイ実績を記録
+pact-broker record-deployment \
+  --pacticipant UserService \
+  --version "$GITHUB_SHA" \
+  --environment production
+```
+
+このフローにより、本番稼働中のコンシューマがまだ依存しているフィールドを壊す変更は、新コンテナへトラフィックが流れる*前*に確実にブロックされます。
 
 ## よくある質問
 
 <FAQ>
-  <Question>Pactを導入すればE2Eテストは不要になりますか？</Question>
+  <Question>PactはE2Eテストを完全に置き換えますか？</Question>
   <Answer>
-    いいえ。Pactはサービス間のAPI/イベント契約を高速に守る仕組みです。重要なユーザー導線（認証・決済）には薄いPlaywrightスモークテストを残す構成が現実的です。
+    いいえ。Pactは共有ステージングクラスタなしでサービス間のAPI・イベントペイロード互換性を数秒で検証します。重要なユーザー導線（決済・認証）には薄いPlaywright E2Eスモークスイートを残し、サービス間スキーマ互換性の保証をPactに任せるのが最適です。
   </Answer>
 
-  <Question>Pactを使わない方がよいケースは？</Question>
+  <Question>Pactを使わない方がよいのはどんな場合ですか？</Question>
   <Answer>
-    外部不特定多数のクライアント向け公開API（OpenAPIスキーマ検証が適切）や、単一モノリス内の型共有（TypeScript / tRPCで十分）では不要です。
+    コンシューマを制御できない外部公開API（代わりにOpenAPIスキーマ検証を使用）や、TypeScript型やtRPCでコンパイル時に契約を強制できる単一モノリスでは不要です。
+  </Answer>
+
+  <Question>古いモバイル・Webクライアントを壊さずにAPIを進化させるにはどう機能しますか？</Question>
+  <Answer>
+    `consumerVersionSelectors` で `deployedOrReleased: true` を指定すると、プロバイダは本番環境に現在デプロイされている全コンシューマ版に対して検証を実行するため、安全なExpand-and-Contract方式のAPI変更が強制されます。
   </Answer>
 </FAQ>
 
@@ -93,26 +206,26 @@ KafkaやSQS等の非同期イベントでは旧 `MessageConsumerPact` ではな�
 <Quiz questions={
   [
     {
-      "question": "コンシューマ契約に「実際に読むレスポンスフィールドだけ」を記述すべき理由は？",
+      "question": "Pactコンシューマ契約に「コンシューマが実際に読むレスポンスフィールドの部分集合だけ」を指定すべき理由は？",
       "options": [
-        "Pact V4のJSON上限が5フィールドだから。",
-        "未使用フィールドの変更で無関係なコンシューマ契約が壊れる誤検知を防ぎ、プロバイダの独立進化を保つため。",
-        "プロバイダは余分なフィールドを返せないため。",
-        "`can-i-deploy` を無効化するため。"
+        "Pact V4ではJSONペイロードが最大5フィールドに制限されているため。",
+        "未使用フィールドを省くことで、このコンシューマが依存していないフィールドをプロバイダが追加・削除しても誤検知で検証が落ちないため。",
+        "プロバイダはHTTPレスポンスに余分なフィールドを返せないため。",
+        "`can-i-deploy` チェックが無効化されるため。"
       ],
       "correctAnswer": 1,
-      "explanation": "最小契約に留めることで疎結合を維持できます。"
+      "explanation": "最小限のコンシューマ契約によりサービス間の疎結合が保たれ、プロバイダは無関係なコンシューマを壊さずに未使用フィールドを自由に進化させられます。"
     },
     {
-      "question": "`pact-broker can-i-deploy --pacticipant UserService --version $SHA --to-environment production` は何を確認しますか？",
+      "question": "`pact-broker can-i-deploy --pacticipant UserService --version $SHA --to-environment production` は何を検証しますか？",
       "options": [
-        "Kubernetesの空きCPU容量。",
-        "`UserService@$SHA` が本番環境に現在デプロイされている全コンシューマ版との契約検証に合格しているか。",
-        "Playwrightのビジュアル差分。",
-        "DBマイグレーションの完了状態。"
+        "KubernetesにPodをスケジュールできる十分なCPUがあること。",
+        "Brokerマトリクス上で、`UserService@$SHA` と現在 `production` にデプロイされている全コンシューマ版との契約検証がすべて合格していること。",
+        "Playwrightのビジュアルスナップショットがすべて一致していること。",
+        "データベースマイグレーションがすでに完了していること。"
       ],
       "correctAnswer": 1,
-      "explanation": "Brokerの互換性マトリクスを参照して破壊的リリースを未然にブロックします。"
+      "explanation": "`can-i-deploy` はリリース前にPact Brokerの互換性マトリクスと記録済みの本番稼働バージョンを照合します。"
     }
   ]
 } />

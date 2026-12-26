@@ -1,7 +1,7 @@
 ---
 title: "PlaywrightとCypressのパフォーマンスとメモリ比較（2026）: CI速度とワーカーRAM"
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["playwright", "cypress", "testing", "benchmarks", "performance"]
 draft: false
 featured: true
@@ -11,11 +11,11 @@ authors: ['default']
 category: Tech
 ---
 
-500テスト規模のE2EスイートでGitHub Actionsの4 GBランナーがOOM落ちするとき、主因は設計にあります。**Cypressはアプリと同じブラウザタブ内にランナーを注入**してスナップショットを保持しがちですが、**PlaywrightはCDP WebSocket経由でプロセス外から制御**し、軽量な `BrowserContext` でテストを分離します。
+500テスト規模のE2EスイートでGitHub Actionsの4 GBランナーがOOM落ちするとき、主因は設計にあります。**Cypressはアプリと同じブラウザタブ内にテストランナーを直接注入**し、同じV8ヒープを共有しながら連続スペック間でDOMスナップショットを保持しがちですが、**PlaywrightはCDP WebSocket経由でプロセス外からブラウザを制御**し、軽量なシークレット `BrowserContext` でテストを分離します。
 
-複数ワーカーのCIでは、この差がワーカーあたりのピークRSS削減と実行時間短縮につながります。
+複数ワーカーのCI実行では、この境界設計によりワーカーあたりのピークRSSメモリがおおよそ半減し、数百アサーションを超えるスイートでは全体の実行時間も約20〜50%短縮されるのが一般的です。
 
-> **ベンチマークの注意点:** 小規模スイートを1ワーカーで回す場合は差が小さく、ローカルのGUIコマンドログはCypressが手軽です。並列ワーカー数が増えたりマルチタブOAuthを検証したりするとPlaywrightの優位が広がります。
+> **ベンチマークの注意点:** 小規模なフロントエンドスイートを1ワーカーで回す場合は両者の実行時間は近く、ローカルでの対話的なコマンドログ・スナップショット確認はCypressの方が依然として手軽です。Playwrightの優位性は複数ワーカー並列化やマルチタブOAuthフローの検証で大きく広がります。
 
 <AudioPlayer src="/static/audio/playwright-vs-cypress-performance-benchmark-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
@@ -32,21 +32,27 @@ category: Tech
 
 ---
 
-## 1. なぜCIでCypressがメモリ逼迫しやすいのか
+## 1. なぜCIでCypressが先にメモリ逼迫しやすいのか
 
 ![Browser Automation CI Overhead](/static/images/playwright-vs-cypress-performance-benchmark-ci-overhead.jpg)
 
 | 項目 | Playwright | Cypress |
 | :--- | :--- | :--- |
 | **ランナー配置** | プロセス外のNode.js（CDP/WebSocket） | ブラウザタブ内（アプリと同居） |
-| **分離単位** | 軽量な `BrowserContext` | タブ/ブラウザリセット（ログにスナップショット保持） |
-| **通信傍受** | プロトコル/ブラウザ層 | ローカルNode.jsプロキシ経由 |
-| **マルチタブ** | ネイティブ対応 | `cy.origin()` 等の制約あり |
-| **ローカル確認** | Trace Viewer | インタラクティブなコマンドログ |
+| **テスト分離** | 単一ブラウザプロセス内の新規 `BrowserContext` | タブ/ブラウザリセット（コマンドログにスナップショット保持） |
+| **通信傍受** | ブラウザ/プロトコル層のルートハンドラ | ローカルNode.jsプロキシ経由 |
+| **マルチタブ / クロスオリジン** | ネイティブ対応 | `cy.origin()` が必要でタブ制約あり |
+| **ローカル視覚デバッグ** | Trace Viewer（`npx playwright show-trace`） | DOMスナップショット付き対話GUIコマンドログ |
 
-## 2. 計測の落とし穴と設定
+Cypressでは明示的にメモリ上限を抑えない限り、長時間の連続実行で切り離されたDOM参照やスナップショットバッファがV8ヒープに蓄積します。Playwrightはブラウザバイナリを共有しつつCookie・`localStorage`・キャッシュを `BrowserContext` ごとに分離するため、数百スペックを回してもワーカーRSSが平坦に保たれます。
 
-`npx playwright test` を起動するラッパースクリプト内で `process.memoryUsage().rss` を記録しても、親プロセスのRAMしか見えません。実メモリ負荷はcgroup・`docker stats`・子プロセスツリーのRSS合計で計測してください。
+## 2. 実行速度: プロトコルと並列実行
+
+![Architecture Speed Benchmarks](/static/images/playwright-vs-cypress-performance-benchmark-architecture-speed.jpg)
+
+CI環境では次の2点の実務差が表れます。
+- **操作可能性（Actionability）待機:** Playwrightはブラウザ内のリトライキューを連結するのではなく、プロトコル接続越しに準備完了チェックを登録します。
+- **無料のワーカーシャーディング:** Playwrightは標準で並列ワーカーと `--shard=1/4` によるCIマシン分散に対応します。Cypressで均等な並列分散を行うには独自分割スクリプトや有料オーケストレーションが必要になるケースが多いです。
 
 ```typescript
 // playwright.config.ts
@@ -59,14 +65,52 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   use: {
     baseURL: 'https://app.example.com',
-    trace: 'on-first-retry',
+    trace: 'on-first-retry',      // 成功時の全トレース記録を避ける
     screenshot: 'only-on-failure',
   },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
 });
 ```
 
+```typescript
+// cypress.config.ts（CI向け省メモリ設定）
+import { defineConfig } from 'cypress';
+
+export default defineConfig({
+  e2e: {
+    baseUrl: 'https://app.example.com',
+    testIsolation: 'strict',
+    numTestsKeptInMemory: 0,
+    experimentalMemoryManagement: true,
+  },
+});
+```
+
+## 3. 親スクリプトではなく実際のブラウザ・ワーカーメモリを計測する
+
+プロファイリングでよくある誤りは、Nodeのラッパーから `playwright test` や `cypress run` を起動して *ラッパー側* の `process.memoryUsage().rss` を記録してしまうことです。これでは親プロセスのRAMしか見えません。負荷実行中の実メモリはOS・Dockerテレメトリ（`docker stats`、cgroupの `memory.peak`、`/proc` の子プロセスRSS合計）で計測してください。
+
 ![Memory Profiling Graphs](/static/images/playwright-vs-cypress-performance-benchmark-memory-profiling.jpg)
+
+## 4. CIコスト試算と移行判断
+
+```typescript
+function estimateMonthlyRunnerCost(
+  runsPerMonth: number,
+  minutesPerRun: number,
+  ratePerMinute: number
+): number {
+  return runsPerMonth * minutesPerRun * ratePerMinute;
+}
+
+// 例: 月1,000回実行・$0.008/分の場合
+const cypressCost = estimateMonthlyRunnerCost(1000, 16, 0.008);
+const playwrightCost = estimateMonthlyRunnerCost(1000, 9, 0.008);
+console.log({ cypressCost, playwrightCost, saved: cypressCost - playwrightCost });
+```
+
+- **Cypressを維持すべき場合:** スイートが小規模でCIが安定して緑を保っており、チームが対話ランナーやコンポーネントプラグインを強く活用している場合。
+- **Playwrightへ移行すべき場合:** CIでのOOM強制終了、クロスオリジン・マルチタブ認証フロー、WebKitカバレッジ、並列ランナーコストの増大に悩まされている場合。
 
 ## 知識を確認する（インタラクティブクイズ）
 
@@ -102,12 +146,17 @@ export default defineConfig({
 <FAQ>
   <Question>CIではPlaywrightの方が速いですか？</Question>
   <Answer>
-    複数ワーカー・複数ページのスイートでは、分離コストとシャーディング対応によりPlaywrightが有利になるケースが多いです。
+    複数ワーカー・複数ページのスイートでは、`BrowserContext` 分離と外部オーケストレーション不要の標準シャーディングによりPlaywrightが有利になるケースが多いです。
   </Answer>
 
   <Question>GitHub ActionsでCypressのOOMを減らすには？</Question>
   <Answer>
-    `numTestsKeptInMemory: 0` と `experimentalMemoryManagement: true` を設定し、シャード分割や `NODE_OPTIONS=--max-old-space-size=4096` を検討してください。
+    `numTestsKeptInMemory: 0` と `experimentalMemoryManagement: true` を設定し、スペックを小さなCIシャードへ分割したうえで、必要に応じて `NODE_OPTIONS=--max-old-space-size=4096` を引き上げてください。
+  </Answer>
+
+  <Question>既存のCypressスイートをPlaywrightへ移行すべきですか？</Question>
+  <Answer>
+    CIのOOM障害、マルチタブ認証フロー、WebKit不足、またはランナーコストが書き換え工数を上回るなら移行を検討してください。そうでなければメモリ設定を最適化して開発を継続するのが合理的です。
   </Answer>
 </FAQ>
 

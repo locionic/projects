@@ -2,21 +2,23 @@
 title: "vLLM vs Ollama（2026）: ローカルLLMスループット・GQA KVキャッシュ計算・並行処理比較"
 images: ['/static/images/vllm-vs-ollama-local-llm-benchmarking.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["ai", "ollama", "benchmarking", "ai-tools"]
 draft: false
 featured: true
-summary: "2026年版のvLLMとOllama比較: PagedAttention＋連続バッチング対llama.cpp GGUF、GQAに基づく正確なKVキャッシュVRAM計算、公平な並行ベンチマーク手法。"
+summary: "2026年版のvLLMとOllama比較: PagedAttention連続バッチング対llama.cpp GGUFの扱いやすさ、GQAに基づく正確なKVキャッシュVRAM計算、再現可能な並行ベンチマーク手法。"
 authors: ['default']
 category: Tech
 ---
 
-単一リクエストだけで **vLLM** と **Ollama** を比べると本質を見誤ります。同時接続 `1` なら `llama.cpp` ベースのOllamaは高速で10秒で導入できますが、**複数クライアントが同時に同じGPUへアクセスした瞬間**にアーキテクチャ差が表面化します。
+単一ユーザーのプロンプトだけで **vLLM** と **Ollama** を比較すると本質を見誤ります。同時接続 `1` の条件では、Ollama の `llama.cpp` GGUF バックエンドはトークン遅延の面で同等に高速であり、macOS・Windows・Linux のいずれでも10秒で導入できます。両者の差が一気に開くのは、**複数の同時ユーザー** が同じGPUへアクセスした瞬間です。
 
-<Callout type="idea" title="⚡ 要点: vLLMとOllamaの使い分け">
-- **Ollama向き:** ローカル開発、Apple Silicon Mac（Metal）、1〜4並行程度の小規模ツール。単一バイナリでGGUF量子化モデルを即実行。
-- **vLLM向き:** Linux + NVIDIA/AMD GPUでの本番マルチテナントAPI。PagedAttention・連続バッチング・Prefix Cachingで総スループットを最大化。
-- **VRAM挙動:** vLLMは起動時に `--gpu-memory-utilization`（既定 `0.90`）をKVキャッシュプールとして事前確保します。
+Ollama は開発者体験と単一ワークステーション／低並行度での提供（`OLLAMA_NUM_PARALLEL`）向けに設計されているのに対し、**vLLM** は **PagedAttention**、**連続イテレーション単位バッチング（continuous iteration-level batching）**、**chunked prefill**、**automatic prefix caching** を軸に、数十本の同時ストリームで NVIDIA/AMD のデータセンターGPUを飽和させるためのサーバーエンジンです。
+
+<Callout type="idea" title="⚡ 要点: vLLM vs Ollama | どちらを使うべきか">
+- **Ollama を使うべき場面:** ローカル開発、Apple Silicon MacBook（Metal）、オフラインコーディング支援、小規模な社内ツール（1〜4並行ストリーム）。CUDA設定不要、単一バイナリ、GGUF量子化を標準サポート。
+- **vLLM を使うべき場面:** Linux + NVIDIA/AMD GPU 上のマルチテナント本番API。連続バッチング＋PagedAttention＋Prefix Caching により、メモリ帯域律速のデコード工程を高スループット化。
+- **VRAM の挙動:** vLLM は起動時に `--gpu-memory-utilization`（既定 `0.90`）の VRAM を KV キャッシュページプールとして事前確保します。Ollama はロードしたモデル単位で確保し、`OLLAMA_KEEP_ALIVE` 経過後に解放します。
 </Callout>
 
 <AudioPlayer src="/static/audio/vllm-vs-ollama-local-llm-benchmarking-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
@@ -43,27 +45,51 @@ category: Tech
 
 ---
 
-## 1. GQAを踏まえた正確なKVキャッシュVRAM計算
+## 1. アーキテクチャの違いと GQA に基づく正確な KV キャッシュ計算
 
 ![Inference Engine Architecture](/static/images/vllm-vs-ollama-local-llm-benchmarking-architecture.jpg)
 
-Llama 3 / 3.1 8B のKVキャッシュ見積もりでありがちな誤りが、クエリヘッド数 `32` を入れてしまうことです。実際には **GQA（8 KVヘッド）** のため、32ストリーム × 4,096トークン（BF16）のKVキャッシュは `16 GB` ではなく **`4.00 GB`** です。
+自己回帰デコードは **メモリ帯域律速（memory-bandwidth bound）** です。1トークン生成するたびにモデルの全重みを VRAM から読み込みます。1ユーザーだけを処理すると GPU の Tensor Core の大半は遊休状態になりますが、16〜64本の同時デコードステップをバッチ処理すれば、1回の重み読み込みを全アクティブ要求で再利用でき、計算能力または **KVキャッシュ VRAM** の上限に達するまで総トークン/秒を伸ばせます。
+
+Llama 3 / 3.1 8B の KV キャッシュ VRAM を見積もる際によくある計算ミスに注意してください。このモデルは **Grouped Query Attention（GQA）** を採用しており、**8個の KV ヘッド** を使います（32個のクエリヘッドではありません）。`32` を代入すると VRAM を4倍過大評価してしまいます。
 
 ```python
-def calculate_kv_cache_gb(num_layers: int, num_kv_heads: int, head_dim: int, seq_len: int, batch_size: int, bytes_per_elem: int = 2) -> float:
-    return (2 * num_layers * num_kv_heads * head_dim * seq_len * batch_size * bytes_per_elem) / (1024 ** 3)
+def calculate_kv_cache_gb(
+    num_layers: int,
+    num_kv_heads: int,   # 総クエリヘッド数ではなく KV ヘッド数（GQA）を指定!
+    head_dim: int,
+    seq_len: int,
+    batch_size: int,
+    bytes_per_elem: int = 2,  # FP16 / BF16（FP8 KV キャッシュなら 1）
+) -> float:
+    # 各層に Key と Value の 2 テンソル
+    total_bytes = 2 * num_layers * num_kv_heads * head_dim * seq_len * batch_size * bytes_per_elem
+    return total_bytes / (1024 ** 3)
 
-# Llama 3.1 8B (32層, 8 KVヘッド, head_dim=128) => 4.00 GB
-print(f"{calculate_kv_cache_gb(32, 8, 128, 4096, 32, 2):.2f} GB")
+# Llama 3.1 8B: 32層, 8 KVヘッド (GQA), head_dim=128
+# 32同時ストリーム x 4,096トークン（BF16）= 4.00 GB KVキャッシュ
+kv_gb = calculate_kv_cache_gb(
+    num_layers=32,
+    num_kv_heads=8,
+    head_dim=128,
+    seq_len=4096,
+    batch_size=32,
+    bytes_per_elem=2,
+)
+print(f"Llama 3.1 8B KV cache (32 streams x 4k ctx, BF16): {kv_gb:.2f} GB")
 ```
 
-## 2. vLLMとOllamaの実運用起動設定
+## 2. vLLM が並行処理をスケールさせる仕組み（PagedAttention + Prefix Caching）
 
 ![vLLM PagedAttention KV Cache](/static/images/vllm-vs-ollama-local-llm-benchmarking-pagedattention.jpg)
 
-![Ollama & Llama.cpp Architecture](/static/images/vllm-vs-ollama-local-llm-benchmarking-ollama-llamacpp.jpg)
+vLLM はマルチユーザー環境における3つのボトルネックを同時に解決します。
+1. **PagedAttention:** 最大コンテキスト長ぶんの巨大な連続バッファを事前確保する代わりに、固定サイズ（例: 16トークン）の非連続ブロックとして KV キャッシュをオンデマンド割り当てします。
+2. **Continuous batching + chunked prefill:** デコードの各イテレーションごとに新規リクエストを投入し、長いプロンプトの prefill を進行中のデコードと交互に実行することで、1本の16kトークンプロンプトが他ユーザーのストリーミング出力を止めないようにします。
+3. **Automatic Prefix Caching（`--enable-prefix-caching`）:** 共通のシステムプロンプトや RAG 前置きを持つリクエスト間で物理 KV キャッシュブロックを共有し、初回トークン応答時間（TTFT）を大幅に短縮します。
 
 ```bash
+# 最新の vLLM CLI エントリポイント（boolean フラグに "true" 引数は不要）
 vllm serve meta-llama/Llama-3.1-8B-Instruct \
   --host 127.0.0.1 \
   --port 8000 \
@@ -74,23 +100,93 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
   --enable-chunked-prefill
 ```
 
-Ollamaも `OLLAMA_NUM_PARALLEL=4`・`OLLAMA_MAX_LOADED_MODELS=2`・`OLLAMA_KEEP_ALIVE=30m` で軽度の並列処理に対応します。本番比較では必ず量子化条件と `max_tokens` を揃えて `/v1/chat/completions` を計測し、vLLMでは `/metrics`（`vllm:kv_cache_usage_perc` 等）を監視します。
+## 3. Ollama がローカル開発体験を最適化する仕組み（`llama.cpp` + GGUF）
+
+![Ollama & Llama.cpp Architecture](/static/images/vllm-vs-ollama-local-llm-benchmarking-ollama-llamacpp.jpg)
+
+Ollama は CUDA・ROCm・Apple Metal・CPU フォールバックに対応した単一のクロスプラットフォームデーモン内部に `llama.cpp` を統合しています。4-bit GGUF 量子化（`Q4_K_M`）なら 8B モデルが約5.5〜6 GB の VRAM に収まり、`Modelfile` によるパッケージ化でローカル試行錯誤が極めて簡単になります。
+
+Ollama も `OLLAMA_NUM_PARALLEL` により並列スロットをサポートしており、個人開発者や小規模な社内ツールには十分です。
+
+```bash
+export OLLAMA_NUM_PARALLEL=4
+export OLLAMA_MAX_LOADED_MODELS=2
+export OLLAMA_KEEP_ALIVE=30m
+ollama serve
+```
+
+Ollama が限界に達するのは高並行なマルチテナント環境です。静的スロットの事前確保によってコンテキストメモリが `OLLAMA_NUM_PARALLEL` スロット数に応じて線形に分割され、vLLM のような動的 PagedAttention ブロック共有やマルチGPU テンソル並列（`--tensor-parallel-size`）は備えていません。
+
+## 4. 自前ハードウェアで両者を公平にベンチマークする
 
 ![Throughput & Concurrency Benchmark](/static/images/vllm-vs-ollama-local-llm-benchmarking-benchmarks.jpg)
 
+Ollama の 4-bit GGUF モデルと vLLM の未量子化 BF16 モデルを比較して同条件と呼んではいけません。量子化レベル（例: vLLM の AWQ/FP8 対 Ollama の Q4_K_M）、`max_tokens`、コンテキスト長を揃え、両サーバーの OpenAI 互換 `/v1/chat/completions` エンドポイントに対して `concurrency = [1, 8, 32]` で計測します。
+
+```python
+import asyncio
+import time
+import httpx
+
+async def bench_server(base_url: str, model: str, concurrency: int, total_requests: int = 64):
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Explain Linux page cache in 4 bullet points."}],
+        "max_tokens": 160,
+        "temperature": 0.0,
+    }
+    sem = asyncio.Semaphore(concurrency)
+
+    async with httpx.AsyncClient(timeout=120.0, limits=httpx.Limits(max_connections=concurrency)) as client:
+        async def one_call():
+            async with sem:
+                t0 = time.perf_counter()
+                r = await client.post(f"{base_url}/v1/chat/completions", json=payload)
+                r.raise_for_status()
+                dt = time.perf_counter() - t0
+                tokens = r.json().get("usage", {}).get("completion_tokens", 0)
+                return dt, tokens
+
+        t_start = time.perf_counter()
+        results = await asyncio.gather(*(one_call() for _ in range(total_requests)))
+        elapsed = time.perf_counter() - t_start
+
+    total_tokens = sum(tok for _, tok in results)
+    latencies = sorted(dt for dt, _ in results)
+    p95 = latencies[int(0.95 * len(latencies)) - 1]
+    print(f"c={concurrency:2d} | agg={total_tokens / elapsed:7.1f} tok/s | p95={p95:.2f}s")
+```
+
+## 5. 本番デプロイチェックリスト
+
 ![Production Deployment Config](/static/images/vllm-vs-ollama-local-llm-benchmarking-production-config.jpg)
+
+| 選定基準 | Ollama を選ぶ場合 | vLLM を選ぶ場合 |
+| :--- | :--- | :--- |
+| **ハードウェア** | MacBook（Apple Silicon）、Windows/Linux ノートPC、小型GPU 1基 | NVIDIA（CUDA）または AMD（ROCm）GPU 搭載の Linux サーバー |
+| **並行度** | 1〜4 並列リクエスト | 8〜200+ 同時 API リクエスト |
+| **モデル形式** | GGUF（`Q4_K_M`, `Q5_K_M`） | Safetensors（BF16, FP8, AWQ, GPTQ） |
+| **マルチGPU拡張** | 複数GPU間でのレイヤーオフロード | テンソル・パイプライン並列（`--tensor-parallel-size`） |
+| **運用面** | 単一バイナリ + `ollama pull` | コンテナ/systemd + Prometheus `/metrics` + リバースプロキシ |
+
+本番環境では必ず vLLM を `127.0.0.1` にバインドして NGINX/Envoy や API ゲートウェイの背後に配置し、認証・レート制限・タイムアウトを管理してください。さらに vLLM 標準の `/metrics`（`vllm:kv_cache_usage_perc`、`vllm:num_requests_waiting`）を収集し、キューが詰まる前にオートスケールを発動させます。
 
 ## よくある質問
 
 <FAQ>
-  <Question>Apple SiliconのMacBookでvLLMは動きますか？</Question>
+  <Question>Apple Silicon の MacBook で vLLM は動きますか？</Question>
   <Answer>
-    vLLMは主にLinux上のNVIDIA CUDA / AMD ROCm GPU向けです。Apple SiliconではMetal対応のOllamaまたは `mlx-lm` を使用してください。
+    vLLM は主に Linux 上の NVIDIA CUDA および AMD ROCm GPU 向けに設計されています。Apple Silicon MacBook では Metal アクセラレーションを活用できる Ollama または Apple の `mlx-lm` サーバーを使用してください。
   </Answer>
 
-  <Question>Ollamaは複数リクエストの並行処理に全く対応していませんか？</Question>
+  <Question>なぜ vLLM は起動直後に VRAM の約85〜90%を予約するのですか？</Question>
   <Answer>
-    `OLLAMA_NUM_PARALLEL` により少数の並行処理には対応しています。ただし数十並行以上のAPI配信ではPagedAttentionとPrefix Cachingを備えたvLLMが圧倒的に有利です。
+    vLLM は `--gpu-memory-utilization` に基づいて PagedAttention 用の KV キャッシュブロックプールを事前に確保するため、並行デコードバッチ実行時に CUDA メモリ確保による停止や断片化が発生しません。
+  </Answer>
+
+  <Question>Ollama は複数リクエストの並行処理に全く対応していませんか？</Question>
+  <Answer>
+    いいえ、`OLLAMA_NUM_PARALLEL`（利用可能メモリに応じて既定 1 または 4）により対応しています。軽度のマルチユーザー利用には十分ですが、高並行度では PagedAttention と Prefix Caching を備える vLLM の方がはるかにスケールします。
   </Answer>
 </FAQ>
 
@@ -107,18 +203,18 @@ Ollamaも `OLLAMA_NUM_PARALLEL=4`・`OLLAMA_MAX_LOADED_MODELS=2`・`OLLAMA_KEEP_
         "ヘッド数はKVキャッシュ容量に無関係なため。"
       ],
       "correctAnswer": 1,
-      "explanation": "GQAではKVヘッド数に比例するため、32 ÷ 8 = 4倍の省メモリになります。"
+      "explanation": "GQAではクエリヘッド数とKVヘッド数の比率（32 ÷ 8 = 4倍）だけKVキャッシュ容量が削減されます。"
     },
     {
       "question": "32並行リクエスト時にvLLMがOllamaより高い総スループットを出せる主な理由は？",
       "options": [
-        "モデルを自動Q2_K化するため。",
+        "モデルを自動GGUF Q2_K化するため。",
         "メモリ帯域律速のデコード工程で、PagedAttentionと連続バッチングにより1回の重み読み込みを多数ストリームで共有できるため。",
         "OllamaがCPU専用のため。",
         "並行時にAttention計算を省略するため。"
       ],
       "correctAnswer": 1,
-      "explanation": "連続バッチングで重み読み込みを償却しつつ、PagedAttentionでKV断片化を防げます。"
+      "explanation": "連続バッチングで1回の重み読み込みから数十ストリーム分のトークンを同時生成でき、PagedAttentionがKVキャッシュ断片化を防ぎます。"
     }
   ]
 } />

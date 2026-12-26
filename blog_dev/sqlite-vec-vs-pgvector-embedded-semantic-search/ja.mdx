@@ -2,7 +2,7 @@
 title: "sqlite-vec vs pgvector: 組み込みローカルベクトル検索とPostgreSQL比較 (2026)"
 images: ['/static/images/sqlite-vec-vs-pgvector-embedded-semantic-search.webp']
 date: '2026-10-02'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["database", "sqlite", "ai", "performance", "python"]
 category: Tech
 draft: false
@@ -12,23 +12,62 @@ programmingLanguage: "Python"
 summary: "sqlite-vecとpgvectorの正確な比較（2026年版）: C実装のSIMDスキャンvec0対PostgreSQLのHNSW/IVFFlat・halfvec/bit、用途別の選び方。"
 ---
 
-**`sqlite-vec`** と **`pgvector`** は「Rust対C」ではなく**どちらもC拡張**ですが、検索アーキテクチャが異なります。`sqlite-vec` は `vec0` 仮想テーブルによるSIMD距離スキャンを中心とし、`pgvector` はPostgreSQL上で **HNSW / IVFFlat** インデックスや `halfvec`・`bit` 型を提供します。
+**`sqlite-vec`** と **`pgvector`** の選択は「Rust対C」の議論ではありません。**どちらもC拡張**ですが、インデックス内部構造がまったく異なります。`sqlite-vec` はバックグラウンドのグラフインデックスを持たず、SQLiteの `vec0` 仮想テーブル上で **SIMD高速化された厳密（ブルートフォース）距離スキャン** を実行するのに対し、`pgvector` はPostgreSQL上で **HNSWおよびIVFFlat近似インデックス**、`halfvec`（float16）、`bit` 量子化を提供します。
+
+この単一のアーキテクチャ分岐が、それぞれの適材適所を決定づけます。
 
 <AudioPlayer src="/static/audio/sqlite-vec-vs-pgvector-embedded-semantic-search-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
 <InteractiveToolCard tool="sqlite" />
 
-## 1. 実装とインデックスの現実
+## 1. アーキテクチャとインデックスの現実
 
 | 観点 | `sqlite-vec` | `pgvector` |
 | :--- | :--- | :--- |
-| **実装** | SQLite向けC拡張（`vec0`） | PostgreSQL向けC拡張（`vector`, `halfvec`, `bit`） |
-| **検索方式** | SIMD高速化スキャン（HNSW/IVFなし） | 厳密検索または **HNSW** / **IVFFlat** |
-| **量子化・省メモリ型** | `int8` / `bit`（`vec0`） | `halfvec`（fp16）、`bit`、HNSW/IVFFlat |
-| **並行性** | WAL（複数リーダー＋単一ライター） | MVCC ＋ コネクションプール |
-| **向き不向き** | デスクトップ/CLI/ローカルRAG | マルチユーザーWeb、共有ACID、大規模ANN |
+| **実装** | SQLite向けC拡張（`vec0` 仮想テーブル） | PostgreSQL向けC拡張（`vector`, `halfvec`, `bit`） |
+| **検索アルゴリズム** | 厳密ブルートフォーススキャン（SIMD高速化、HNSW/IVFなし） | 厳密スキャンまたは近似 **HNSW** / **IVFFlat** |
+| **量子化・省メモリ型** | `vec0` 内の `int8` / `bit` ベクトル | `halfvec`（fp16）、`bit`（バイナリ）、HNSW/IVFFlat |
+| **並行性** | 単一SQLiteファイル（WAL: 複数リーダー、単一ライター） | PostgreSQL MVCC + コネクションプーリング |
+| **最適な用途** | デスクトップ/CLI/ローカルファーストアプリ、中小規模エッジRAG | マルチユーザーWebアプリ、共有ACIDストレージ、10万〜1000万超ベクトル |
 
-## 2. Recall@K の正しい算出
+`sqlite-vec` はHNSWグラフを辿らず厳密距離を計算するため **Recallは100%** になりますが、クエリ時間は行数に比例して線形増加します（`O(N)`）。数千〜約5万〜10万件規模のローカル埋め込み（特に `int8` や `bit` 量子化併用時）では、デーモン不要で動く組み込みSIMDスキャンが非常に手軽です。一方、マルチユーザー書き込みや数百万ベクトルで20ms未満のANNレイテンシが求められる段階では、HNSW対応の `pgvector` が標準解になります。
+
+## 2. Pythonでの `sqlite-vec` 読み込み
+
+```python
+import sqlite3
+import sqlite_vec
+
+conn = sqlite3.connect("local_vectors.db")
+conn.enable_load_extension(True)
+sqlite_vec.load(conn)
+conn.enable_load_extension(False)
+
+conn.execute("""
+    CREATE VIRTUAL TABLE IF NOT EXISTS doc_chunks USING vec0(
+        chunk_id INTEGER PRIMARY KEY,
+        embedding float[384]
+    );
+""")
+```
+
+`pgvector` では既存のデータベースへ接続し（現在接続中のDBに対して `CREATE DATABASE` を実行しないこと）、拡張機能を一度有効化します。
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS doc_chunks (
+    id BIGSERIAL PRIMARY KEY,
+    embedding halfvec(384)
+);
+
+CREATE INDEX IF NOT EXISTS doc_chunks_hnsw_idx
+    ON doc_chunks USING hnsw (embedding halfvec_cosine_ops);
+```
+
+## 3. Recall@K を正しく評価する
+
+近似インデックス（`pgvector` のHNSWなど）を厳密な正解データと比較する際は、「1件でも当たればOK」といった二値判定ではなく **重複率**（`len(retrieved & ground_truth) / k`）を算出します。二値判定ではRecallスコアが過大評価され、`ef_search` 設定の劣化を見逃してしまいます。
 
 ```python
 def recall_at_k(retrieved_ids: list[int], ground_truth_ids: list[int], k: int) -> float:
@@ -39,34 +78,90 @@ def recall_at_k(retrieved_ids: list[int], ground_truth_ids: list[int], k: int) -
     return len(gt & got) / k
 ```
 
+## 4. 運用上の落とし穴
+
+- **`sqlite-vec` の書き込み・スキャン制約:** `vec0` は外部サーバーを不要にしますが、SQLiteの単一ライター制約までは消えません。挿入は1トランザクションへまとめ、可能なら仮想テーブルの外側でメタデータを事前フィルタしてください。
+- **HNSW構築時の `pgvector` メモリ消費:** 大規模な `hnsw` インデックス構築は `maintenance_work_mem` を超過してディスクスピルしやすいです。構築時のみ一時的に `maintenance_work_mem` を引き上げ、`pg_stat_activity` で監視します。
+- **次元・距離指標の不一致:** コサイン類似度・内積検索の前に必ず埋め込みを正規化し、`ef_search` はランダムベクトルではなく実クエリ集合でチューニングします。
+
+## 5. ハイブリッド検索（BM25 + ベクトル）とメモリ見積もり
+
+純粋なベクトル検索は型番、エラーコード、固有名詞の厳密一致を苦手とします。専用ベクトルDBではなく `sqlite-vec` や `pgvector` が選ばれる大きな理由の一つは、**語彙検索が同じエンジン内にすでに備わっていること**です。SQLiteには `FTS5`（BM25）、PostgreSQLにはGINインデックス付きの `tsvector` があります。両者の順位を **Reciprocal Rank Fusion（RRF）** で統合すれば、単一のACIDトランザクション内で完結します。
+
+```sql
+WITH vec_hits AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY embedding <=> $1) AS vec_rank
+    FROM doc_chunks
+    LIMIT 40
+),
+lex_hits AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY ts_rank_cd(tsv, plainto_tsquery($2)) DESC) AS lex_rank
+    FROM doc_chunks
+    WHERE tsv @@ plainto_tsquery($2)
+    LIMIT 40
+)
+SELECT
+    COALESCE(v.id, l.id) AS id,
+    COALESCE(1.0 / (60 + v.vec_rank), 0.0) + COALESCE(1.0 / (60 + l.lex_rank), 0.0) AS rrf_score
+FROM vec_hits v
+FULL OUTER JOIN lex_hits l ON v.id = l.id
+ORDER BY rrf_score DESC
+LIMIT 10;
+```
+
+格納形式を決める前に、生のベクトル容量からRAMとディスクを見積もっておきます（以下は **1,536次元ベクトルを100万件** 格納する場合）。
+
+| ベクトル精度 | 1ベクトルあたりのサイズ | 生データ容量（100万行） | 実運用メモ |
+| :--- | :--- | :--- | :--- |
+| `float32` | 6,144 B | 約6.14 GB | フル精度。`pgvector` のHNSWではグラフ分のオーバーヘッドが約1.5倍〜2倍加算 |
+| `halfvec`（fp16） | 3,072 B | 約3.07 GB | Recall低下をほぼ抑えつつ `pgvector` HNSWのRAM消費を半減 |
+| `int8`（スカラー） | 1,536 B | 約1.54 GB | `sqlite-vec` のSIMDスキャンで速度と容量のバランスが良好 |
+| `bit`（バイナリ） | 192 B | 約192 MB | 32分の1に圧縮。上位100件をfloat32で再ランキングする構成と好相性 |
+
+実務上の目安として、量子化済みベクトルがOSのページキャッシュ（SQLite）または `shared_buffers`＋OSキャッシュ（Postgres）に余裕を持って収まるうちはレイテンシが安定します。HNSWインデックスがRAMから溢れるとグラフ探索のランダムアクセスがディスクI/O待ちになり、`pgvector` のレイテンシが急激に悪化します。
+
 ## 知識を確認する（インタラクティブクイズ）
 
 <Quiz questions={
   [
     {
-      "question": "`sqlite-vec`（`vec0`）と `pgvector`（HNSW）の本質的な違いは？",
+      "question": "`sqlite-vec` の `vec0` 検索は `pgvector` のHNSWインデックスと本質的にどう異なりますか？",
       "options": [
-        "`sqlite-vec` はRust製のGPU HNSWである。",
-        "`sqlite-vec` はHNSWグラフを持たないSIMDスキャン中心で、`pgvector` はHNSW/IVFFlatや `halfvec`/`bit` を備える。",
-        "`pgvector` は1次元配列のみ対応。",
-        "`sqlite-vec` はマルチマスタ自動複製に対応する。"
+        "`sqlite-vec` はGPU HNSW付きのRust実装で、`pgvector` はベクトルをインデックスできない。",
+        "`sqlite-vec` はHNSWグラフを持たない厳密SIMD距離スキャンを行い、`pgvector` は近似HNSW/IVFFlatインデックスと `halfvec`・`bit` 型を備える。",
+        "`pgvector` は1次元配列のみサポートする。",
+        "`sqlite-vec` はマルチマスタノード間で自動レプリケーションする。"
       ],
       "correctAnswer": 1,
-      "explanation": "どちらもC拡張ですが、組み込み用途かサーバー上のANN検索・MVCCかで棲み分けます。"
+      "explanation": "どちらもCベースの拡張ですが、`sqlite-vec` は組み込みの厳密・量子化スキャンに特化し、`pgvector` はサーバー向けのHNSW/IVFFlat ANN検索とMVCC並行性を提供します。"
     },
     {
-      "question": "近似ベクトル検索のRecall@Kを正しく計算する式は？",
+      "question": "近似ベクトル検索結果の Recall@K を正しく計算する式はどれですか？",
       "options": [
-        "1件でも一致したら1、それ以外は0。",
+        "返却されたIDがテーブル内のどこかに1つでも含まれれば1、それ以外は0。",
         "`len(set(retrieved[:k]) & set(ground_truth[:k])) / k`。",
-        "総行数 ÷ `k`。",
-        "レイテンシ ÷ `k`。"
+        "テーブル総行数を `k` で割った値。",
+        "クエリレイテンシ（ミリ秒）を `k` で割った値。"
       ],
       "correctAnswer": 1,
-      "explanation": "正解Top-K集合のうち返却Top-Kに含まれた割合を算出します。"
+      "explanation": "Recall@K は真のTop-K近傍のうち、返却されたTop-K集合で再現できた割合を測定します。"
     }
   ]
 } />
+
+## よくある質問
+
+<FAQ>
+  <Question>`pgvector` は量子化やfloat32より小さいベクトル型に対応していますか？</Question>
+  <Answer>
+    はい。近年の `pgvector` は `halfvec`（16ビット浮動小数点）、`bit`（バイナリベクトル）、および量子化ベクトルに対する式インデックスを `HNSW` や `IVFFlat` と併用できます。
+  </Answer>
+
+  <Question>`pgvector` より `sqlite-vec` の方が適しているのはどんな場合ですか？</Question>
+  <Answer>
+    ローカルファーストのデスクトップ/CLIツール、オフライン対応モバイル/エッジアプリ、またはマルチユーザー書き込み並行性よりもPostgresデーモン不要の手軽さを優先する単一ユーザー向けRAGプロトタイプに適しています。
+  </Answer>
+</FAQ>
 
 ## こちらもおすすめ
 

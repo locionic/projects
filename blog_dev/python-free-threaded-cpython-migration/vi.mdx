@@ -2,7 +2,7 @@
 title: "Chuyển đổi Codebase sang Free-Threaded CPython 3.13/3.14 (2026): Kiểm toán No-GIL & Thread Safety"
 images: ['/static/images/python-free-threaded-cpython-migration.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["python", "performance", "concurrency"]
 draft: false
 summary: "Hướng dẫn chuyển sang free-threaded CPython (3.13t/3.14t): biased refcounting, mimalloc, kiểm toán C extension với Py_mod_gil và xử lý race condition trong Python thuần."
@@ -10,59 +10,162 @@ authors: ['default']
 category: Tech
 ---
 
-Free-threaded CPython (thử nghiệm ở **Python 3.13t** theo PEP 703 và hỗ trợ chính thức từ **Python 3.14t** theo PEP 779) cho phép nhiều luồng hệ điều hành thực thi bytecode Python song song trên nhiều lõi CPU trong cùng một tiến trình mà không bị GIL chặn lại.
+Free-threaded CPython (được đưa vào thử nghiệm ở **Python 3.13t** theo PEP 703 và nâng lên hỗ trợ chính thức ở **Python 3.14t** theo PEP 779) cho phép nhiều luồng hệ điều hành thực thi bytecode Python song song trên nhiều lõi CPU trong cùng một tiến trình mà không bị Global Interpreter Lock (GIL) chặn lại.
 
-Trước khi bật `PYTHON_GIL=0` trên production, cần lưu ý hai bẫy thực tế: **chỉ một C extension cũ không khai báo `Py_MOD_GIL_NOT_USED` sẽ âm thầm bật lại GIL lúc import**, và **code Python thuần từng vô tình dựa vào GIL sẽ phát sinh race condition thật**.
+Trước khi bật `PYTHON_GIL=0` trên production, có hai bẫy thực tế cần xử lý: **chỉ cần một C extension cũ không khai báo `Py_MOD_GIL_NOT_USED` sẽ âm thầm bật lại GIL ngay lúc import**, và **code Python thuần từng vô tình dựa vào sự tuần tự hóa bytecode của GIL sẽ bắt đầu xuất hiện data race thật**. Dưới đây là cách kiến trúc free-threaded hoạt động bên dưới và quy trình kiểm toán codebase an toàn.
 
 <AudioPlayer src="/static/audio/python-free-threaded-cpython-migration-vi.mp3" title="Nghe bài viết này" voice="Google Cloud vi-VN-Neural2-A" />
 
 ---
 
-## 1. Bên dưới `--disable-gil` thay đổi những gì?
+## 1. Điều gì thực sự thay đổi bên dưới (`--disable-gil`)
 
 ![Kiến trúc Free-Threaded CPython](/static/images/python-free-threaded-cpython-migration-architecture.jpg)
 
-- **Biased reference counting & immortalization:** Luồng sở hữu đối tượng tăng/giảm bộ đếm cục bộ không cần atomic; truy cập chéo luồng dùng bộ đếm atomic dùng chung, còn hằng số tĩnh (`None`, `True`) được đánh dấu bất tử.
-- **Bộ cấp phát `mimalloc`:** Thay `pymalloc` bằng `mimalloc` an toàn đa luồng, giảm tranh chấp khóa cấp phát bộ nhớ.
-- **Stop-the-world cyclic GC:** Thu gom rác vòng lặp tạm dừng ngắn các luồng tại điểm an toàn thay vì giữ khóa toàn cục liên tục.
+Việc gỡ bỏ GIL đòi hỏi thiết kế lại ba hệ thống con cốt lõi trong CPython:
+- **Biased reference counting + immortalization:** Các đối tượng chỉ bị thay đổi bởi luồng tạo ra chúng sẽ cập nhật bộ đếm cục bộ không cần atomic (`ob_ref_local`), tránh hiện tượng cache-line bouncing. Các cập nhật chéo luồng mới lùi về thao tác atomic trên `ob_ref_shared`, còn các singleton tĩnh (`None`, `True`, số nguyên nhỏ) được đánh dấu bất tử (immortalized).
+- **Bộ cấp phát `mimalloc`:** Bản build free-threaded thay thế `pymalloc` bằng bộ cấp phát đa luồng an toàn **`mimalloc`** của Microsoft, cấp cho mỗi luồng một heap cục bộ không khóa và cho phép thu hồi bộ nhớ an toàn khi nhiều luồng đọc đồng thời `dict`/`list`.
+- **Stop-the-world cyclic GC:** Bộ thu gom rác vòng lặp tạm dừng ngắn các luồng Python tại các điểm eval-breaker an toàn thay vì giữ một khóa toàn cục liên tục.
 
-Kiểm tra trạng thái runtime (dùng `threading.active_count()` cho số luồng đang chạy, không dùng `sys.getswitchinterval()`):
+Kiểm tra gọn gàng cả khả năng hỗ trợ của bản build lẫn trạng thái GIL khi chạy (lưu ý: `sys.getswitchinterval()` là khoảng thời gian chuyển luồng tính bằng giây, không phải số luồng; hãy dùng `threading.active_count()` cho số luồng đang hoạt động):
 
 ```python
-import sys, sysconfig, threading
+import sys
+import sysconfig
+import threading
+from typing import Any
 
-def inspect_free_threaded_runtime() -> dict:
+def inspect_free_threaded_runtime() -> dict[str, Any]:
+    build_supports_nogil = sysconfig.get_config_var("Py_GIL_DISABLED") == 1
+    gil_active = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
     return {
         "python_version": sys.version.split()[0],
-        "free_threaded_build": sysconfig.get_config_var("Py_GIL_DISABLED") == 1,
-        "gil_active": sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True,
+        "free_threaded_build": build_supports_nogil,
+        "gil_active": gil_active,
         "active_threads": threading.active_count(),
     }
+
+print(inspect_free_threaded_runtime())
 ```
 
-## 2. Kiểm toán C Extension & Đồng bộ hóa Python thuần
+Hãy lưu ý sự đánh đổi ở chế độ đơn luồng: bản build free-threaded có một khoản chi phí đơn luồng nhẹ (khoảng ~5-15% ở 3.14t, cao hơn ở 3.13t) do biased refcounting và khóa ở mức đối tượng. Hãy chuyển đổi **các dịch vụ đa luồng nặng CPU hoặc worker ML/dữ liệu dùng chung bộ nhớ**, không phải các công cụ CLI đơn luồng.
+
+## 2. Kiểm toán C Extension (`Py_MOD_GIL_NOT_USED` & Critical Sections)
 
 ![Tương thích C Extension](/static/images/python-free-threaded-cpython-migration-c-extensions.jpg)
 
+Khi bạn import một C extension được biên dịch mà không khai báo rõ hỗ trợ free-threaded, CPython sẽ phát ra `RuntimeWarning` và **tự động bật lại GIL cho toàn bộ tiến trình**, trừ khi bạn ép buộc `PYTHON_GIL=0` (điều này có thể làm crash mã C không an toàn đa luồng).
+
+Để một C extension an toàn với free-threading:
+1. Khai báo `Py_mod_gil` với giá trị `Py_MOD_GIL_NOT_USED` trong khởi tạo module đa pha (PEP 489), hoặc gọi `PyUnstable_Module_SetGIL(mod, Py_MOD_GIL_NOT_USED)` trong khởi tạo đơn pha.
+2. Loại bỏ các biến C static toàn cục có thể thay đổi, chuyển sang trạng thái theo từng module (`PyModule_GetState`).
+3. Bảo vệ các struct C dùng chung có thể ghi bằng bộ macro **`Py_BEGIN_CRITICAL_SECTION(obj)`** / `Py_END_CRITICAL_SECTION()` của CPython (tự động tránh deadlock bằng cách tạm nhả khóa nếu một callback Python tái nhập).
+
+```c
+#include <Python.h>
+
+static struct PyModuleDef_Slot analytics_slots[] = {
+#ifdef Py_GIL_DISABLED
+    {Py_mod_gil, Py_MOD_GIL_NOT_USED},
+#endif
+    {0, NULL}
+};
+
+static struct PyModuleDef analytics_module = {
+    PyModuleDef_HEAD_INIT,
+    .m_name = "custom_analytics",
+    .m_size = 0,
+    .m_slots = analytics_slots,
+};
+
+PyMODINIT_FUNC PyInit_custom_analytics(void) {
+    return PyModuleDef_Init(&analytics_module);
+}
+```
+
+```c
+void update_cached_value(PyObject *self, PyObject *new_value) {
+    Py_BEGIN_CRITICAL_SECTION(self);
+    CustomState *state = (CustomState *)self;
+    PyObject *old = state->cached_value;
+    state->cached_value = Py_NewRef(new_value);
+    Py_XDECREF(old);
+    Py_END_CRITICAL_SECTION();
+}
+```
+
+Hãy kiểm tra cây phụ thuộc trước tiên: chạy `python3.14t -W error::RuntimeWarning -c "import your_app"` trong CI để bất kỳ extension nào âm thầm quay về GIL đều làm fail build ngay lập tức. Với các extension C/C++/Rust (`PyO3`) nội bộ, hãy chạy bộ kiểm thử dưới **ThreadSanitizer (TSan)**.
+
+## 3. Khắc phục Race Condition trong Python thuần
+
 ![Cơ chế Thread Safety](/static/images/python-free-threaded-cpython-migration-thread-safety.jpg)
 
-- Với C extension: khai báo `{Py_mod_gil, Py_MOD_GIL_NOT_USED}`, chuyển biến static toàn cục sang `PyModule_GetState()`, bảo vệ struct dùng chung bằng `Py_BEGIN_CRITICAL_SECTION(self)` / `Py_END_CRITICAL_SECTION()`, và kiểm thử bằng **ThreadSanitizer (TSan)**.
-- Trong CI, chạy `python3.14t -W error::RuntimeWarning -c "import your_app"` để phát hiện ngay thư viện nào làm bật lại GIL.
-- Trong Python thuần: các thao tác đơn lẻ trên `dict`/`list` có khóa nội bộ để không làm hỏng bộ nhớ, nhưng chuỗi đọc-sửa-ghi (`counts[k] = counts.get(k, 0) + 1`) vẫn bắt buộc phải bọc bằng `threading.Lock()` hoặc gom theo `threading.local()`.
+Các container tích hợp sẵn (`dict`, `list`, `set`) sử dụng critical section nội bộ theo từng đối tượng nên các thao tác đơn lẻ (`d[k] = v`, `lst.append(x)`) sẽ không làm hỏng bộ nhớ trình thông dịch. Tuy nhiên, **logic đọc-sửa-ghi tổ hợp** (`counts[k] = counts.get(k, 0) + 1`, khởi tạo singleton lười, kiểm tra cache rồi mới cập nhật) không còn vô tình được tuần tự hóa nữa:
+
+```python
+import threading
+
+class ThreadSafeCounter:
+    def __init__(self) -> None:
+        self._counts: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def increment(self, key: str) -> None:
+        with self._lock:
+            self._counts[key] = self._counts.get(key, 0) + 1
+
+    def snapshot(self) -> dict[str, int]:
+        with self._lock:
+            return dict(self._counts)
+```
+
+Để tránh tranh chấp khóa trên các vòng lặp nóng, hãy tích lũy bộ đếm riêng cho từng luồng bằng `threading.local()` (hoặc chia các lát dữ liệu tách biệt cho các worker trong `ThreadPoolExecutor`) rồi gộp kết quả một lần ở cuối.
+
+## 4. Đo chuẩn khả năng mở rộng đa lõi trước khi chuyển đổi
 
 ![Điểm chuẩn mở rộng đa luồng](/static/images/python-free-threaded-cpython-migration-benchmarks.jpg)
+
+Luôn đo chuẩn tải công việc thực tế của bạn trên CPython tiêu chuẩn so với `python3.14t` (`PYTHON_GIL=1` so với `PYTHON_GIL=0`) qua `1, 2, 4, 8` luồng trước khi triển khai chính thức:
+
+```python
+import math
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def cpu_chunk(n: int) -> float:
+    total = 0.0
+    for i in range(1, n):
+        total += math.sqrt(i)
+    return total
+
+def bench(workers: int, work_per_task: int = 2_000_000) -> float:
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(cpu_chunk, [work_per_task] * workers))
+    return time.perf_counter() - t0
+
+for w in (1, 2, 4, 8):
+    print(f"workers={w} | wall={bench(w):.3f}s")
+```
+
+Khi GIL còn bật, thời gian thực tế tăng gần như tuyến tính theo số `workers` (4 worker làm khối lượng gấp 4 lần sẽ mất khoảng ~4 lần thời gian). Trên bản build free-threaded thực thụ với 4+ lõi vật lý, 4 worker hoàn thành khối lượng gấp 4 lần trong thời gian gần tương đương 1 worker.
 
 ## Câu hỏi thường gặp
 
 <FAQ>
-  <Question>Free-threaded CPython có làm script đơn luồng chạy nhanh hơn không?</Question>
+  <Question>Free-threaded CPython có tự động làm các script Python đơn luồng chạy nhanh hơn không?</Question>
   <Answer>
-    Không. Script đơn luồng thường chậm hơn nhẹ (~5-15%) do chi phí biased refcounting và khóa mức đối tượng; free-threading chỉ phát huy tác dụng khi chạy tác vụ CPU-bound song song trên nhiều luồng.
+    Không. Các script đơn luồng thực tế chạy chậm hơn một chút trên bản build free-threaded do chi phí biased refcounting và khóa theo đối tượng. Free-threading chỉ mang lại lợi ích khi bạn chạy các tác vụ Python nặng CPU đồng thời trên nhiều luồng.
   </Answer>
 
-  <Question>Nên thay asyncio bằng thread trên free-threaded CPython không?</Question>
+  <Question>Điều gì xảy ra nếu tôi import một C extension bên thứ ba không hỗ trợ free-threading?</Question>
   <Answer>
-    Không. Giữ `asyncio` cho I/O mạng đồng thời cao, còn `ThreadPoolExecutor` trên bản no-GIL dùng cho tác vụ nặng CPU vốn trước đây phải tách `ProcessPoolExecutor`.
+    Theo mặc định, CPython in ra `RuntimeWarning` và bật lại GIL cho tiến trình đang chạy để bảo vệ an toàn bộ nhớ. Bạn có thể kiểm tra `sys._is_gil_enabled()` sau khi import hoặc ép CI báo lỗi bằng `-W error::RuntimeWarning`.
+  </Answer>
+
+  <Question>Tôi có nên thay asyncio bằng thread trên free-threaded CPython không?</Question>
+  <Answer>
+    Không. Hãy giữ `asyncio` cho I/O mạng đồng thời cao (hàng nghìn socket với chi phí bộ nhớ cực thấp), và dùng các worker `ThreadPoolExecutor` trên bản free-threaded cho các tác vụ nặng CPU vốn trước đây bắt buộc phải dùng `ProcessPoolExecutor` và tuần tự hóa pickle.
   </Answer>
 </FAQ>
 
@@ -71,26 +174,26 @@ def inspect_free_threaded_runtime() -> dict:
 <Quiz questions={
   [
     {
-      "question": "Ứng dụng chạy trên `python3.14t` nhưng CPU vẫn chỉ ăn 1 lõi và `sys._is_gil_enabled()` trả về `True`. Nguyên nhân phổ biến nhất là gì?",
+      "question": "Bạn triển khai ứng dụng trên `python3.14t` (`--disable-gil`), nhưng CPU vẫn chỉ bám 100% ở một lõi duy nhất. Kiểm tra `sys._is_gil_enabled()` trả về `True`. Nguyên nhân khả dĩ nhất là gì?",
       "options": [
-        "`ThreadPoolExecutor` luôn bật lại GIL.",
-        "Một C extension được import không khai báo `Py_MOD_GIL_NOT_USED` nên CPython tự bật lại GIL để đảm bảo an toàn bộ nhớ.",
-        "`mimalloc` chỉ hỗ trợ 1 lõi CPU.",
-        "Quên gọi `sys.setswitchinterval(0)`."
+        "`ThreadPoolExecutor` luôn ép bật lại GIL.",
+        "Một C extension được import không khai báo `Py_MOD_GIL_NOT_USED`, nên CPython tự động bật lại GIL lúc import.",
+        "`mimalloc` chỉ hỗ trợ một lõi CPU.",
+        "Bạn quên gọi `sys.setswitchinterval(0)`."
       ],
       "correctAnswer": 1,
-      "explanation": "CPython tự kích hoạt lại GIL khi nạp bất kỳ C extension nào chưa xác nhận hỗ trợ free-threading."
+      "explanation": "CPython tự động bật lại GIL khi import bất kỳ C extension nào chưa xác nhận hỗ trợ free-threading nhằm tránh lỗi hỏng bộ nhớ."
     },
     {
-      "question": "Tại sao `counts[k] = counts.get(k, 0) + 1` vẫn gặp race condition trên free-threaded CPython dù `dict` có khóa nội bộ?",
+      "question": "Trong free-threaded CPython, tại sao `counts[k] = counts.get(k, 0) + 1` vẫn không an toàn giữa các luồng dù `dict` có khóa nội bộ theo đối tượng?",
       "options": [
-        "`dict.get()` đã bị loại bỏ.",
-        "Khóa nội bộ chỉ bảo vệ từng thao tác đơn lẻ khỏi lỗi bộ nhớ, không bảo vệ chuỗi đọc-cộng-ghi gồm nhiều bước.",
-        "Số nguyên là kiểu mutable.",
-        "Không thể dùng `dict` trong `ThreadPoolExecutor`."
+        "`dict.get()` đã bị loại bỏ trong Python 3.13+.",
+        "Khóa nội bộ của `dict` chỉ bảo vệ từng thao tác đơn lẻ khỏi lỗi bộ nhớ, không bảo vệ chuỗi đọc-sửa-ghi nhiều bước qua các lệnh bytecode riêng biệt.",
+        "Số nguyên có thể thay đổi (mutable) trong free-threaded CPython.",
+        "Không thể truy cập dictionary từ `ThreadPoolExecutor`."
       ],
       "correctAnswer": 1,
-      "explanation": "Hai luồng có thể đọc cùng một giá trị cũ trước khi ghi đè, làm mất lượt đếm nếu không có `threading.Lock`."
+      "explanation": "Hai luồng có thể cùng đọc một giá trị cũ trước khi luồng nào ghi lại `old + 1`, làm mất lượt tăng trừ khi được bọc trong `threading.Lock` hoặc tổng hợp cục bộ theo từng luồng."
     }
   ]
 } />

@@ -2,7 +2,7 @@
 title: "Pytest高度なFixture・パラメータ化実践（2026）: スコープ設計・Indirect・安全なTeardown"
 images: ['/static/images/pytest-advanced-fixtures-parameterization.webp']
 date: '2026-07-29'
-lastUpdated: '2026-12-18'
+lastUpdated: '2026-12-25'
 tags: ["python", "pytest", "testing", "fixtures", "parameterization", "qa"]
 draft: false
 summary: "高速かつ独立したPythonテスト基盤のためのPytest実践パターン: session＋関数ロールバックDB、indirectパラメータ化、pytest_generate_tests、addfinalizerによる安全な後処理。"
@@ -10,27 +10,37 @@ authors: ['default']
 category: Tech
 ---
 
-Pythonのテストが遅くなる最大の原因は、重いDBやコンテナ初期化を既定の `function` スコープで何百回も繰り返すことです。逆に何も考えず `session` スコープへ移すと状態リークでテストが不安定になります。
+遅い Python テストスイートの原因はほぼ決まっています。データベース、HTTP クライアント、Docker コンテナを既定の `function` スコープ Fixture の中で600回連続して立ち上げているのです。逆に、分離を考えずにすべてを `scope="session"` へ移すと、実行順序に依存して不安定に落ちるテストの塊になってしまいます。
 
-大規模スイートを高速かつ安定に保つ鍵は、**session初期化＋関数ロールバック**・**`indirect` パラメータ化**・**`pytest_generate_tests`**・**`request.addfinalizer()` によるクラッシュ安全な後処理**の4つです。
+大規模スイートを高速かつ決定論的に保つための4つの pytest パターンは、**session 初期化＋関数スコープのトランザクションロールバック**、**indirect Fixture パラメータ化**、**コレクション時の `pytest_generate_tests`**、そしてセットアップが途中で失敗しても漏れない **クラッシュ安全な後処理（`addfinalizer`）** です。
 
 <AudioPlayer src="/static/audio/pytest-advanced-fixtures-parameterization-ja.mp3" title="この記事を聴く" voice="Google Cloud ja-JP-Neural2-B" />
 
 ---
 
-## 1. `session` 初期化＋`function` ロールバック
+## 1. Session 初期化 + Function ロールバック（状態リークなしで高速化）
 
 ![Fixture Scope Lifecycle](/static/images/pytest-advanced-fixtures-parameterization-scopes.jpg)
 
-Pythonの `sqlite3` で明示的な `BEGIN` / `ROLLBACK` を使う場合、暗黙トランザクションと競合しないよう `isolation_level=None` を指定します。
+| スコープ | 実行頻度 | 速度 | 分離度 | 最適な用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| `function` *(既定)* | 各テストごと | 最も遅い | 最も高い | トランザクションロールバック、`tmp_path`、テスト別モック |
+| `class` | テストクラスごと1回 | 中程度 | クラス内で共有 | 読み取り専用状態に対するグループ化アサーション |
+| `module` | `.py` ファイルごと1回 | 高速 | ファイル内で共有 | 静的テストデータ・コンパイル済みスキーマ |
+| `package` | パッケージフォルダごと1回 | より高速 | フォルダ内で共有 | サブサービス結合クライアント |
+| `session` | `pytest` 実行ごと1回 | 最速 | グローバル共有 | DB コンテナ、コネクションプール、スキーママイグレーション |
+
+Python の `sqlite3` には見落としがちな罠があります。`sqlite3.connect()` は既定で暗黙トランザクション（`isolation_level=""`）を開くため、手動の `BEGIN` / `ROLLBACK` と競合します。`isolation_level=None`（autocommit モード）を渡せば明示的な `BEGIN` / `ROLLBACK` でトランザクション境界をきれいに制御できます（SQLAlchemy なら `connection.begin()` + `Session(bind=connection)` + `transaction.rollback()` を使います）。
 
 ```python
+# conftest.py
 import sqlite3
 from collections.abc import Iterator
 import pytest
 
 @pytest.fixture(scope="session")
 def db_conn() -> Iterator[sqlite3.Connection]:
+    # isolation_level=None で明示的な BEGIN / ROLLBACK を安全に制御
     conn = sqlite3.connect(":memory:", isolation_level=None)
     conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE)")
     yield conn
@@ -45,44 +55,104 @@ def db_tx(db_conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         db_conn.execute("ROLLBACK")
 ```
 
-`pytest-xdist`（`pytest -n 4`）使用時は、**`scope="session"` がワーカープロセスごとに1回ずつ実行される**点に注意し、外部DBは `worker_id` ごとに分離します。
+`pytest-xdist`（`pytest -n auto`）を使う場合、`scope="session"` は全ワーカー合計で1回ではなく **ワーカープロセスごとに1回ずつ** 実行される点に注意してください。複数ワーカーが同じ外部ホスト（共有 Postgres のシード処理など）に触れる場合は、ファイルロック（`filelock`）で保護します。
 
-## 2. Indirectパラメータ化と `pytest_generate_tests`
+## 2. Indirect パラメータ化（入力値を Fixture へ渡す）
 
 ![Indirect Parameterization Flow](/static/images/pytest-advanced-fixtures-parameterization-indirect.jpg)
 
+通常の `@pytest.mark.parametrize` は生の値をテスト関数本体へ直接渡すため、各テストでクライアントやユーザーの初期化を繰り返す羽目になります。`indirect=["client_for_role"]` を指定すると、値がまず Fixture 側の `request.param` にルーティングされ、テスト本体はアサーションだけに集中できます。
+
+```python
+import pytest
+
+@pytest.fixture
+def client_for_role(request: pytest.FixtureRequest) -> dict[str, str]:
+    role = getattr(request, "param", "guest")
+    return {"role": role, "Authorization": f"Bearer token-{role}"}
+
+@pytest.mark.parametrize(
+    ("client_for_role", "expected_status"),
+    [
+        pytest.param("admin", 200, id="admin-allowed"),
+        pytest.param("editor", 200, id="editor-allowed"),
+        pytest.param("guest", 403, id="guest-forbidden"),
+    ],
+    indirect=["client_for_role"],
+)
+def test_settings_endpoint(client_for_role: dict[str, str], expected_status: int) -> None:
+    status = 200 if client_for_role["role"] in {"admin", "editor"} else 403
+    assert status == expected_status
+```
+
+CI の失敗ログに不透明な `client_for_role2` ではなく `test_settings_endpoint[guest-forbidden]` と表示されるよう、必ず明示的な `id="..."`（または `ids=...`）を付けてください。
+
+## 3. `pytest_generate_tests` によるコレクション時の動的マトリクス生成
+
 ![Dynamic Test Generation](/static/images/pytest-advanced-fixtures-parameterization-dynamic.jpg)
 
-`indirect=["client_for_role"]` を使えば認証済みクライアント生成をFixture側へ集約でき、`pytest_addoption`＋`pytest_generate_tests` でCLIオプションや外部仕様書からテスト行列を動的生成できます。
+テストマトリクスが CLI フラグ（`pytest --browsers=chromium,webkit`）や外部 JSON/OpenAPI 仕様から決まる場合は、`conftest.py` に `pytest_addoption` と `pytest_generate_tests` を実装します。
 
-## 3. 途中失敗でもリークしない `request.addfinalizer()`
+```python
+# conftest.py
+import pytest
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--browsers",
+        action="store",
+        default="chromium,firefox",
+        help="カンマ区切りの対象ブラウザ一覧",
+    )
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    if "browser_target" in metafunc.fixturenames:
+        raw = metafunc.config.getoption("--browsers")
+        targets = [b.strip() for b in raw.split(",") if b.strip()]
+        metafunc.parametrize("browser_target", targets, ids=[f"browser={b}" for b in targets])
+```
+
+## 4. クラッシュ安全な Teardown: `yield` だけではリソースがリークする理由
 
 ![Teardown Safety Patterns](/static/images/pytest-advanced-fixtures-parameterization-teardown.jpg)
 
-`yield` FixtureでリソースA確保後にリソースB作成で例外が起きると（`yield` 到達前の失敗）、**`yield` 以降の後処理は一切実行されません**。複数リソースを扱う場合はリソース生成直後に `request.addfinalizer()` を登録（LIFO逆順実行）します。
+本番テストスイートで最も多い Fixture リークがこれです。**`yield` Fixture がリソース A を作成した後、`yield` に到達する前にリソース B の作成で例外を送出すると、pytest は `yield` 以降のコードを一切実行せず**、リソース A が永久にリークします。
+
+複数リソースのセットアップは `request.addfinalizer()`（または `contextlib.ExitStack`）を使い、各リソースを生成した直後にその解放処理を登録することで安全に解決できます。
 
 ```python
+import pytest
+
 @pytest.fixture
 def multi_resource_env(request: pytest.FixtureRequest):
     bucket = create_temp_bucket()
     request.addfinalizer(lambda: delete_temp_bucket(bucket))
 
+    # create_queue() が途中で例外を投げても delete_temp_bucket() は必ず実行される!
     queue = create_temp_queue(bucket=bucket)
     request.addfinalizer(lambda: delete_temp_queue(queue))
+
     return {"bucket": bucket, "queue": queue}
 ```
+
+ファイナライザは **LIFO（登録と逆順）** で実行されるため、セットアップが途中で失敗しても `delete_temp_bucket` より先に `delete_temp_queue` が確実に実行されます。
 
 ## よくある質問
 
 <FAQ>
-  <Question>Fixtureの `yield` より前で例外が発生した場合、`yield` 後の後処理は実行されますか？</Question>
+  <Question>pytest Fixture の `yield` より前で例外が発生した場合、`yield` 後の後処理は実行されますか？</Question>
   <Answer>
-    いいえ。`yield` に到達する前に例外が出ると後処理ブロックは実行されません。複数リソースを扱う際は `request.addfinalizer()` または `contextlib.ExitStack` を使用してください。
+    いいえ。`yield` に到達する前にセットアップで例外が起きると、Python は `yield` 地点の前にジェネレータを終了し、後処理ブロックをスキップします。複数ステップの Fixture ではリソースごとに `request.addfinalizer()` を登録するか、`contextlib.ExitStack` を使用してください。
   </Answer>
 
-  <Question>`pytest-xdist` 実行時に `scope="session"` は何回呼ばれますか？</Question>
+  <Question>`pytest-xdist` で並列実行したとき、`scope="session"` はどのように動作しますか？</Question>
   <Answer>
-    ワーカープロセスごとに1回ずつ実行されます（`-n 4` なら計4回）。共有リソースは `worker_id` で分離するかファイルロックで制御します。
+    xdist の各ワーカープロセスがそれぞれ独立して session Fixture を1回ずつ実行します。`-n 4` で実行すると計4回呼ばれます。共有外部セットアップはロックファイルで保護するか、組み込みの `worker_id` Fixture を使ってワーカーごとに DB を分離してください。
+  </Answer>
+
+  <Question>`indirect=True` パラメータ化よりファクトリ Fixture を選ぶべき場面は？</Question>
+  <Answer>
+    ロールや機能フラグなど単一オブジェクトの状態マトリクスを1テストで確認するなら `indirect=True` が向いています。1つのテスト本体の中で複数の異なるインスタンスを生成したい場合は、生成物を記録して解放してくれる **ファクトリ Fixture**（`make_user(...)` ヘルパーを返す Fixture）を選んでください。
   </Answer>
 </FAQ>
 
@@ -91,26 +161,26 @@ def multi_resource_env(request: pytest.FixtureRequest):
 <Quiz questions={
   [
     {
-      "question": "`yield` Fixtureで1行目にS3バケット作成、2行目のSQS作成で例外が発生（`yield` 未到達）した場合、S3削除処理はどうなりますか？",
+      "question": "`yield` Fixtureで1行目に一時S3バケットを確保し、2行目のSQSキュー作成で `ConnectionError` が発生（`yield` 未到達）した場合、`yield` 後のS3バケット削除処理はどうなりますか？",
       "options": [
-        "`yield` 以降が自動実行される。",
-        "`yield` 以降は実行されずS3バケットがリークする。`request.addfinalizer()` や `ExitStack` なら安全に解放される。",
-        "AWSアカウント全体が削除される。",
-        "Fixtureが3回自動リトライされる。"
+        "pytestが `yield` 以降を自動実行する。",
+        "`yield` 以降は一切実行されずS3バケットがリークする。リソースごとに `request.addfinalizer()`（または `ExitStack`）を登録すればリークを防げる。",
+        "pytestがAWSアカウント全体を削除する。",
+        "pytestがFixtureを3回自動リトライする。"
       ],
       "correctAnswer": 1,
-      "explanation": "`yield` 前の例外では後処理に到達しないため、確保直後に `addfinalizer()` へ登録するのが確実です。"
+      "explanation": "`yield` 前に例外を送出したジェネレータは後処理セクションに到達しません。リソース単位の `request.addfinalizer()` なら途中失敗時でも逆順に確実に実行されます。"
     },
     {
-      "question": "`pytest -n 4`（`pytest-xdist`）で `@pytest.fixture(scope=\"session\")` を実行するとどうなりますか？",
+      "question": "`pytest-xdist` で `pytest -n 4` を実行したとき、`@pytest.fixture(scope=\"session\")` はどう動作しますか？",
       "options": [
-        "全ワーカーを通じて1回だけ実行される。",
-        "各ワーカープロセスで1回ずつ（計4回）実行されるため、外部DB等は `worker_id` で分離する必要がある。",
-        "sessionスコープは無視される。",
-        "自動でfunctionスコープへ降格される。"
+        "4ワーカー全体で自動的に1回だけ実行される。",
+        "ワーカープロセスごとに1回ずつ（計4回）実行されるため、共有外部DBは `worker_id` で分離するかロックで制御する必要がある。",
+        "`pytest-xdist` は session スコープの Fixture を無視する。",
+        "すべての Fixture を `function` スコープへ自動降格する。"
       ],
       "correctAnswer": 1,
-      "explanation": "xdistの各ワーカーは独立プロセスであり、それぞれ独自のsessionライフサイクルを持ちます。"
+      "explanation": "xdist の各ワーカーは独立した Python プロセスであり、それぞれ独自の session ライフサイクルを持ちます。"
     }
   ]
 } />
